@@ -18,7 +18,8 @@ This module adds the alternatives used by ``run_photometry``:
   measured on their check light curves, and never the target's own scatter.
 * :func:`clip_star_outliers` replaces single-star spikes (e.g. cosmic rays)
   in comparison stars, found against a running median of each star's check
-  light curve, by interpolation in time.
+  light curve, by interpolating the star's ratio to the ensemble in time and
+  scaling it by the ensemble level of the replaced frame (#107).
 * :func:`noise_budget` splits the expected target noise into photon, sky,
   read and comparison terms next to the achieved scatter.
 
@@ -299,8 +300,8 @@ def clip_star_outliers(
     the normalized ``stars`` (robust to a spike in any one of them). A sample
     is an outlier when it lies more than ``sigma`` MAD-sigmas from a running
     median of ``window`` frames in any aperture; it is then replaced, in all
-    apertures, by linear interpolation in frame order between the star's
-    unflagged samples. Stars not in ``stars`` (e.g. the target) are untouched.
+    apertures, by :func:`_interpolate_flagged`, which follows the frame's
+    transparency. Stars not in ``stars`` (e.g. the target) are untouched.
 
     Returns the new ``(aperture, star, time)`` fluxes and the ``(star, time)``
     boolean mask of replaced samples.
@@ -312,7 +313,7 @@ def clip_star_outliers(
         return cube.copy(), flagged
     for k in range(cube.shape[0]):
         flagged |= _flag_aperture(cube[k], stars, sigma, window)
-    return _interpolate_flagged(cube, flagged), flagged
+    return _interpolate_flagged(cube, flagged, stars), flagged
 
 
 def _flag_aperture(fluxes, stars, sigma, window) -> np.ndarray:
@@ -331,15 +332,59 @@ def _flag_aperture(fluxes, stars, sigma, window) -> np.ndarray:
     return out
 
 
-def _interpolate_flagged(cube: np.ndarray, flagged: np.ndarray) -> np.ndarray:
+def _ensemble_level(fluxes: np.ndarray, flagged: np.ndarray, stars: np.ndarray):
+    """Per-frame median of the normalized unflagged ``stars`` (NaN where every
+    one of them is flagged) and each star's normalization."""
+    usable = np.where(flagged, np.nan, fluxes)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN slices
+        scale = np.nanmedian(usable, axis=-1, keepdims=True)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            level = np.nanmedian((usable / scale)[stars], axis=0)
+    return level, scale
+
+
+def _interpolate_flagged(
+    cube: np.ndarray, flagged: np.ndarray, stars: np.ndarray
+) -> np.ndarray:
+    """Replace ``flagged`` samples of every aperture (#107).
+
+    A replaced sample is the star's ratio to the ensemble of unflagged
+    ``stars``, interpolated in frame order, times the ensemble level of that
+    frame, so it follows a transparency change instead of drawing a straight
+    line between clear frames. Where every star is flagged in a frame there is
+    no ensemble level, and the star's raw flux is interpolated instead.
+    """
     out = cube.copy()
     frames = np.arange(cube.shape[-1])
-    for j in np.flatnonzero(flagged.any(axis=-1)):
-        good = ~flagged[j]
-        if np.count_nonzero(good) < 2:
-            continue
-        for k in range(cube.shape[0]):
-            out[k, j, ~good] = np.interp(frames[~good], frames[good], cube[k, j, good])
+    replaced = np.flatnonzero(flagged.any(axis=-1))
+    for k in range(cube.shape[0]):
+        level, scale = _ensemble_level(cube[k], flagged, stars)
+        for j in replaced:
+            out[k, j] = _replace_star(
+                cube[k, j], flagged[j], level, scale[j, 0], frames
+            )
+    return out
+
+
+def _replace_star(flux, flagged, level, scale, frames) -> np.ndarray:
+    good = ~flagged
+    if np.count_nonzero(good) < 2:
+        return flux.copy()
+    out = flux.copy()
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio = flux / (scale * level)
+    known = good & np.isfinite(ratio)
+    has_level = flagged & np.isfinite(level)
+    if np.count_nonzero(known) >= 2 and has_level.any():
+        out[has_level] = (
+            np.interp(frames[has_level], frames[known], ratio[known])
+            * scale
+            * level[has_level]
+        )
+    no_level = flagged & ~has_level
+    if no_level.any():
+        out[no_level] = np.interp(frames[no_level], frames[good], flux[good])
     return out
 
 

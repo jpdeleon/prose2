@@ -3758,8 +3758,10 @@ def differential_photometry(
     nan_imputation_method : str, optional
         Method to impute NaN values in flux matrix. Default: "linear".
     keep_datacube : bool, optional
-        Attach the flux cube differencing ran on, with every star intact, as
+        Attach the flux cube differencing ran on, with every star kept, as
         ``diff.metadata["flux_datacube"]`` (see :mod:`prose.datacube`).
+        Samples replaced by per-star clipping are marked in its ``replaced``
+        mask.
     precision : PrecisionOptions, optional
         Comparison ensemble, aperture criterion and per-star clipping (see
         :mod:`prose.precision`). ``None`` keeps prose's own behaviour.
@@ -3794,8 +3796,9 @@ def differential_photometry(
     pool = np.all(np.isfinite(fluxes.fluxes), axis=(0, 2)) & ~too_sparse
     pool[[a for a in (avoid_cids or []) if 0 <= a < n_sources]] = False
     pool[target_index] = False
+    replaced = np.zeros(fluxes.fluxes.shape[1:], dtype=bool)
     if precision.clip_sigma is not None:
-        fluxes = _clip_comparison_outliers(fluxes, pool, precision)
+        fluxes, replaced = _clip_comparison_outliers(fluxes, pool, precision)
     imputed = fluxes
     if cids is not None:
         valid_cids = [c for c in cids if 0 <= c < n_sources]
@@ -3892,14 +3895,19 @@ def differential_photometry(
         fluxes.fluxes[:, target_index], axis=-1
     )
     if keep_datacube:
-        diff.metadata["flux_datacube"] = datacube.capture(imputed, fluxes, pool)
+        diff.metadata["flux_datacube"] = datacube.capture(
+            imputed, fluxes, pool, replaced=replaced
+        )
     return diff
 
 
 def _clip_comparison_outliers(
     fluxes: Fluxes, stars: np.ndarray, precision: PrecisionOptions
-) -> Fluxes:
-    """Replace single-star spikes in comparison check light curves (muscatdb#445)."""
+) -> tuple[Fluxes, np.ndarray]:
+    """Replace single-star spikes in comparison check light curves (muscatdb#445).
+
+    Returns the new fluxes and the ``(star, time)`` mask of replaced samples.
+    """
     clipped, flagged = clip_star_outliers(
         fluxes.fluxes, stars, precision.clip_sigma, precision.clip_window
     )
@@ -3908,11 +3916,12 @@ def _clip_comparison_outliers(
     logger.info(
         f"per-star clipping (sigma={precision.clip_sigma:g}, "
         f"window={precision.clip_window}): {int(flagged.sum())} comparison "
-        f"sample(s) interpolated; per star: {detail or 'none'}"
+        f"sample(s) replaced at their frame's ensemble level; per star: "
+        f"{detail or 'none'}"
     )
     out = fluxes.copy()
     out.fluxes = clipped
-    return out
+    return out, flagged
 
 
 def _precision_autodiff(

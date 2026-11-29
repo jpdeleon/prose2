@@ -725,11 +725,12 @@ default, and `prose.precision` holds the algorithms.
 |---|---|
 | `--comp_ensemble bright` | Use every comparison at least `--comp_min_flux_frac` (default 0.3) × the target's mean flux. Repeatedly drop stars whose check light curve (the star against the others) has a robust standard deviation, relative to its error model, above 2× the ensemble median. This catches noisy stars and variables. Weights are proportional to flux, so this is the same as summing the stars. |
 | `--comp_criterion check` | Choose the greedy ensemble size (Broeg ranking of the comparisons only) and the aperture from a *predicted* target scatter: the target's error model plus the comparison stars' empirical noise, measured on their check light curves. The target series is never used. With `--cID` it chooses the aperture only. |
-| `--clip_star_sigma N` | Before differencing, find comparison-star samples more than N sigma from a running median (`--clip_star_window`, default 11 frames) of their check light curve, in any aperture, and replace them by interpolation in time. This removes single-star spikes such as cosmic rays, which `--sig_flux` (target only) misses. The target is never modified. |
+| `--clip_star_sigma N` | Before differencing, find comparison-star samples more than N sigma from a running median (`--clip_star_window`, default 11 frames) of their check light curve, in any aperture, and replace them. A replaced sample is the star's ratio to the ensemble of unflagged comparisons, interpolated in time, times that frame's ensemble level, so it follows a transparency change (clouds) instead of drawing a line between clear frames (#107). This removes single-star spikes such as cosmic rays, which `--sig_flux` (target only) misses. The target is never modified. |
 
 The options combine, e.g.
 `--comp_ensemble bright --comp_criterion check --clip_star_sigma 5`. With
-`--save_flux_datacube` the cube holds the star-clipped fluxes and the weights
+`--save_flux_datacube` the cube holds the star-clipped fluxes, a per-band
+`replaced` (star, frame) mask of the samples clipping replaced, and the weights
 actually used, so `rediff_lightcurves --info` and the rebuilt default curve
 still match the pipeline CSV.
 

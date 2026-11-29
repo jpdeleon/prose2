@@ -255,6 +255,56 @@ def test_clip_star_outliers_replaces_a_comparison_spike_only():
     )  # input intact
 
 
+def _cloudy_cube(seed=11):
+    """(aperture, star, time) cube with deep transparency dips in alternate
+    frames 150-249 and comparison spikes in two of the dipped frames (#107)."""
+    flux, _ = _cube(seed=seed)
+    transparency = np.ones(N)
+    transparency[150:250:2] = 0.5
+    cloudy = flux * transparency
+    spiked = cloudy.copy()
+    spiked[:, 4, [180, 200]] *= 1.05
+    return cloudy, spiked
+
+
+def test_clip_replacement_follows_transparency_not_neighbouring_frames():
+    cloudy, spiked = _cloudy_cube()
+    stars = np.ones(N_STARS, dtype=bool)
+    stars[TARGET] = False
+    out, flagged = pr.clip_star_outliers(spiked, stars, sigma=5)
+    assert flagged[4, 180] and flagged[4, 200]
+    # the replacement is the star's flux at that frame's transparency (0.5),
+    # not a straight line between its clear-sky neighbours
+    np.testing.assert_allclose(
+        out[:, 4, [180, 200]], cloudy[:, 4, [180, 200]], rtol=0.01
+    )
+
+
+def test_clip_replacement_keeps_cloudy_frames_of_the_light_curve():
+    cloudy, spiked = _cloudy_cube()
+    stars = np.ones(N_STARS, dtype=bool)
+    stars[TARGET] = False
+    out, _ = pr.clip_star_outliers(spiked, stars, sigma=5)
+    weights = stars.astype(float)
+    lc, _ = diff(out[1], weights)  # 2-D input comes back as (1, star, time)
+    reference, _ = diff(cloudy[1], weights)
+    np.testing.assert_allclose(
+        lc[0, TARGET, [180, 200]], reference[0, TARGET, [180, 200]], rtol=5e-3
+    )
+
+
+def test_clip_replacement_falls_back_when_every_star_is_flagged_in_a_frame():
+    flux, _ = _cube(seed=3)
+    stars = np.ones(N_STARS, dtype=bool)
+    stars[TARGET] = False
+    flagged = np.zeros(flux.shape[1:], dtype=bool)
+    flagged[stars, 120] = True
+    out = pr._interpolate_flagged(flux, flagged, stars)
+    assert np.all(np.isfinite(out))
+    expected = 0.5 * (flux[:, stars, 119] + flux[:, stars, 121])
+    np.testing.assert_allclose(out[:, stars, 120], expected)
+
+
 def test_clip_star_outliers_needs_several_stars():
     flux, _ = _cube()
     stars = np.zeros(N_STARS, dtype=bool)
@@ -355,8 +405,17 @@ def test_star_clipping_reaches_the_light_curve_and_the_datacube(caplog):
     with caplog.at_level(logging.INFO):
         d = rp.differential_photometry(f, TARGET, precision=opts, keep_datacube=True)
     assert "per-star clipping" in caplog.text and "2: 1" in caplog.text
-    cube = d.metadata["flux_datacube"]["fluxes"]
+    raw = d.metadata["flux_datacube"]
+    cube = raw["fluxes"]
     assert cube[:, 2, 150] == pytest.approx(f.fluxes[:, 2, 150] / 1.05, rel=0.01)
+    # the replaced samples are marked so re-differencing can tell them apart
+    assert raw["replaced"].shape == cube.shape[1:]
+    assert raw["replaced"][2, 150] and raw["replaced"].sum() == 1
+
+
+def test_datacube_marks_nothing_replaced_without_clipping():
+    d = rp.differential_photometry(_fluxes(seed=3), TARGET, keep_datacube=True)
+    assert not d.metadata["flux_datacube"]["replaced"].any()
 
 
 # ------------------------------------------------------- run_photometry CLI

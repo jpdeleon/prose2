@@ -190,6 +190,27 @@ def test_save_load_roundtrip_is_float32_and_pickle_free(tmp_path):
     np.testing.assert_allclose(flux, diff.flux, rtol=2e-6)
 
 
+def test_replaced_mask_roundtrips(tmp_path):
+    diff = rp.differential_photometry(_fluxes(), TARGET, keep_datacube=True)
+    replaced = np.zeros(diff.metadata["flux_datacube"]["fluxes"].shape[1:], bool)
+    replaced[3, 10] = True
+    diff.metadata["flux_datacube"]["replaced"] = replaced
+    path = tmp_path / "x_flux_datacube.npz"
+    dc.save_datacube(path, [_cube(diff)])
+    np.testing.assert_array_equal(dc.load_datacube(path).bands["g"].replaced, replaced)
+
+
+def test_cube_without_replaced_mask_still_loads(tmp_path):
+    diff = rp.differential_photometry(_fluxes(), TARGET, keep_datacube=True)
+    path = tmp_path / "x_flux_datacube.npz"
+    dc.save_datacube(path, [_cube(diff)])
+    with np.load(path) as z:
+        old = {k: z[k] for k in z.files if not k.endswith("__replaced")}
+    np.savez(path, **old)  # a cube written before the mask existed
+    back = dc.load_datacube(path).bands["g"]
+    assert back.replaced.shape == back.fluxes.shape[1:] and not back.replaced.any()
+
+
 def test_load_rejects_unknown_schema(tmp_path):
     path = tmp_path / "bad.npz"
     np.savez(path, __schema__=np.array(999), __bands__=np.array(["g"]))
