@@ -356,10 +356,17 @@ entirely).
 By default the aperture runs from the target FWHM up to the inner sky annulus.
 The sky annulus is nominally 6–10×FWHM but is shifted inward to exclude any
 Gaia source contributing ≥10% of the target flux (Δmag < 2.5), and `rout` is
-clamped to 100 px when the FWHM is large (defocus). The Gaia result is cached
-under `~/.cache/prose_photometry/gaia/` (keyed by target coordinates); if Gaia
-is unreachable on a later run the cached result is reused, and if no cache
-exists an FWHM-only annulus is used. To set an explicit grid (and skip the Gaia
+clamped to 100 px when the FWHM is large (defocus). Gaia rows are cached
+as raw J2015.5 cones under `~/.cache/prose_photometry/gaia_cone/`, named by
+center and radius (e.g. `ra243.94088_dec+17.02390_gaiadr2_r23.9am.csv`).
+A frame needs a cone of one frame diagonal around the target, and any cached
+cone containing it is reused, whatever the instrument or observing date. The
+rows are then propagated to the frame date and trimmed to the frame with its
+WCS. Gaia is queried only when no cached cone covers the frame (for example,
+a wider-field instrument), and a new cone is 10% plus 1 arcmin wider than
+needed. The reference-WCS check reads the same file. If Gaia is unreachable,
+the widest overlapping cached cone is used with a warning, and if none exists
+an FWHM-only annulus is used (#105). To set an explicit grid (and skip the Gaia
 query entirely), use `--aper_radii MIN,MAX,DR` together with
 `--annulus RIN,ROUT`. The grid is **inclusive of MAX** (`10,20,2` →
 `[10, 12, 14, 16, 18, 20]`). `--aper_unit` selects the unit for both flags:
@@ -462,9 +469,9 @@ python -m prose.scripts.run_photometry ... \
   matching, Gaia aperture sizing, nearby-star screening, plots and BJD. The log
   names the Gaia source, its proper motion, and how far it moved. When several
   sources pass, the one closest to the coordinate at J2000, J2015.5 or the
-  observing date wins, and a warning asks you to check the target. The Gaia
-  field cache is keyed to the observation epoch (0.1 yr), because its rows
-  are propagated to the frame date. If Gaia is
+  observing date wins, and a warning asks you to check the target. Cached
+  Gaia cones hold J2015.5 rows and are propagated to each frame's date at run
+  time, so one cone serves every epoch. If Gaia is
   unreachable, the frame has no date, or no source matches, the input
   coordinate is used unchanged with a warning. Where a step needs the target's
   Gaia row (annulus contamination, the nearby-stars table, the cutout

@@ -114,22 +114,27 @@ def test_gaia_field_query_is_cached_per_run(monkeypatch, tmp_path):
         calls.append(args)
         return Table()
 
+    from prose import gaia_cache
+    from prose import utils as pu
+
     monkeypatch.setattr(rp, "gaia_query", fake_query)
-    monkeypatch.setattr(rp, "_gaia_field_cache", {})
     monkeypatch.setattr(rp, "_gaia_df_at_epoch", lambda df, t: df)
-    monkeypatch.setattr(
-        rp, "coord_cache_path", lambda *a, **k: tmp_path / "gaia_field.csv"
-    )
+    monkeypatch.setattr(pu, "CACHE_DIR", tmp_path)
+    monkeypatch.setattr(gaia_cache, "_memory", {})
     ref = _reference(np.zeros((0, 2)), WCS(naxis=2))
 
     first = rp._gaia_field_coords(ref, TARGET, PIXEL_SCALE_ARCSEC)
     second = rp._gaia_field_coords(ref, TARGET, PIXEL_SCALE_ARCSEC)
 
     assert len(calls) == 1
-    assert second is first
-    # 1.5 frame diagonals across, centred on the target
-    expected_fov = 1.5 * np.hypot(*SHAPE) * SCALE_DEG
-    assert calls[0][1] == pytest.approx(expected_fov)
+    assert first.separation(second).max().arcsec == 0
+    # the shared cone covers the whole frame around the target, with margin
+    diagonal_arcmin = np.hypot(*SHAPE) * SCALE_DEG * 60
+    radius_arcmin = (
+        diagonal_arcmin * (1 + gaia_cache.QUERY_MARGIN_FRACTION)
+        + gaia_cache.QUERY_MARGIN_ARCMIN
+    )
+    assert calls[0][1].to_value("deg") == pytest.approx(2 * radius_arcmin / 60)
 
 
 @pytest.mark.parametrize("fallback", [None, (200, 200), (5, 5)])

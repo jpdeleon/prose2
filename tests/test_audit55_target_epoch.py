@@ -378,13 +378,18 @@ def test_main_hands_the_propagated_coordinate_to_run_band(tmp_path, monkeypatch)
     assert calls["run_band"] is tonight
 
 
-def test_gaia_cache_key_depends_on_observation_epoch(monkeypatch):
-    paths = []
-    monkeypatch.setattr(rp, "_gaia_cache", {})
-    monkeypatch.setattr(rp, "load_cached_df", lambda p: paths.append(p) or "df")
+def test_gaia_catalog_is_propagated_to_each_observation_epoch(monkeypatch):
+    # the cached cone is raw J2015.5 rows shared by every epoch (#105); the
+    # epoch enters only through propagation at run time (#55 A1)
+    import pandas as pd
+
+    raw = pd.DataFrame({"ra": [150.0], "dec": [20.0], "pmra": [1000.0], "pmdec": [0.0]})
+    monkeypatch.setattr(rp, "_frame_gaia_rows", lambda *a: raw)
+    monkeypatch.setattr(rp, "_trim_to_frame", lambda df, ref: df)
     coord = SkyCoord(150.0, 20.0, unit="deg")
+    ras = []
     for date in ("2020-01-01", "2026-01-01"):
         monkeypatch.setattr(rp, "_observation_time", lambda _ref, d=date: Time(d))
-        rp._gaia_catalog_df(object(), 0, coord, 1.0)
-    assert len(set(paths)) == 2
-    assert "ep2020.0" in paths[0].name and "ep2026.0" in paths[1].name
+        ras.append(float(rp._gaia_catalog_df(object(), 0, coord, 1.0).ra.iloc[0]))
+    shift_arcsec = (ras[1] - ras[0]) * 3600 * np.cos(np.radians(20.0))
+    assert shift_arcsec == pytest.approx(6.0, rel=0.01)  # 1 arcsec/yr for 6 yr
