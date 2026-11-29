@@ -1001,6 +1001,30 @@ class SelectSourceIndices(Block):
 # --------------------------- reference building ---------------------------
 
 
+def _photometry_centroid_block(method: str, ref):
+    """Centroid block for the per-frame photometry sequence.
+
+    Under ``auto`` each source's method is chosen once on the reference frame
+    and fixed for the run, so the aperture center does not alternate between
+    the quadratic fit and COM from frame to frame (#106).
+    """
+    if method != "auto":
+        return _centroid_block(method)
+    chosen = blocks.AdaptiveCentroid().choose_methods(ref)
+    if chosen is None:
+        logger.warning(
+            "centroid methods could not be chosen on the reference frame; "
+            "deciding per frame"
+        )
+        return blocks.AdaptiveCentroid()
+    n_com = int(np.sum(chosen == "com"))
+    logger.info(
+        f"centroid method fixed per source from the reference frame: "
+        f"{n_com} COM, {len(chosen) - n_com} quadratic"
+    )
+    return blocks.AdaptiveCentroid(source_methods=chosen)
+
+
 def _centroid_block(method: str):
     """Return the configured production centroid block."""
     blocks_by_method = {
@@ -2818,7 +2842,7 @@ def photometry_sequence(
         blocks.Gaussian2D(ref),
         blocks.ComputeTransformTwirl(ref, n=n_stars_align),
         blocks.AlignReferenceSources(ref, discard_tolerance=ALIGN_DISCARD_TOLERANCE),
-        _centroid_block(centroid_method),
+        _photometry_centroid_block(centroid_method, ref),
         blocks.AperturePhotometry(aper_radii, scale=scale),
         blocks.AnnulusBackground(rin=rin, rout=rout, scale=scale),
         MeasurePeaks(radius=float(np.max(aper_radii)), scale=scale),
