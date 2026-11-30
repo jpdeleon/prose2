@@ -90,7 +90,7 @@ def services(monkeypatch):
     monkeypatch.setattr(
         utils,
         "_query_esa",
-        lambda query, asynchronous: launch("ESA", query).get_results(),
+        lambda query: launch("ESA", query).get_results(),
     )
     monkeypatch.setattr(tap, "TapPlus", FakeTapPlus)
     return state

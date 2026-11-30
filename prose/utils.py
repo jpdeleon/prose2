@@ -935,20 +935,16 @@ _VIZIER_GAIA_COLUMNS = {
 }
 
 
-def _query_esa(query, asynchronous=False):
+def _query_esa(query):
     from astroquery.gaia import Gaia
 
-    launch = Gaia.launch_job_async if asynchronous else Gaia.launch_job
-    return launch(query).get_results()
+    return Gaia.launch_job(query).get_results()
 
 
-def _query_tap(url, query, async_limit=None):
+def _query_tap(url, query):
     from astroquery.utils.tap import TapPlus
 
-    tap = TapPlus(url=url)
-    if async_limit is not None:
-        return tap.launch_job_async(query, maxrec=async_limit).get_results()
-    return tap.launch_job(query).get_results()
+    return TapPlus(url=url).launch_job(query).get_results()
 
 
 def _with_designation_column(table):
@@ -967,7 +963,6 @@ def gaia_query(
     limit=10000,
     circular=True,
     timeout=NETWORK_TIMEOUT_S,
-    asynchronous=False,
     after_source_id=None,
 ):
     """Query Gaia DR2 around *center*, brightest sources first.
@@ -1032,7 +1027,7 @@ def gaia_query(
         query = _adql(
             '"I/345/gaia2"', projection, "RA_ICRS", "DE_ICRS", "Gmag", "Source"
         )
-        table = _query_tap(VIZIER_TAP_URL, query, limit if asynchronous else None)
+        table = _query_tap(VIZIER_TAP_URL, query)
         for canonical, native in _VIZIER_GAIA_COLUMNS.items():
             if native in table.colnames:
                 table.rename_column(native, canonical)
@@ -1042,13 +1037,8 @@ def gaia_query(
         "gaiadr2.gaia_source", fields, "ra", "dec", "phot_g_mean_mag", "source_id"
     )
     services = (
-        ("ESA", lambda: _query_esa(official_query, asynchronous)),
-        (
-            "ARI",
-            lambda: _query_tap(
-                ARI_TAP_URL, official_query, limit if asynchronous else None
-            ),
-        ),
+        ("ESA", lambda: _query_esa(official_query)),
+        ("ARI", lambda: _query_tap(ARI_TAP_URL, official_query)),
         ("VizieR", _vizier),
     )
 
