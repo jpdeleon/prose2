@@ -1001,7 +1001,9 @@ class SelectSourceIndices(Block):
 # --------------------------- reference building ---------------------------
 
 
-def _photometry_centroid_block(method: str, ref, sample_files=(), alignment_blocks=None):
+def _photometry_centroid_block(
+    method: str, ref, sample_files=(), alignment_blocks=None
+):
     """Centroid block for the per-frame photometry sequence.
 
     Fix each source's method before workers start, using the reference and
