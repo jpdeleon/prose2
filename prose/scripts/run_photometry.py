@@ -3909,7 +3909,11 @@ def _clip_comparison_outliers(
     Returns the new fluxes and the ``(star, time)`` mask of replaced samples.
     """
     clipped, flagged = clip_star_outliers(
-        fluxes.fluxes, stars, precision.clip_sigma, precision.clip_window
+        fluxes.fluxes,
+        stars,
+        precision.clip_sigma,
+        precision.clip_window,
+        errors=fluxes.errors,
     )
     per_star = flagged.sum(axis=-1)
     detail = ", ".join(f"{j}: {int(per_star[j])}" for j in np.flatnonzero(per_star))

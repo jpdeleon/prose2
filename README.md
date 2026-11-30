@@ -727,6 +727,8 @@ default, and `prose.precision` holds the algorithms.
 | `--comp_criterion check` | Choose the greedy ensemble size (Broeg ranking of the comparisons only) and the aperture from a *predicted* target scatter: the target's error model plus the comparison stars' empirical noise, measured on their check light curves. The target series is never used. With `--cID` it chooses the aperture only. |
 | `--clip_star_sigma N` | Before differencing, find comparison-star samples more than N sigma from a running median (`--clip_star_window`, default 11 frames) of their check light curve, in any aperture, and replace them. A replaced sample is the star's ratio to the ensemble of unflagged comparisons, interpolated in time, times that frame's ensemble level, so it follows a transparency change (clouds) instead of drawing a line between clear frames (#107). This removes single-star spikes such as cosmic rays, which `--sig_flux` (target only) misses. The target is never modified. |
 
+The clipping threshold widens on exposures with larger flux uncertainties or
+excess scatter across the comparison stars, including low-transparency frames.
 When an aperture lacks a usable ensemble level or enough finite ratios,
 clipping interpolates the comparison's own unflagged flux in that aperture.
 

@@ -280,6 +280,29 @@ def test_clip_replacement_follows_transparency_not_neighbouring_frames():
     )
 
 
+def test_clip_preserves_noisy_cloud_frames_against_unclipped_baseline():
+    flux, errors = _cube(seed=67)
+    # Constant absolute sky noise becomes 20x larger in relative units.
+    cloud = slice(145, 175)
+    flux[:, :, cloud] -= (
+        0.95
+        * np.linspace(20000, 6000, N_STARS)[None, :, None]
+        * (1 + 0.03 * np.sin(np.linspace(0, 4, N))[cloud])
+    )
+    stars = np.arange(N_STARS) != TARGET
+    expected, _ = diff(flux[1], stars.astype(float))
+    damaged = flux.copy()
+    damaged[:, 3, 160] += 50 * errors[:, 3, 160]
+    clipped, replaced = pr.clip_star_outliers(damaged, stars, sigma=5, errors=errors)
+    assert replaced[3, 160]
+    assert replaced[:, cloud].sum() == 1
+    actual, _ = diff(clipped[1], stars.astype(float))
+    keep = np.arange(N)[cloud] != 160
+    np.testing.assert_allclose(
+        actual[0, TARGET, cloud][keep], expected[0, TARGET, cloud][keep], rtol=1e-4
+    )
+
+
 def test_clip_replacement_keeps_cloudy_frames_of_the_light_curve():
     cloudy, spiked = _cloudy_cube()
     stars = np.ones(N_STARS, dtype=bool)

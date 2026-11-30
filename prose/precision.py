@@ -293,13 +293,16 @@ def clip_star_outliers(
     stars: np.ndarray,
     sigma: float,
     window: int = DEFAULT_CLIP_WINDOW,
+    errors: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Replace outliers in the check light curves of ``stars`` by interpolation.
 
     For every aperture each star is normalized and divided by the median of
     the normalized ``stars`` (robust to a spike in any one of them). A sample
     is an outlier when it lies more than ``sigma`` MAD-sigmas from a running
-    median of ``window`` frames in any aperture; it is then replaced, in all
+    median of ``window`` frames in any aperture. Each frame's comparison
+    residuals and optional flux ``errors`` raise the noise floor on noisy
+    exposures. A flagged sample is then replaced, in all
     apertures, by :func:`_interpolate_flagged`, which follows the frame's
     transparency. Stars not in ``stars`` (e.g. the target) are untouched.
 
@@ -313,23 +316,44 @@ def clip_star_outliers(
     if np.count_nonzero(stars) < MIN_STARS_FOR_DISAGREEMENT:
         return cube.copy(), flagged
     for k in range(cube.shape[0]):
-        flagged |= _flag_aperture(cube[k], stars, sigma, window)
+        flagged |= _flag_aperture(
+            cube[k], stars, sigma, window, None if errors is None else errors[k]
+        )
     # A wholly flagged star has no measurements from which to interpolate.
     clipped = _interpolate_flagged(cube, flagged, stars)
     flagged[flagged.all(axis=-1)] = False
     return clipped, flagged
 
 
-def _flag_aperture(fluxes, stars, sigma, window) -> np.ndarray:
+def _flag_aperture(fluxes, stars, sigma, window, errors=None) -> np.ndarray:
     with np.errstate(divide="ignore", invalid="ignore"):
-        norm = fluxes / np.nanmedian(fluxes, axis=-1, keepdims=True)
-        check = norm / np.nanmedian(norm[stars], axis=0)
+        scale = np.nanmedian(fluxes, axis=-1, keepdims=True)
+        norm = fluxes / scale
+        level = np.nanmedian(norm[stars], axis=0)
+        check = norm / level
     residual = check - median_filter(check, size=(1, window), mode="nearest")
     # The MAD of a running-median residual underestimates its spread (the
     # residual is exactly 0 whenever a sample is its window's median), so the
     # point noise comes from first differences and is widened by the noise of
     # the window median itself, variance ~ pi / (2 * window).
     scatter = ptp_scatter(check)[:, None] * np.sqrt(1 + np.pi / (2 * window))
+    # Cloudy frames amplify photon and sky noise in the normalized curve.
+    # Account for each measurement's uncertainty, then estimate any
+    # additional frame-wide scatter from the comparison stars alone.
+    if errors is not None:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            error_floor = np.asarray(errors) / np.abs(scale * level)
+        scatter = np.maximum(
+            scatter, np.where(np.isfinite(error_floor), error_floor, 0.0)
+        )
+    with np.errstate(divide="ignore", invalid="ignore"):
+        standardized = np.abs(residual[stars]) / scatter[stars]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        frame_scale = 1.4826 * np.nanmedian(
+            np.where(np.isfinite(standardized), standardized, np.nan), axis=0
+        )
+    scatter = scatter * np.fmax(1.0, frame_scale)
     with np.errstate(invalid="ignore"):
         out = np.abs(residual) > sigma * scatter
     out[~stars] = False
