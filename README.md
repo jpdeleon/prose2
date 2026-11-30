@@ -354,10 +354,11 @@ entirely).
 ### Custom aperture grid
 
 By default the apertures start at the target FWHM and stop at least
-`--annulus_gap` pixels (default 5) inside the inner sky annulus, so that stellar
+`--annulus_gap` pixels (default 10) inside the inner sky annulus, so that stellar
 wings do not bias the sky estimate. The annulus is nominally 20–30 px moved
-outward by the gap (25–35 px by default), or `--annulus_pix RIN,ROUT` exactly as
-given, in which case the gap only limits the largest aperture. The ring is shifted
+outward by the gap (30–40 px by default). With `--annulus_pix RIN,ROUT`, the
+supplied radii set the nominal ring and the automatic apertures extend up to
+its inner edge without an additional gap. The ring is shifted
 inward to exclude any Gaia source contributing ≥10% of the target flux
 (Δmag < 2.5); if that leaves no room for the gap, it is reduced with a warning
 (`--annulus_gap 0` lets the apertures reach the ring). The Gaia result is cached
@@ -380,7 +381,7 @@ python -m prose.scripts.run_photometry ... \
 
 `--annulus` is required whenever `--aper_radii` is given, and `--annulus` /
 `--aper_unit` only apply together with `--aper_radii`. `--annulus_gap` applies
-only to automatic apertures and cannot be combined with `--aper_radii`.
+only when both the aperture radii and sky annulus radii are automatic.
 
 ### Reliability notes
 

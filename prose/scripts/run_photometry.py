@@ -335,7 +335,7 @@ def get_plot_colors(cmap: str = "Greys") -> dict:
 # Gaia aperture-radii / sky-annulus heuristic
 APER_STEP_PIX = 2  # spacing of aperture radii [pix]
 # minimum separation between the largest aperture and the inner sky annulus [pix]
-ANNULUS_GAP_PIX = 5.0
+ANNULUS_GAP_PIX = 10.0
 CONTAM_DMAG = 2.5  # neighbour contaminates if Gmag - target < this (>=10% target flux)
 CONTAM_MARGIN_PIX = 2  # keep annulus/aperture this far inside a contaminant [pix]
 GAIA_CUTOUT = (200, 200)  # cutout around target for the Gaia query [pix]
@@ -2113,7 +2113,7 @@ def gaia_aperture_radii(
 ):
     """Size the sky annulus and aperture radii from Gaia contamination.
 
-    The minimum aperture is the target FWHM and the maximum stays
+    With automatic annulus radii the minimum aperture is the target FWHM and the maximum stays
     ``annulus_gap`` pixels inside the inner sky-annulus radius, so that stellar
     wings do not bias the sky estimate; the annulus is placed to exclude any Gaia source
     contributing >=10% of the target flux (``CONTAM_DMAG``). The Gaia catalog is
@@ -2150,6 +2150,8 @@ def gaia_aperture_radii(
             )
             contam = np.array([])
 
+    if annulus_pix is not None:
+        annulus_gap = 0.0
     rin, rout = _sky_annulus_pix(fwhm, contam, annulus_pix=annulus_pix, gap=annulus_gap)
     aper_radii = _aperture_radii_pix(fwhm, rin, gap=annulus_gap)
     separation = rin - float(aper_radii.max())
@@ -6410,7 +6412,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         help="Minimum separation in pixels between the largest automatic "
         "aperture radius and the inner sky annulus, reduced with a warning when "
         f"a neighbour leaves no room (default: {ANNULUS_GAP_PIX:g}). Not "
-        "allowed with --aper_radii.",
+        "allowed with --aper_radii or --annulus_pix.",
     )
     ap.add_argument("--glob", default="*.fits", help="FITS glob pattern.")
     ap.add_argument(
@@ -6781,9 +6783,11 @@ def parse_args(argv=None) -> argparse.Namespace:
             f"max aperture radius ({args.aper_radii.max():g}) must be <= "
             f"inner sky annulus radius ({args.annulus[0]:g})"
         )
-    if args.aper_radii is not None and args.annulus_gap is not None:
-        ap.error("--annulus_gap cannot be combined with --aper_radii/--annulus")
-    if args.annulus_gap is None:
+    if args.aper_radii is not None or args.annulus_pix is not None:
+        if args.annulus_gap is not None:
+            ap.error("--annulus_gap requires automatic aperture and sky annulus radii")
+        args.annulus_gap = 0.0
+    elif args.annulus_gap is None:
         args.annulus_gap = ANNULUS_GAP_PIX
     if args.ref_time is not None and args.ref_select != "time":
         ap.error("--ref_time requires --ref_select time")
