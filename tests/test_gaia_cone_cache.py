@@ -55,14 +55,16 @@ class FakeGaia:
         self.offline = offline
         self.radii_arcmin = []
 
-    def __call__(self, center, fov, *args, limit=10000, **kwargs):
+    def __call__(self, center, fov, *args, limit=10000, after_source_id=None, **kwargs):
         if self.offline:
             raise TimeoutError("Gaia archive timeout")
         radius = float(u.Quantity(fov, u.deg).value) / 2
         self.radii_arcmin.append(radius * 60)
         coords = SkyCoord(self.catalog.ra, self.catalog.dec, unit="deg")
-        inside = coords.separation(center).deg <= radius
-        return Table.from_pandas(self.catalog[inside].head(limit))
+        rows = self.catalog[coords.separation(center).deg <= radius]
+        if after_source_id is not None:
+            rows = rows[rows.source_id > after_source_id].sort_values("source_id")
+        return Table.from_pandas(rows.head(limit))
 
 
 @pytest.fixture(autouse=True)
@@ -192,10 +194,54 @@ def test_dense_cone_survives_tap_sync_limit(monkeypatch):
     assert set(cached.source_id) == set(catalog["source_id"])
 
 
-def test_row_limited_response_is_never_cached(monkeypatch):
-    monkeypatch.setattr(gc, "CONE_ROW_LIMIT", 2)
-    assert gc.gaia_cone(TARGET, 10.0, FakeGaia()) is None
+def _paged_catalog(n):
+    """``n`` rows inside a small cone, ids shuffled against magnitude, with
+    runs of equal magnitudes so ties straddle page boundaries."""
+    catalog = _catalog(n=n, radius_deg=0.01)
+    rng = np.random.default_rng(1)
+    catalog["source_id"] = rng.permutation(n) * 7 + 1000
+    catalog["phot_g_mean_mag"] = np.repeat(np.arange(n // 3 + 1) + 10.0, 3)[:n]
+    return catalog
+
+
+@pytest.mark.parametrize("n, page", [(23, 4), (24, 4), (5, 50)])
+def test_dense_cone_is_read_completely_in_pages(monkeypatch, n, page):
+    monkeypatch.setattr(gc, "CONE_PAGE_ROWS", page)
+    catalog = _paged_catalog(n)
+    gaia = FakeGaia(catalog)
+
+    df = gc.gaia_cone(TARGET, 4.0, gaia)
+
+    assert sorted(df.source_id) == sorted(catalog.source_id)
+    assert len(gaia.radii_arcmin) == n // page + 1  # an exact multiple ends empty
+    assert np.all(np.diff(df.phot_g_mean_mag) >= 0)  # brightest first
+
+
+def test_cold_process_reloads_the_paged_cone_without_querying(monkeypatch):
+    monkeypatch.setattr(gc, "CONE_PAGE_ROWS", 4)
+    catalog = _paged_catalog(23)
+    fetched = gc.gaia_cone(TARGET, 4.0, FakeGaia(catalog))
+    gc._memory.clear()
+
+    reloaded = gc.gaia_cone(TARGET, 4.0, FakeGaia(offline=True))
+
+    assert list(reloaded.source_id) == list(fetched.source_id)
+    assert list(reloaded.phot_g_mean_mag) == list(fetched.phot_g_mean_mag)
+
+
+def test_cone_failing_mid_download_is_never_cached(monkeypatch):
+    monkeypatch.setattr(gc, "CONE_PAGE_ROWS", 4)
+    gaia = FakeGaia(_paged_catalog(23))
+    real_call = gaia.__call__
+
+    def fail_on_third_page(*args, **kwargs):
+        if len(gaia.radii_arcmin) == 2:
+            raise TimeoutError("Gaia archive timeout")
+        return real_call(*args, **kwargs)
+
+    assert gc.gaia_cone(TARGET, 4.0, fail_on_third_page) is None
     assert gc.cached_gaia_cone(TARGET, 1.0) is None
+    assert not list(gc.cone_dir().glob("*"))
 
 
 @pytest.mark.gaia_resolution

@@ -108,7 +108,14 @@ def test_gaia_field_query_is_cached_per_run(monkeypatch, tmp_path):
         def to_pandas(self):
             import pandas as pd
 
-            return pd.DataFrame({"ra": [TARGET.ra.deg], "dec": [TARGET.dec.deg]})
+            return pd.DataFrame(
+                {
+                    "source_id": [1],
+                    "ra": [TARGET.ra.deg],
+                    "dec": [TARGET.dec.deg],
+                    "phot_g_mean_mag": [10.0],
+                }
+            )
 
     def fake_query(*args, **kwargs):
         calls.append(args)

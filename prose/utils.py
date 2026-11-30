@@ -969,8 +969,13 @@ def gaia_query(
     circular=True,
     timeout=NETWORK_TIMEOUT_S,
     asynchronous=False,
+    after_source_id=None,
 ):
     """Query Gaia DR2 around *center*, brightest sources first.
+
+    With *after_source_id* the rows are instead those with a larger
+    ``source_id``, in ``source_id`` order, so a large cone can be read in
+    pages of *limit* rows (keyset paging).
 
     The ESA archive is tried first, then the ARI Heidelberg mirror, then VizieR,
     each bounded by *timeout* seconds. The error of the last service is raised
@@ -1000,7 +1005,7 @@ def gaia_query(
 
     fields = ",".join(args) or "*"
 
-    def _adql(table_name, projection, ra_col, dec_col, mag_col):
+    def _adql(table_name, projection, ra_col, dec_col, mag_col, id_col):
         if circular:
             condition = (
                 f"1=CONTAINS(POINT('ICRS', {ra_col}, {dec_col}), "
@@ -1011,9 +1016,13 @@ def gaia_query(
                 f"{ra_col} BETWEEN {ra-ra_fov/2} AND {ra+ra_fov/2} AND "
                 f"{dec_col} BETWEEN {dec-dec_fov/2} AND {dec+dec_fov/2}"
             )
+        order_col = mag_col
+        if after_source_id is not None:
+            condition = f"{condition} AND {id_col} > {int(after_source_id)}"
+            order_col = id_col
         return (
             f"select top {limit} {projection} from {table_name} where "
-            f"{condition} order by {mag_col}"
+            f"{condition} order by {order_col}"
         )
 
     def _vizier():
@@ -1021,7 +1030,9 @@ def gaia_query(
             _VIZIER_GAIA_COLUMNS.get(field.strip().lower(), field)
             for field in fields.split(",")
         )
-        query = _adql('"I/345/gaia2"', projection, "RA_ICRS", "DE_ICRS", "Gmag")
+        query = _adql(
+            '"I/345/gaia2"', projection, "RA_ICRS", "DE_ICRS", "Gmag", "Source"
+        )
         table = _query_tap(VIZIER_TAP_URL, query, limit if asynchronous else None)
         for canonical, native in _VIZIER_GAIA_COLUMNS.items():
             if native in table.colnames:
@@ -1029,7 +1040,7 @@ def gaia_query(
         return table
 
     official_query = _adql(
-        "gaiadr2.gaia_source", fields, "ra", "dec", "phot_g_mean_mag"
+        "gaiadr2.gaia_source", fields, "ra", "dec", "phot_g_mean_mag", "source_id"
     )
     services = (
         ("ESA", lambda: _query_esa(official_query, asynchronous)),

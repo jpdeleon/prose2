@@ -139,6 +139,17 @@ def test_vizier_box_and_selected_fields(services):
     assert table["phot_g_mean_mag"].quantity[0] == 12 * u.mag
 
 
+def test_keyset_page_filters_and_orders_by_each_service_source_id(services):
+    services.fail = {"ESA", "ARI"}
+
+    utils.gaia_query(CENTER, 0.1, "source_id", limit=3, after_source_id=42)
+
+    for name, query in services.calls:
+        id_col = "Source" if name == "VizieR" else "source_id"
+        assert query.startswith("select top 3 ")
+        assert query.endswith(f"AND {id_col} > 42 order by {id_col}"), name
+
+
 def test_ari_runs_the_official_query(services):
     services.fail = {"ESA"}
 

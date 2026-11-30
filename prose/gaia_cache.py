@@ -35,8 +35,21 @@ from prose import utils
 logger = logging.getLogger("prose_run_photometry")
 
 GAIA_CONE_SUBDIR = "gaia_cone/v2"  # older sync cones can be silently truncated
-#: rows per cone; ``gaia_query`` returns the brightest first
-CONE_ROW_LIMIT = 500_000
+#: columns kept in a cone: what frame catalogs, WCS checks and target
+#: identification read, all available from ESA, ARI and VizieR
+CONE_COLUMNS = (
+    "designation",
+    "source_id",
+    "ra",
+    "dec",
+    "pmra",
+    "pmdec",
+    "phot_g_mean_mag",
+)
+#: a cone is downloaded in pages of this many rows, keyed on ``source_id``,
+#: each page bounded by its own timeout, so dense fields arrive complete
+CONE_PAGE_ROWS = 50_000
+CONE_PAGE_TIMEOUT_S = 180
 #: a new cone is this much wider than the request, so later frames with a
 #: little more rotation, offset or proper motion are still covered
 QUERY_MARGIN_FRACTION = 0.1
@@ -123,17 +136,31 @@ def _read(cone: Cone) -> pd.DataFrame | None:
 
 
 def _query(center: SkyCoord, radius_arcmin: float, query: Callable) -> pd.DataFrame:
-    diameter = 2 * radius_arcmin * u.arcmin
-    table = query(
-        center, diameter.to(u.deg), "*", limit=CONE_ROW_LIMIT, asynchronous=True
-    )
-    df = table.to_pandas()
-    if len(df) >= CONE_ROW_LIMIT:
-        raise ValueError(
-            f"Gaia cone of {radius_arcmin:.1f} arcmin hit the {CONE_ROW_LIMIT} row "
-            "limit and cannot be cached as complete"
-        )
-    return df
+    """Every Gaia row of the cone, brightest first, read page by page."""
+    diameter = (2 * radius_arcmin * u.arcmin).to(u.deg)
+    pages = []
+    after = -1
+    while True:
+        page = query(
+            center,
+            diameter,
+            *CONE_COLUMNS,
+            limit=CONE_PAGE_ROWS,
+            timeout=CONE_PAGE_TIMEOUT_S,
+            asynchronous=True,
+            after_source_id=after,
+        ).to_pandas()
+        pages.append(page)
+        if len(page) < CONE_PAGE_ROWS:
+            break
+        last = int(page.source_id.max())
+        if last <= after:
+            raise ValueError(f"Gaia page did not advance past source_id {after}")
+        after = last
+    df = pd.concat(pages, ignore_index=True)
+    return df.sort_values(
+        ["phot_g_mean_mag", "source_id"], kind="stable", na_position="last"
+    ).reset_index(drop=True)
 
 
 def _covering(cones: list[Cone], center: SkyCoord, radius_arcmin: float):

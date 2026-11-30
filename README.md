@@ -364,7 +364,10 @@ cone containing it is reused, whatever the instrument or observing date. The
 rows are then propagated to the frame date and trimmed to the frame with its
 WCS. Gaia is queried only when no cached cone covers the frame (for example,
 a wider-field instrument), and a new cone is 10% plus 1 arcmin wider than
-needed. Cone downloads use asynchronous TAP jobs to retrieve dense fields.
+needed. Cones are downloaded completely, in asynchronous TAP pages of 50,000
+rows keyed on Gaia `source_id` (each with its own 180 s timeout), keeping only
+the designation, `source_id`, position, proper motion and G magnitude; a cone
+is cached only after its last page arrives.
 The reference-WCS check and target proper-motion lookup reuse covering cones.
 If Gaia is unreachable,
 the widest overlapping cached cone is used with a warning, and if none exists
