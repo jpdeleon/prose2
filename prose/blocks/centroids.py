@@ -188,9 +188,11 @@ class AdaptiveCentroid(Block):
         return prefer_com
 
     def choose_methods(self, image):
-        """Method of each source of ``image`` (``"quadratic"`` or ``"com"``),
-        to fix with ``source_methods`` for a run; ``None`` when the image has
-        no pixels or FWHM to decide from."""
+        """Classify aligned sources as quadratic or COM for the run.
+
+        Off-detector positions return ``"unseen"`` so they abstain when
+        combining samples. Return ``None`` without pixels or geometry.
+        """
         if getattr(image, "data", None) is None:
             return None
         try:
@@ -198,12 +200,18 @@ class AdaptiveCentroid(Block):
             fwhm, cutout, _, defocused = self._geometry(image)
         except (AttributeError, TypeError, ValueError):
             return None
+        inside = np.all(
+            (coords > 0) & (coords < np.asarray(image.data.shape[::-1]) - 1), axis=1
+        )
+        methods = np.full(len(coords), "unseen", dtype="<U9")
         if defocused:
-            return np.full(len(coords), "com", dtype="<U9")
-        quad, com = self._candidates(image, coords, cutout)
-        return np.where(
+            methods[inside] = "com"
+            return methods
+        quad, com = self._candidates(image, coords[inside], cutout)
+        methods[inside] = np.where(
             self._prefer_com(image.data, quad, com, fwhm), "com", "quadratic"
         )
+        return methods
 
     def _primary_is_com(self, data, n, quad, com, fwhm, defocused, in_image):
         if self.source_methods is not None and len(self.source_methods) == n:

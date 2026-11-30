@@ -101,6 +101,27 @@ def test_choose_methods_marks_rings_com_and_compact_stars_quadratic():
     )
 
 
+def test_sharp_reference_with_late_rings_fixes_methods_before_workers_start():
+    from prose import Block
+    from prose.scripts.run_photometry import _photometry_centroid_block
+
+    class AlreadyAligned(Block):
+        def run(self, image):
+            pass
+
+    xy = [[30.0, 30.0], [90.0, 90.0]]
+    sharp = _gaussian(xy[0]) + _gaussian(xy[1])
+    later = _ring(xy[0]) + _gaussian(xy[1])
+    ref = _image(sharp, xy, 4.7)
+    exposures = [
+        _image(data, xy, RING_FWHM) for data in (sharp, sharp, sharp, later, later)
+    ]
+    block = _photometry_centroid_block(
+        "auto", ref, exposures, lambda: [AlreadyAligned()]
+    )
+    np.testing.assert_array_equal(block.source_methods, ["com", "quadratic"])
+
+
 def test_fixed_source_methods_override_the_per_frame_decision():
     truth = np.array([60.35, 59.65])
     im = _image(_gaussian(truth), [[59.5, 60.5]], fwhm=4.7)

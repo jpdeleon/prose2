@@ -105,7 +105,10 @@ companion. A quadratic fit can lock onto the brightest part of a
 ring-shaped defocused star, whose per-frame FWHM can be far below its size
 (#106). The center of mass is taken above the median of the box border, so the
 sky does not pull it toward the starting position. Under `auto`, each source's
-method is chosen once on the reference frame and kept for every frame, so the
+method is chosen from the reference and up to five aligned exposures spread
+over that band's run. A reference COM choice is retained, and two sampled
+COM votes promote a quadratic choice (one if only one sample is usable).
+The resulting method is shared by all workers, so the
 aperture center does not alternate between the two estimators. A quadratic
 fit that is invalid or moves too far still falls back to center-of-mass in
 that frame. Its cutout and displacement limit
