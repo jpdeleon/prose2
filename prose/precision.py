@@ -304,7 +304,8 @@ def clip_star_outliers(
     transparency. Stars not in ``stars`` (e.g. the target) are untouched.
 
     Returns the new ``(aperture, star, time)`` fluxes and the ``(star, time)``
-    boolean mask of replaced samples.
+    boolean mask of replaced samples. A star flagged in every frame cannot be
+    interpolated, so it is left unchanged and absent from the mask.
     """
     cube = np.asarray(fluxes, dtype=float)
     stars = np.asarray(stars, dtype=bool)
@@ -356,7 +357,9 @@ def _interpolate_flagged(
     ``stars``, interpolated in frame order, times the ensemble level of that
     frame, so it follows a transparency change instead of drawing a straight
     line between clear frames. Where every star is flagged in a frame there is
-    no ensemble level, and the star's raw flux is interpolated instead.
+    no ensemble level, and where the star has fewer than two finite ratios in
+    an aperture there is nothing to interpolate; there the star's unflagged
+    raw flux is interpolated instead. A wholly flagged star is left as is.
     """
     out = cube.copy()
     frames = np.arange(cube.shape[-1])
