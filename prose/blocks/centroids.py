@@ -23,6 +23,8 @@ __all__ = [
 
 
 _METHODS = ("quadratic", "com")
+_RING_SIGMA = 3.0
+_MAD_TO_SIGMA = 1.4826
 
 
 def _odd_ceil(value):
@@ -48,6 +50,21 @@ def centroid_com_local_sky(data, mask=None):
     return centroid_com(above)
 
 
+def _border_noise(data, centers, cutout):
+    """Robust (MAD) noise of the border of a ``cutout`` box around each center."""
+    half = cutout // 2
+    noise = np.zeros(len(centers))
+    for i, (x, y) in enumerate(np.rint(centers).astype(int)):
+        box = data[max(y - half, 0) : y + half + 1, max(x - half, 0) : x + half + 1]
+        if box.size == 0:
+            continue
+        border = np.concatenate([box[0], box[-1], box[1:-1, 0], box[1:-1, -1]])
+        border = border[np.isfinite(border)]
+        if border.size:
+            noise[i] = _MAD_TO_SIGMA * np.median(np.abs(border - np.median(border)))
+    return noise
+
+
 class AdaptiveCentroid(Block):
     """Refine centroids using a PSF-shape-aware production policy.
 
@@ -56,7 +73,8 @@ class AdaptiveCentroid(Block):
     COM is used when the frame is broad (FWHM at least ``defocus_fraction``
     of ``compact_cutout``) or when the quadratic and COM centers of the
     source disagree by more than ``max(min_disagree, disagree_fwhm * FWHM)``
-    and the source has a brighter rim around its center:
+    and the source has a rim brighter than its center by more than three
+    times the local background noise:
     a quadratic fit locks onto the brightest part of a ring-shaped defocused
     star, whose per-frame FWHM can be far below its size (#106). Otherwise
     the quadratic fit is used, with COM as a fallback when it is invalid or
@@ -159,7 +177,7 @@ class AdaptiveCentroid(Block):
         com = self._measure(image.data, coords, cutout, centroid_com_local_sky)
         return quad, com
 
-    def _prefer_com(self, data, quad, com, fwhm):
+    def _prefer_com(self, data, quad, com, fwhm, cutout):
         """Require a central depression before treating disagreement as a ring."""
         limit = max(self.min_disagree, self.disagree_fwhm * fwhm)
         com_ok = np.all(np.isfinite(com), axis=1)
@@ -184,7 +202,9 @@ class AdaptiveCentroid(Block):
                     output=float,
                 )
 
-            prefer_com[candidates] = np.median(sample(rim), axis=1) > sample(centers)
+            contrast = np.median(sample(rim), axis=1) - sample(centers)
+            margin = _RING_SIGMA * _border_noise(data, centers, cutout)
+            prefer_com[candidates] = contrast > margin
         return prefer_com
 
     def choose_methods(self, image):
@@ -209,16 +229,16 @@ class AdaptiveCentroid(Block):
             return methods
         quad, com = self._candidates(image, coords[inside], cutout)
         methods[inside] = np.where(
-            self._prefer_com(image.data, quad, com, fwhm), "com", "quadratic"
+            self._prefer_com(image.data, quad, com, fwhm, cutout), "com", "quadratic"
         )
         return methods
 
-    def _primary_is_com(self, data, n, quad, com, fwhm, defocused, in_image):
+    def _primary_is_com(self, data, n, quad, com, fwhm, cutout, defocused, in_image):
         if self.source_methods is not None and len(self.source_methods) == n:
             return self.source_methods[in_image] == "com"
         if defocused:
             return np.ones(len(quad), dtype=bool)
-        return self._prefer_com(data, quad, com, fwhm)
+        return self._prefer_com(data, quad, com, fwhm, cutout)
 
     def run(self, image):
         original = image.sources.coords.copy()
@@ -234,7 +254,7 @@ class AdaptiveCentroid(Block):
         start = original[in_image]
         quad, com = self._candidates(image, start, cutout)
         primary_com = self._primary_is_com(
-            image.data, len(original), quad, com, fwhm, defocused, in_image
+            image.data, len(original), quad, com, fwhm, cutout, defocused, in_image
         )
 
         def _ok(candidates):

@@ -84,6 +84,32 @@ def test_compact_pair_keeps_target_center_across_defocus_threshold():
         np.testing.assert_allclose(frame.sources.coords[0], truth, atol=0.1)
 
 
+@pytest.mark.parametrize("sigma", [1.5, 2.0])
+@pytest.mark.parametrize("separation", [10.0, 11.0])
+def test_noisy_equal_pair_at_detection_limit_is_not_a_ring(sigma, separation):
+    from photutils.centroids import centroid_quadratic, centroid_sources
+
+    rng = np.random.default_rng(7)
+    a = np.array([CENTER - separation / 2, CENTER])
+    b = a + [separation, 0.0]
+    for _ in range(40):
+        data = _gaussian(a, sigma) + _gaussian(b, sigma) + 100.0
+        data += rng.normal(0, 150, data.shape)
+        im = _image(data, [a, b], fwhm=2.355 * sigma)
+        methods = AdaptiveCentroid().choose_methods(im)
+        quad = np.column_stack(
+            centroid_sources(
+                data,
+                [a[0], b[0]],
+                [a[1], b[1]],
+                box_size=21,
+                centroid_func=centroid_quadratic,
+            )
+        )
+        fitted = np.all(np.isfinite(quad), axis=1)
+        assert set(methods[fitted]) <= {"quadratic"}
+
+
 @pytest.mark.parametrize("sky", [0.0, 200.0, 1000.0])
 def test_com_is_not_pulled_toward_the_start_by_the_sky(sky):
     truth = np.array([CENTER, CENTER])
