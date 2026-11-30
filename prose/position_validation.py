@@ -14,7 +14,7 @@ def _celestial_wcs(image):
     return None
 
 
-def _field_shift(reference, detections, tolerance):
+def _field_shift(reference, detections, tolerance, *, has_wcs):
     """Vote on a translation with the brightest sources, independently of Twirl."""
     # Bound the number of hypotheses for crowded fields. All detections are
     # still available for the individual aperture checks.
@@ -36,7 +36,12 @@ def _field_shift(reference, detections, tolerance):
     if np.any(np.linalg.norm(offsets[best] - offsets[winner], axis=1) > 2 * tolerance):
         return None  # distinct translations explain the same number of stars
     ok = matches[winner]
-    return np.median(det[ids[winner, ok]] - ref[ok], axis=0)
+    shift = np.median(det[ids[winner, ok]] - ref[ok], axis=0)
+    # A displaced target/comparison pair can fit two unrelated stars exactly.
+    # Require a third field star before moving outside the WCS match radius.
+    if has_wcs and support[winner] < 3 and np.linalg.norm(shift) > tolerance:
+        return None
+    return shift
 
 
 def _associations(predicted, detections, tolerance):
@@ -109,7 +114,8 @@ class MatchExposureSources(Block):
         det = det[np.isfinite(det).all(axis=1)]
         expected = self.reference.copy()
         wcs = _celestial_wcs(image)
-        if self.sky is not None and wcs is not None:
+        has_wcs = self.sky is not None and wcs is not None
+        if has_wcs:
             expected = np.column_stack(wcs.world_to_pixel(self.sky))
         finite = np.isfinite(expected).all(axis=1)
         # A failed science-frame PSF fit can inflate FWHM by an order of
@@ -130,9 +136,9 @@ class MatchExposureSources(Block):
         if not finite.any() or not len(det):
             return
         predicted = expected[finite]
-        shift = _field_shift(predicted, det, tolerance)
+        shift = _field_shift(predicted, det, tolerance, has_wcs=has_wcs)
         if shift is None:
-            if self.sky is None or wcs is None:
+            if not has_wcs:
                 return
         else:
             predicted = predicted + shift

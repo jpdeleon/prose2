@@ -3725,19 +3725,12 @@ def differential_photometry(
                 "position flags must be boolean with shape (frames, sources)"
             )
         fluxes.data["_position_valid"] = positions
-        required = [target_index]
-        if cids:
-            required.extend(
-                c
-                for c in cids
-                if 0 <= c < positions.shape[1] and c not in (avoid_cids or [])
-            )
-        verified = positions[:, required].all(axis=1)
+        verified = positions[:, target_index]
         if not verified.all():
             logger.warning(
-                "discarding %d exposures with unverified positions for IDs %s",
+                "discarding %d exposures with an unverified position for target %s",
                 int((~verified).sum()),
-                required,
+                target_index,
             )
             if not verified.any():
                 return None

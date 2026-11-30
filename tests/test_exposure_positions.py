@@ -157,3 +157,37 @@ def test_report_names_rejected_frame_and_distinguishes_failed_checks(tmp_path):
         ].astype(float),
         [0, 7, 3, 6],
     )
+
+
+@pytest.mark.parametrize("support", [2, 3])
+def test_large_shift_from_solved_wcs_requires_a_third_field_star(support):
+    coords = np.array([[12, 10], [33, 18], [48, 70], [90, 30]], dtype=float)
+    displaced = coords + [35, 40]
+    ref = image_with(coords)
+    science = image_with(np.vstack([displaced[:support], [15, 94], [84, 91]]))
+    wcs = WCS(naxis=2)
+    wcs.wcs.crpix = [64, 64]
+    wcs.wcs.cdelt = [-0.001, 0.001]
+    wcs.wcs.crval = [121, 45]
+    wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    ref.wcs = science.wcs = wcs
+    MatchExposureSources(ref).run(science)
+    science.sources = displaced
+    np.testing.assert_array_equal(
+        verified_positions(science), (np.arange(len(coords)) < support) & (support >= 3)
+    )
+
+
+def test_rejected_explicit_comparison_preserves_otherwise_verified_exposures():
+    rng = np.random.default_rng(17)
+    vals = rng.normal([1000, 2000, 3000], [2, 2, 2], (40, 3)).T[None, ...]
+    vals[:, 2, :] = np.nan
+    obs = Fluxes(target=0, fluxes=vals, time=np.arange(40.0), errors=np.sqrt(vals))
+    flags = np.ones((40, 3), dtype=bool)
+    flags[:30, 2] = False
+    result = rp.differential_photometry(obs, 0, cids=[1, 2], position_valid=flags)
+    np.testing.assert_array_equal(result.comparisons, [1])
+    np.testing.assert_array_equal(result.time, obs.time)
+    target, comparison = vals[0, :2]
+    expected = (target / target.mean()) / (comparison / comparison.mean())
+    np.testing.assert_allclose(result.flux, expected)
