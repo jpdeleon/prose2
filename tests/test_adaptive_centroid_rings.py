@@ -70,6 +70,20 @@ def test_compact_star_still_uses_quadratic():
     np.testing.assert_allclose(im.sources.coords[0], truth, atol=0.2)
 
 
+def test_compact_pair_keeps_target_center_across_defocus_threshold():
+    truth = np.array([60.0, 60.0])
+    data = _gaussian(truth) + 0.4 * _gaussian(truth + [8, 0])
+    ref = _image(data, [truth], fwhm=4.7)
+    methods = AdaptiveCentroid().choose_methods(ref)
+    assert methods.tolist() == ["quadratic"]
+    block = AdaptiveCentroid(source_methods=methods)
+    for fwhm in (15.7, 15.8, 15.7):
+        frame = _image(data, [truth], fwhm=fwhm)
+        block.run(frame)
+        assert frame.centroid_methods.tolist() == ["quadratic"]
+        np.testing.assert_allclose(frame.sources.coords[0], truth, atol=0.1)
+
+
 @pytest.mark.parametrize("sky", [0.0, 200.0, 1000.0])
 def test_com_is_not_pulled_toward_the_start_by_the_sky(sky):
     truth = np.array([CENTER, CENTER])

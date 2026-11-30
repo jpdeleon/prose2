@@ -1,6 +1,7 @@
 import warnings
 
 import numpy as np
+from scipy.ndimage import map_coordinates
 from astropy.utils.exceptions import AstropyUserWarning
 from photutils.centroids import (
     centroid_2dg,
@@ -54,7 +55,8 @@ class AdaptiveCentroid(Block):
     center of mass above the local sky (:func:`centroid_com_local_sky`).
     COM is used when the frame is broad (FWHM at least ``defocus_fraction``
     of ``compact_cutout``) or when the quadratic and COM centers of the
-    source disagree by more than ``max(min_disagree, disagree_fwhm * FWHM)``:
+    source disagree by more than ``max(min_disagree, disagree_fwhm * FWHM)``
+    and the source has a brighter rim around its center:
     a quadratic fit locks onto the brightest part of a ring-shaped defocused
     star, whose per-frame FWHM can be far below its size (#106). Otherwise
     the quadratic fit is used, with COM as a fallback when it is invalid or
@@ -157,13 +159,33 @@ class AdaptiveCentroid(Block):
         com = self._measure(image.data, coords, cutout, centroid_com_local_sky)
         return quad, com
 
-    def _disagree(self, quad, com, fwhm):
-        """Sources whose quadratic center is invalid or far from their COM."""
+    def _prefer_com(self, data, quad, com, fwhm):
+        """Require a central depression before treating disagreement as a ring."""
         limit = max(self.min_disagree, self.disagree_fwhm * fwhm)
-        with np.errstate(invalid="ignore"):
-            far = np.linalg.norm(quad - com, axis=1) > limit
         com_ok = np.all(np.isfinite(com), axis=1)
-        return com_ok & (far | ~np.all(np.isfinite(quad), axis=1))
+        quad_ok = np.all(np.isfinite(quad), axis=1)
+        prefer_com = com_ok & ~quad_ok
+        distance = np.linalg.norm(quad - com, axis=1)
+        candidates = com_ok & quad_ok & (distance > limit)
+        if candidates.any():
+            # Sample around the COM at the radius of the fitted peak. A
+            # compact companion can pull the COM but brightens only one sector.
+            angles = np.arange(16) * (2 * np.pi / 16)
+            directions = np.column_stack((np.cos(angles), np.sin(angles)))
+            centers = com[candidates]
+            rim = centers[:, None, :] + distance[candidates, None, None] * directions
+
+            def sample(xy):
+                return map_coordinates(
+                    data,
+                    [xy[..., 1], xy[..., 0]],
+                    order=1,
+                    mode="nearest",
+                    output=float,
+                )
+
+            prefer_com[candidates] = np.median(sample(rim), axis=1) > sample(centers)
+        return prefer_com
 
     def choose_methods(self, image):
         """Method of each source of ``image`` (``"quadratic"`` or ``"com"``),
@@ -179,14 +201,16 @@ class AdaptiveCentroid(Block):
         if defocused:
             return np.full(len(coords), "com", dtype="<U9")
         quad, com = self._candidates(image, coords, cutout)
-        return np.where(self._disagree(quad, com, fwhm), "com", "quadratic")
+        return np.where(
+            self._prefer_com(image.data, quad, com, fwhm), "com", "quadratic"
+        )
 
-    def _primary_is_com(self, n, quad, com, fwhm, defocused, in_image):
-        if defocused:
-            return np.ones(len(quad), dtype=bool)
+    def _primary_is_com(self, data, n, quad, com, fwhm, defocused, in_image):
         if self.source_methods is not None and len(self.source_methods) == n:
             return self.source_methods[in_image] == "com"
-        return self._disagree(quad, com, fwhm)
+        if defocused:
+            return np.ones(len(quad), dtype=bool)
+        return self._prefer_com(data, quad, com, fwhm)
 
     def run(self, image):
         original = image.sources.coords.copy()
@@ -202,7 +226,7 @@ class AdaptiveCentroid(Block):
         start = original[in_image]
         quad, com = self._candidates(image, start, cutout)
         primary_com = self._primary_is_com(
-            len(original), quad, com, fwhm, defocused, in_image
+            image.data, len(original), quad, com, fwhm, defocused, in_image
         )
 
         def _ok(candidates):

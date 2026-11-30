@@ -99,7 +99,9 @@ flowchart LR
 Centroid refinement uses a quadratic peak fit for compact PSFs and switches to
 center-of-mass for broad or defocused PSFs. A source also uses center-of-mass
 when its quadratic and center-of-mass positions disagree by more than
-max(1 px, 0.15 FWHM): a quadratic fit locks onto the brightest part of a
+max(1 px, 0.15 FWHM) and the rim around the center of mass is brighter than
+its center. This distinguishes a ring from a compact star with a nearby
+companion. A quadratic fit can lock onto the brightest part of a
 ring-shaped defocused star, whose per-frame FWHM can be far below its size
 (#106). The center of mass is taken above the median of the box border, so the
 sky does not pull it toward the starting position. Under `auto`, each source's
