@@ -371,7 +371,9 @@ is cached only after its last page arrives.
 The reference-WCS check and target proper-motion lookup reuse covering cones.
 If Gaia is unreachable,
 the widest overlapping cached cone is used with a warning, and if none exists
-an FWHM-only annulus is used (#105). To set an explicit grid (and skip the Gaia
+an FWHM-only annulus is used (#105). Automatic sizing logs this fallback so
+muscatdb can display the completed job as “Done with warnings.”
+To set an explicit grid (and skip the Gaia
 query entirely), use `--aper_radii MIN,MAX,DR` together with
 `--annulus RIN,ROUT`. The grid is **inclusive of MAX** (`10,20,2` →
 `[10, 12, 14, 16, 18, 20]`). `--aper_unit` selects the unit for both flags:

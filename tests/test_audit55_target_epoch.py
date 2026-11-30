@@ -214,6 +214,30 @@ def test_aperture_sizing_never_uses_a_neighbour_as_the_target(
     assert "no Gaia source within 2 arcsec of the target" in caplog.text
 
 
+@pytest.mark.parametrize("available", [True, False])
+def test_muscatdb_warning_only_on_aperture_fallback(
+    tmp_path, monkeypatch, caplog, available
+):
+    ref = _gaia_ref(tmp_path)
+    gaia, _ = _field()
+    monkeypatch.setattr(
+        rp, "_frame_gaia_rows", lambda *args: gaia if available else None
+    )
+
+    def marked():
+        return any(
+            "Gaia query unavailable" in msg
+            and "and no cache; using FWHM-only geometry" in msg
+            for msg in caplog.messages
+        )
+
+    # Custom aperture runs can still request a catalog for an overlay.
+    rp._gaia_catalog_df(ref, 0, TARGET_GAIA, 1.0)
+    assert not marked()
+    rp.gaia_aperture_radii(ref, 0, TARGET_GAIA)
+    assert marked() == (not available)
+
+
 def test_aperture_sizing_counts_bright_neighbour_once_target_matches(
     tmp_path, monkeypatch
 ):

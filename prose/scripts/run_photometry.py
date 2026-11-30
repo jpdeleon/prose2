@@ -2061,7 +2061,6 @@ def _gaia_catalog_df(ref, target_index, target_coord, pixscale):
     center = target_coord if target_coord is not None else _frame_center(ref)
     rows = _frame_gaia_rows(ref, center, pixscale)
     if rows is None:
-        logger.warning("no Gaia catalog available; using FWHM-only geometry")
         return None
     df = _gaia_df_at_epoch(rows, _observation_time(ref))
     if "DESIGNATION" in df:
@@ -2093,7 +2092,10 @@ def gaia_aperture_radii(
     df = _gaia_catalog_df(ref, target_index, target_coord, pixscale)
 
     contam = np.array([])
-    if df is not None and len(df):
+    if df is None:
+        # muscatdb #505 recognizes this single-line aperture fallback warning.
+        logger.warning("Gaia query unavailable and no cache; using FWHM-only geometry")
+    elif len(df):
         try:
             gaia_coords = SkyCoord(df.ra.values, df.dec.values, unit="deg")
             target_row = gaia_target_row(target_coord, gaia_coords)
