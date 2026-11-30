@@ -184,10 +184,13 @@ def test_catalog_is_trimmed_to_the_frame_with_pixel_positions(pipeline):
 
 def test_dense_cone_survives_tap_sync_limit(monkeypatch):
     catalog = Table.from_pandas(_catalog(n=2200, radius_deg=0.01))
-    gaia = SimpleNamespace(
-        launch_job=lambda query: SimpleNamespace(get_results=lambda: catalog[:2000]),
-        launch_job_async=lambda query: SimpleNamespace(get_results=lambda: catalog),
-    )
+
+    def sync_page(query):
+        cursor = int(query.split("source_id > ")[1].split()[0])
+        rows = catalog[catalog["source_id"] > cursor][:2000]
+        return SimpleNamespace(get_results=lambda: rows)
+
+    gaia = SimpleNamespace(launch_job=sync_page)
     monkeypatch.setitem(sys.modules, "astroquery.gaia", SimpleNamespace(Gaia=gaia))
     gc.gaia_cone(TARGET, 4.0, pu.gaia_query)
     cached = gc.cached_gaia_cone(TARGET, 1.0)

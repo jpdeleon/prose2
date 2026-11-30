@@ -48,8 +48,8 @@ CONE_COLUMNS = (
 )
 #: a cone is downloaded in pages of this many rows, keyed on ``source_id``,
 #: each page bounded by its own timeout, so dense fields arrive complete
-CONE_PAGE_ROWS = 50_000
-CONE_PAGE_TIMEOUT_S = 180
+CONE_PAGE_ROWS = 2000  # within the synchronous limit of all three services
+CONE_PAGE_TIMEOUT_S = 30
 #: a new cone is this much wider than the request, so later frames with a
 #: little more rotation, offset or proper motion are still covered
 QUERY_MARGIN_FRACTION = 0.1
@@ -147,7 +147,6 @@ def _query(center: SkyCoord, radius_arcmin: float, query: Callable) -> pd.DataFr
             *CONE_COLUMNS,
             limit=CONE_PAGE_ROWS,
             timeout=CONE_PAGE_TIMEOUT_S,
-            asynchronous=True,
             after_source_id=after,
         ).to_pandas()
         pages.append(page)

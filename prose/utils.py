@@ -902,23 +902,22 @@ def check_skycoord(skycoord):
 def _run_with_timeout(func, timeout):
     """Run *func* (blocking I/O) under a hard wall-clock *timeout* in seconds.
 
-    astroquery's synchronous TAP calls have no timeout and hang indefinitely
-    when the remote service stalls, blocking the whole pipeline. We run the
-    call in a worker thread and abandon it if it overruns. ``socket`` default
-    timeout is set so the abandoned thread's connection actually closes instead
-    of lingering. Raises ``concurrent.futures.TimeoutError`` on overrun.
+    A stalled library call must neither block fallback to the next service
+    nor be joined during interpreter shutdown after photometry succeeds.
     """
     import concurrent.futures
-    import socket
+    import threading
 
-    previous_timeout = socket.getdefaulttimeout()
-    socket.setdefaulttimeout(timeout)
-    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-    try:
-        return executor.submit(func).result(timeout=timeout)
-    finally:
-        socket.setdefaulttimeout(previous_timeout)
-        executor.shutdown(wait=False)
+    result = concurrent.futures.Future()
+
+    def run():
+        try:
+            result.set_result(func())
+        except BaseException as exc:
+            result.set_exception(exc)
+
+    threading.Thread(target=run, daemon=True).start()
+    return result.result(timeout=timeout)
 
 
 ARI_TAP_URL = "https://gaia.ari.uni-heidelberg.de/tap"

@@ -1,6 +1,8 @@
 """``gaia_query`` service fallback, query form and result columns (#102)."""
 
 from types import SimpleNamespace
+import subprocess
+import sys
 
 import astropy.units as u
 import pytest
@@ -14,6 +16,26 @@ from prose.blocks.catalogs import GaiaCatalog
 ARI_URL = "https://gaia.ari.uni-heidelberg.de/tap"
 VIZIER_URL = "https://tapvizier.u-strasbg.fr/TAPVizieR/tap"
 CENTER = SkyCoord(150.0, 20.0, unit="deg")
+
+
+def test_stalled_query_does_not_hold_photometry_process_open():
+    script = """
+import threading
+from concurrent.futures import TimeoutError
+from prose.utils import _run_with_timeout
+try:
+    _run_with_timeout(threading.Event().wait, 0.05)
+except TimeoutError:
+    print("photometry finished", flush=True)
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=45,
+        check=True,
+    )
+    assert "photometry finished" in completed.stdout.splitlines()
 
 
 def _result(designation="designation"):
