@@ -357,14 +357,16 @@ By default the aperture runs from the target FWHM up to the inner sky annulus.
 The sky annulus is nominally 6–10×FWHM but is shifted inward to exclude any
 Gaia source contributing ≥10% of the target flux (Δmag < 2.5), and `rout` is
 clamped to 100 px when the FWHM is large (defocus). Gaia rows are cached
-as raw J2015.5 cones under `~/.cache/prose_photometry/gaia_cone/`, named by
+as raw J2015.5 cones under `~/.cache/prose_photometry/gaia_cone/v2/`, named by
 center and radius (e.g. `ra243.94088_dec+17.02390_gaiadr2_r23.9am.csv`).
 A frame needs a cone of one frame diagonal around the target, and any cached
 cone containing it is reused, whatever the instrument or observing date. The
 rows are then propagated to the frame date and trimmed to the frame with its
 WCS. Gaia is queried only when no cached cone covers the frame (for example,
 a wider-field instrument), and a new cone is 10% plus 1 arcmin wider than
-needed. The reference-WCS check reads the same file. If Gaia is unreachable,
+needed. Cone downloads use asynchronous TAP jobs to retrieve dense fields.
+The reference-WCS check and target proper-motion lookup reuse covering cones.
+If Gaia is unreachable,
 the widest overlapping cached cone is used with a warning, and if none exists
 an FWHM-only annulus is used (#105). To set an explicit grid (and skip the Gaia
 query entirely), use `--aper_radii MIN,MAX,DR` together with

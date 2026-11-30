@@ -2,6 +2,8 @@
 propagated and trimmed to each frame at run time."""
 
 import logging
+import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -140,7 +142,7 @@ def test_cone_file_is_written_atomically(_isolated_cache):
 
 def test_unrelated_files_in_the_cache_dir_are_ignored(_isolated_cache):
     folder = _isolated_cache / gc.GAIA_CONE_SUBDIR
-    folder.mkdir()
+    folder.mkdir(parents=True)
     (folder / "notes.txt").write_text("x")
     (folder / "ra1_dec2_gaiadr2_rX.csv").write_text("x")
     assert gc.list_cones(folder) == []
@@ -176,6 +178,36 @@ def test_catalog_is_trimmed_to_the_frame_with_pixel_positions(pipeline):
     assert len(df) > 0
     assert df.x.between(0, w).all() and df.y.between(0, h).all()
     assert "id" in df and "phot_g_mean_mag" in df
+
+
+def test_dense_cone_survives_tap_sync_limit(monkeypatch):
+    catalog = Table.from_pandas(_catalog(n=2200, radius_deg=0.01))
+    gaia = SimpleNamespace(
+        launch_job=lambda query: SimpleNamespace(get_results=lambda: catalog[:2000]),
+        launch_job_async=lambda query: SimpleNamespace(get_results=lambda: catalog),
+    )
+    monkeypatch.setitem(sys.modules, "astroquery.gaia", SimpleNamespace(Gaia=gaia))
+    gc.gaia_cone(TARGET, 4.0, pu.gaia_query)
+    cached = gc.cached_gaia_cone(TARGET, 1.0)
+    assert set(cached.source_id) == set(catalog["source_id"])
+
+
+def test_row_limited_response_is_never_cached(monkeypatch):
+    monkeypatch.setattr(gc, "CONE_ROW_LIMIT", 2)
+    assert gc.gaia_cone(TARGET, 10.0, FakeGaia()) is None
+    assert gc.cached_gaia_cone(TARGET, 1.0) is None
+
+
+@pytest.mark.gaia_resolution
+def test_cached_cone_resolves_moving_target_offline(monkeypatch):
+    catalog = _catalog().iloc[:1].copy()
+    catalog.loc[0, ["pmra", "pmdec"]] = [0.0, 1000.0]
+    gc.gaia_cone(TARGET, 10.0, FakeGaia(catalog))
+    gc._memory.clear()
+    monkeypatch.setattr(rp, "gaia_query", pytest.fail)
+    moved = rp.resolve_target_at_epoch(TARGET, Time(2025.5, format="jyear"))
+    expected = TARGET.directional_offset_by(0 * u.deg, 10 * u.arcsec)
+    assert moved.separation(expected).arcsec < 0.01
 
 
 def test_two_parameter_solution_survives_propagation(pipeline):

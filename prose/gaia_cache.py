@@ -6,7 +6,7 @@ observing date: callers propagate the rows to their frame's date and project
 and trim them with the frame's WCS. The file name records the queried center
 and radius::
 
-    CACHE_DIR/gaia_cone/ra243.94088_dec+17.02390_gaiadr2_r23.9am.csv
+    CACHE_DIR/gaia_cone/v2/ra243.94088_dec+17.02390_gaiadr2_r23.9am.csv
 
 A request is served by any cached cone that contains it (center separation
 plus requested radius within the cone radius), so a slightly different
@@ -34,7 +34,7 @@ from prose import utils
 
 logger = logging.getLogger("prose_run_photometry")
 
-GAIA_CONE_SUBDIR = "gaia_cone"
+GAIA_CONE_SUBDIR = "gaia_cone/v2"  # older sync cones can be silently truncated
 #: rows per cone; ``gaia_query`` returns the brightest first
 CONE_ROW_LIMIT = 500_000
 #: a new cone is this much wider than the request, so later frames with a
@@ -124,12 +124,14 @@ def _read(cone: Cone) -> pd.DataFrame | None:
 
 def _query(center: SkyCoord, radius_arcmin: float, query: Callable) -> pd.DataFrame:
     diameter = 2 * radius_arcmin * u.arcmin
-    table = query(center, diameter.to(u.deg), "*", limit=CONE_ROW_LIMIT)
+    table = query(
+        center, diameter.to(u.deg), "*", limit=CONE_ROW_LIMIT, asynchronous=True
+    )
     df = table.to_pandas()
     if len(df) >= CONE_ROW_LIMIT:
-        logger.warning(
+        raise ValueError(
             f"Gaia cone of {radius_arcmin:.1f} arcmin hit the {CONE_ROW_LIMIT} row "
-            "limit; only the brightest sources are cached"
+            "limit and cannot be cached as complete"
         )
     return df
 
@@ -142,6 +144,11 @@ def _covering(cones: list[Cone], center: SkyCoord, radius_arcmin: float):
             if df is not None:
                 return df
     return None
+
+
+def cached_gaia_cone(center: SkyCoord, radius_arcmin: float):
+    """Read a complete covering cone without issuing a query."""
+    return _covering(list_cones(cone_dir()), center, radius_arcmin)
 
 
 def _best_partial(cones, center, radius_arcmin, exc) -> pd.DataFrame | None:
