@@ -532,3 +532,15 @@ def test_datacube_default_rebuild_matches_precision_runs(opts):
     flux, err = dc.default_lightcurve(cube)
     np.testing.assert_allclose(flux, d.flux, rtol=2e-6)
     np.testing.assert_allclose(err, d.error, rtol=2e-5)
+
+
+def test_clipped_aperture_without_ratio_uses_raw_flux():
+    flux = np.full((2, 5, 31), 100.0)
+    flux[0, 1, 15] = 200
+    flux[1, 1] = 0
+    flux[1, 1, 15] = 17
+    clipped, replaced = pr.clip_star_outliers(
+        flux, [False, True, True, True, True], 5, 9
+    )
+    assert replaced[1, 15]
+    np.testing.assert_array_equal(clipped[:, 1, 15], [100, 0])

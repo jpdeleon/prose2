@@ -313,7 +313,10 @@ def clip_star_outliers(
         return cube.copy(), flagged
     for k in range(cube.shape[0]):
         flagged |= _flag_aperture(cube[k], stars, sigma, window)
-    return _interpolate_flagged(cube, flagged, stars), flagged
+    # A wholly flagged star has no measurements from which to interpolate.
+    clipped = _interpolate_flagged(cube, flagged, stars)
+    flagged[flagged.all(axis=-1)] = False
+    return clipped, flagged
 
 
 def _flag_aperture(fluxes, stars, sigma, window) -> np.ndarray:
@@ -369,9 +372,9 @@ def _interpolate_flagged(
 
 def _replace_star(flux, flagged, level, scale, frames) -> np.ndarray:
     good = ~flagged
-    if np.count_nonzero(good) < 2:
-        return flux.copy()
     out = flux.copy()
+    if not good.any():
+        return out
     with np.errstate(divide="ignore", invalid="ignore"):
         ratio = flux / (scale * level)
     known = good & np.isfinite(ratio)
@@ -382,9 +385,11 @@ def _replace_star(flux, flagged, level, scale, frames) -> np.ndarray:
             * scale
             * level[has_level]
         )
-    no_level = flagged & ~has_level
-    if no_level.any():
-        out[no_level] = np.interp(frames[no_level], frames[good], flux[good])
+        fallback = flagged & ~has_level
+    else:
+        fallback = flagged
+    if fallback.any():
+        out[fallback] = np.interp(frames[fallback], frames[good], flux[good])
     return out
 
 
