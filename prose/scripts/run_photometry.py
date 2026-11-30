@@ -6206,8 +6206,9 @@ def _add_precision_args(ap: argparse.ArgumentParser) -> None:
         type=float,
         default=None,
         help="Replace comparison-star samples more than this many sigma from a "
-        "running median of their check light curve (e.g. cosmic rays) by "
-        "interpolation, before differencing. Off by default; 5 is a sensible value.",
+        "running median of their check light curve (e.g. cosmic rays), before "
+        "differencing. A replaced sample follows its frame's comparison "
+        "ensemble level. Off by default; 5 is a sensible value.",
     )
     ap.add_argument(
         "--clip_star_window",
