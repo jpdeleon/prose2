@@ -103,6 +103,7 @@ from prose.precision import (
     PrecisionOptions,
     check_aperture_index,
     clip_star_outliers,
+    ensemble_diff,
     noise_budget,
     precision_diff,
 )
@@ -2536,7 +2537,10 @@ def adapt_cutout_size(
 
 
 def _append_target_source(
-    ref: FITSImage, target_coord: SkyCoord, cutout_size: int, centroid_method: str | None
+    ref: FITSImage,
+    target_coord: SkyCoord,
+    cutout_size: int,
+    centroid_method: str | None,
 ) -> tuple[FITSImage, int]:
     """Append the coordinate-selected target and return its source index."""
     tx, ty = _target_pixel_or_center(ref, target_coord)
@@ -2880,9 +2884,8 @@ def build_reference(
             f"nearest source distance {target_pixel_distance:.1f} px"
         )
     elif (
-        (pixel := trusted_target_pixel(ref, target_coord, verdict)) is not None
-        and not _target_wcs_match_found(ref, target_coord)
-    ):
+        pixel := trusted_target_pixel(ref, target_coord, verdict)
+    ) is not None and not _target_wcs_match_found(ref, target_coord):
         method = "added_at_trusted_wcs"
         logger.info(
             f"undetected target added at trusted WCS pixel "
@@ -4035,8 +4038,8 @@ def differential_photometry(
     keep_datacube : bool, optional
         Attach the flux cube differencing ran on, with every star kept, as
         ``diff.metadata["flux_datacube"]`` (see :mod:`prose.datacube`).
-        Samples replaced by per-star clipping are marked in its ``replaced``
-        mask.
+        Samples flagged by per-star clipping keep their measured values and
+        are marked in its ``clipped`` mask.
     precision : PrecisionOptions, optional
         Comparison ensemble, aperture criterion and per-star clipping (see
         :mod:`prose.precision`). ``None`` keeps prose's own behaviour.
@@ -4071,10 +4074,12 @@ def differential_photometry(
     pool = np.all(np.isfinite(fluxes.fluxes), axis=(0, 2)) & ~too_sparse
     pool[[a for a in (avoid_cids or []) if 0 <= a < n_sources]] = False
     pool[target_index] = False
-    replaced = np.zeros(fluxes.fluxes.shape[1:], dtype=bool)
+    measured = fluxes
+    clip_mask = np.zeros(fluxes.fluxes.shape[1:], dtype=bool)
     if precision.clip_sigma is not None:
-        fluxes, replaced = _clip_comparison_outliers(fluxes, pool, precision)
-    imputed = fluxes
+        # The filled-in fluxes only steer ensemble and aperture selection;
+        # the light curve itself is differenced from the measured fluxes.
+        fluxes, clip_mask = _clip_comparison_outliers(fluxes, pool, precision)
     if cids is not None:
         valid_cids = [c for c in cids if 0 <= c < n_sources]
         dropped = [c for c in cids if c not in valid_cids]
@@ -4166,22 +4171,60 @@ def differential_photometry(
     else:
         diff = _precision_autodiff(fluxes, target_index, precision)
         _log_auto_comparisons(diff, keep, target_index)
+    if clip_mask.any():
+        diff = _difference_without_clipped(
+            diff,
+            fluxes,
+            measured,
+            clip_mask,
+            refit_aperture=precision.criterion != "check",
+        )
     diff.metadata["target_raw_flux"] = np.nanmedian(
         fluxes.fluxes[:, target_index], axis=-1
     )
     if keep_datacube:
         diff.metadata["flux_datacube"] = datacube.capture(
-            imputed, fluxes, pool, replaced=replaced
+            measured, fluxes, pool, clipped=clip_mask
         )
     return diff
+
+
+def _difference_without_clipped(
+    diff: Fluxes,
+    selected: Fluxes,
+    measured: Fluxes,
+    clipped: np.ndarray,
+    refit_aperture: bool,
+) -> Fluxes:
+    """Re-difference with each clipped comparison sample left out of its frame.
+
+    ``selected`` holds the fluxes the ensemble and aperture were chosen on
+    (clipped samples filled in, frames cut, unused stars masked);
+    ``measured`` is the same night before clipping and frame cuts. Clipped
+    samples of weighted comparisons get their measured values back and zero
+    weight in their own frame (#107). Under the ``target`` criterion the
+    aperture is re-chosen on the final light curves.
+    """
+    frames = np.isin(measured.time, selected.time)
+    weighted = np.any(np.asarray(diff.weights) > 0, axis=0)
+    excluded = clipped[:, frames] & weighted[:, None]
+    values = np.where(excluded[None], measured.fluxes[..., frames], selected.fluxes)
+    out = diff.copy()
+    out.fluxes, out.errors = ensemble_diff(
+        values, diff.weights, selected.errors, excluded
+    )
+    if refit_aperture:
+        out.aperture = out.best_aperture_index()
+    return out
 
 
 def _clip_comparison_outliers(
     fluxes: Fluxes, stars: np.ndarray, precision: PrecisionOptions
 ) -> tuple[Fluxes, np.ndarray]:
-    """Replace single-star spikes in comparison check light curves (muscatdb#445).
+    """Flag single-star spikes in comparison check light curves (muscatdb#445).
 
-    Returns the new fluxes and the ``(star, time)`` mask of replaced samples.
+    Returns fluxes with flagged samples filled in, used only to choose the
+    ensemble and aperture, and the ``(star, time)`` mask of flagged samples.
     """
     clipped, flagged = clip_star_outliers(
         fluxes.fluxes,
@@ -4195,7 +4238,7 @@ def _clip_comparison_outliers(
     logger.info(
         f"per-star clipping (sigma={precision.clip_sigma:g}, "
         f"window={precision.clip_window}): {int(flagged.sum())} comparison "
-        f"sample(s) replaced at their frame's ensemble level; per star: "
+        f"sample(s) left out of their frame's ensemble; per star: "
         f"{detail or 'none'}"
     )
     out = fluxes.copy()
@@ -6486,10 +6529,11 @@ def _add_precision_args(ap: argparse.ArgumentParser) -> None:
         dest="clip_star_sigma",
         type=float,
         default=None,
-        help="Replace comparison-star samples more than this many sigma from a "
-        "running median of their check light curve (e.g. cosmic rays), before "
-        "differencing. A replaced sample follows its frame's comparison "
-        "ensemble level. Off by default; 5 is a sensible value.",
+        help="Leave comparison-star samples more than this many sigma from a "
+        "running median of their check light curve (e.g. cosmic rays) out of "
+        "that frame's comparison ensemble. Off by default; 5 is a sensible "
+        "value. On a cloudy night it can increase the light-curve scatter; "
+        "compare with a run without it.",
     )
     ap.add_argument(
         "--clip_star_window",

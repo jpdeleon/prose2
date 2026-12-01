@@ -16,10 +16,10 @@ This module adds the alternatives used by ``run_photometry``:
   ensemble and the aperture from a predicted target scatter. The prediction
   uses the target's error model and the comparison stars' empirical noise,
   measured on their check light curves, and never the target's own scatter.
-* :func:`clip_star_outliers` replaces single-star spikes (e.g. cosmic rays)
-  in comparison stars, found against a running median of each star's check
-  light curve, by interpolating the star's ratio to the ensemble in time and
-  scaling it by the ensemble level of the replaced frame (#107).
+* :func:`clip_star_outliers` flags single-star spikes (e.g. cosmic rays) in
+  comparison stars against a running median of each star's check light
+  curve, and :func:`ensemble_diff` leaves each flagged sample out of its own
+  frame's comparison ensemble (#107).
 * :func:`noise_budget` splits the expected target noise into photon, sky,
   read and comparison terms next to the achieved scatter.
 
@@ -35,7 +35,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.ndimage import median_filter
 
-from prose.fluxes import MAD_TO_SIGMA, diff, weights as broeg_weights
+from prose.fluxes import MAD_TO_SIGMA, _sum_other, diff, weights as broeg_weights
 
 ENSEMBLES = ("greedy", "bright")
 CRITERIA = ("target", "check")
@@ -295,20 +295,22 @@ def clip_star_outliers(
     window: int = DEFAULT_CLIP_WINDOW,
     errors: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Replace outliers in the check light curves of ``stars`` by interpolation.
+    """Flag outliers in the check light curves of ``stars``.
 
     For every aperture each star is normalized and divided by the median of
     the normalized ``stars`` (robust to a spike in any one of them). A sample
     is an outlier when it lies more than ``sigma`` MAD-sigmas from a running
     median of ``window`` frames in any aperture. Each frame's comparison
     residuals and optional flux ``errors`` raise the noise floor on noisy
-    exposures. A flagged sample is then replaced, in all
-    apertures, by :func:`_interpolate_flagged`, which follows the frame's
-    transparency. Stars not in ``stars`` (e.g. the target) are untouched.
+    exposures. Stars not in ``stars`` (e.g. the target) are never flagged.
 
-    Returns the new ``(aperture, star, time)`` fluxes and the ``(star, time)``
-    boolean mask of replaced samples. A star flagged in every frame cannot be
-    interpolated, so it is left unchanged and absent from the mask.
+    Returns ``(aperture, star, time)`` fluxes with flagged samples filled by
+    :func:`_interpolate_flagged`, which follows the frame's transparency, and
+    the ``(star, time)`` boolean mask of flagged samples. The filled fluxes
+    are for choosing an ensemble and aperture; the light curve itself should
+    come from :func:`ensemble_diff` on the measured fluxes with that mask. A
+    star flagged in every frame cannot be filled, so it is left unchanged and
+    absent from the mask.
     """
     cube = np.asarray(fluxes, dtype=float)
     stars = np.asarray(stars, dtype=bool)
@@ -421,6 +423,67 @@ def _replace_star(flux, flagged, level, scale, frames) -> np.ndarray:
 
 
 # ------------------------------------------------------------ differencing
+
+
+def ensemble_diff(
+    fluxes: np.ndarray,
+    weights: np.ndarray,
+    errors: np.ndarray | None = None,
+    excluded: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Broeg differencing that leaves ``excluded`` samples out of their frame.
+
+    Same as :func:`prose.fluxes.diff`, except that an ``excluded`` ``(star,
+    time)`` sample has zero weight in that frame's comparison ensemble (#107).
+    Each star is normalized by its mean over every frame, with its excluded
+    samples filled by :func:`_interpolate_flagged`, so every star is
+    normalized on the same frames and the spike does not bias its level;
+    dropping it from one frame then leaves the ensemble level unchanged.
+    Where every comparison of a star is excluded in a frame, that frame keeps
+    the full ensemble rather than having none.
+
+    Returns ``(aperture, star, time)`` differential fluxes and errors (``None``
+    without ``errors``), as :func:`prose.fluxes.diff` does.
+    """
+    flux = np.asarray(fluxes, dtype=float)
+    w = np.asarray(weights, dtype=float)
+    err = None if errors is None else np.asarray(errors, dtype=float)
+    if flux.ndim == 2:
+        flux, w = flux[None], w[None]
+        err = None if err is None else err[None]
+    if excluded is None or not np.any(excluded):
+        return diff(flux, w, err)
+    excluded = np.asarray(excluded, dtype=bool)
+    mean = _filled_mean(flux, excluded, w)
+    norm = flux / mean
+    kept = w[..., None] * ~excluded
+    full = np.broadcast_to(w[..., None], kept.shape)
+    full_fallback = ~(_sum_other(kept, axis=-2) > 0)
+    active = np.where(full_fallback, full, kept)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ensemble = _sum_other(active * norm, axis=-2) / _sum_other(active, axis=-2)
+        out = norm / ensemble
+    if err is None:
+        return out, None
+    rel = err / mean
+    with np.errstate(divide="ignore", invalid="ignore"):
+        variance = _sum_other((active * rel) ** 2, axis=-2) / (
+            _sum_other(active, axis=-2) ** 2
+        )
+        out_err = np.sqrt(rel**2 + out**2 * variance) / np.abs(ensemble)
+    return out, out_err
+
+
+def _filled_mean(
+    flux: np.ndarray, excluded: np.ndarray, weights: np.ndarray
+) -> np.ndarray:
+    """Each star's mean flux over every frame, its excluded samples filled at
+    their frame's level of the weighted comparisons."""
+    stars = np.any(weights > 0, axis=0)
+    if not stars.any():
+        stars = np.ones(flux.shape[-2], dtype=bool)
+    filled = _interpolate_flagged(flux, excluded, stars)
+    return np.nanmean(filled, axis=-1, keepdims=True)
 
 
 def precision_diff(
