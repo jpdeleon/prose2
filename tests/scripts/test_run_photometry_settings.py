@@ -79,7 +79,7 @@ def test_parse_args_defaults_match_documented_behaviour():
     assert args.min_star_separation == rp.MIN_STAR_SEPARATION
     assert args.n_stars_align is None
     assert args.annulus_pix is None  # sky annulus uses default
-    assert args.cutout_size == rp.CUTOUT_SIZE
+    assert args.cutout_size is None  # automatic: grows from rp.CUTOUT_SIZE
     assert args.ccd_trim_size_yx == rp.CCD_TRIM_SIZE_YX
     assert args.use_barycorrpy is False
     assert args.verbose is False
@@ -517,8 +517,9 @@ def test_bright_contaminant_yields_smaller_aperture_than_faint_neighbour():
     # contaminant at 35 px sits inside the default automatic annulus
     bright = rp._contaminant_seps(np.array([35.0]), np.array([13.0]), 12.0)  # dmag 1
     faint = rp._contaminant_seps(np.array([35.0]), np.array([17.0]), 12.0)  # dmag 5
-    aper_bright, _, _ = rp._auto_geometry_pix(fwhm, bright)
-    aper_faint, _, _ = rp._auto_geometry_pix(fwhm, faint)
+    extent = rp.PsfExtent(fwhm, 7.0, "epsf")
+    aper_bright, _, _ = rp._auto_geometry_pix(extent, bright)
+    aper_faint, _, _ = rp._auto_geometry_pix(extent, faint)
     assert aper_bright.max() < aper_faint.max()
 
 

@@ -5,14 +5,16 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from prose.scripts import psf_extent as pe
 from prose.scripts import run_photometry as rp
 
 BASE_ARGS = ["--target_name", "X", "--data_dir", "data", "--results_dir", "out"]
 CUSTOM_GRID = ["--aper_radii", "5,15,5", "--annulus", "20,30"]
 
 
-def _geometry(fwhm, contam, gap):
-    return rp._auto_geometry_pix(fwhm, np.asarray(contam, dtype=float), gap=gap)
+def _geometry(r90, contam, gap):
+    extent = rp.PsfExtent(r90, 1.5 * r90, "epsf")
+    return rp._auto_geometry_pix(extent, np.asarray(contam, dtype=float), gap=gap)
 
 
 def test_default_gap_exceeds_aperture_step():
@@ -47,15 +49,18 @@ def test_impossible_ring_still_raises():
         _geometry(20.0, [25.0], 5.0)
 
 
+_AUTO = rp._auto_geometry_pix(pe.gaussian_extent(5.0), np.array([]), gap=19.0)
+
+
 @pytest.mark.parametrize(
-    "annulus_pix, expected_ring, aperture_limit",
+    "annulus_pix, expected_ring, expected_radii",
     [
-        (None, (34.0, np.sqrt(34.0**2 + rp.SKY_AREA_RATIO * 15.0**2)), 15.0 + 1e-9),
-        ((30.0, 50.0), (30.0, 50.0), 30.0),
+        (None, _AUTO[1:], _AUTO[0]),
+        ((30.0, 50.0), (30.0, 50.0), np.arange(5.0, 30.0, rp.APER_STEP_PIX)),
     ],
 )
 def test_gaia_gap_only_applies_to_automatic_geometry(
-    monkeypatch, annulus_pix, expected_ring, aperture_limit
+    monkeypatch, annulus_pix, expected_ring, expected_radii
 ):
     class Reference:
         fwhm = 5.0
@@ -69,9 +74,7 @@ def test_gaia_gap_only_applies_to_automatic_geometry(
     )
 
     assert (rin, rout) == pytest.approx(expected_ring)
-    np.testing.assert_array_equal(
-        radii, np.arange(5.0, aperture_limit, rp.APER_STEP_PIX)
-    )
+    np.testing.assert_allclose(radii, expected_radii)
 
 
 @pytest.mark.parametrize("flag", ["--annulus_gap", "--annulus-gap"])
