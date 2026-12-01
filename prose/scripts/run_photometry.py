@@ -9,8 +9,8 @@ frames for a single target, it:
 1. groups frames per photometric band for the requested target,
 2. builds a per-band reference image and detects sources,
 3. identifies the target via WCS / catalog cross-match,
-4. sizes the sky annulus to avoid Gaia contaminants (>=10% of target flux)
-   and sets aperture radii from the target FWHM up to that annulus,
+4. sets aperture radii from 1 to 3 x the target FWHM and a FWHM-scaled sky
+   annulus outside them that avoids Gaia contaminants (>=10% of target flux),
 5. runs aperture photometry in parallel (``prose.SequenceParallel``),
 6. performs automatic differential photometry (Broeg et al. 2005),
 7. converts GJD-UTC to BJD-TDB, and
@@ -334,8 +334,13 @@ def get_plot_colors(cmap: str = "Greys") -> dict:
 
 # Gaia aperture-radii / sky-annulus heuristic
 APER_STEP_PIX = 2  # spacing of aperture radii [pix]
-# minimum separation between the largest aperture and the inner sky annulus [pix]
+APER_MAX_FWHM = 3.0  # largest automatic aperture radius [FWHM]
+# separation between the largest automatic aperture and the inner sky annulus:
+# ANNULUS_GAP_FWHM x FWHM, never below ANNULUS_GAP_PIX [pix]
 ANNULUS_GAP_PIX = 10.0
+ANNULUS_GAP_FWHM = 1.0
+SKY_AREA_RATIO = 5.0  # automatic sky-annulus area / largest-aperture area
+MIN_ANNULUS_WIDTH_PIX = 10.0  # narrowest automatic sky annulus [pix]
 CONTAM_DMAG = 2.5  # neighbour contaminates if Gmag - target < this (>=10% target flux)
 CONTAM_MARGIN_PIX = 2  # keep annulus/aperture this far inside a contaminant [pix]
 GAIA_CUTOUT = (200, 200)  # cutout around target for the Gaia query [pix]
@@ -1918,20 +1923,17 @@ def _contaminant_seps(
 def _sky_annulus_pix(
     fwhm: float,
     contam_seps: np.ndarray,
-    annulus_pix: tuple[float, float] | None = None,
+    annulus_pix: tuple[float, float],
     gap: float = 0.0,
 ) -> tuple[float, float]:
-    """Inner/outer sky-annulus radii [pix] that avoid enclosing a contaminant.
+    """Inner/outer radii [pix] of a nominal sky annulus, moved off contaminants.
 
-    The annulus is nominally defined by ``annulus_pix`` (defaulting to
-    ``(20.0, 30.0)`` moved outward by ``gap``). If a contaminant falls within the
+    The annulus is nominally ``annulus_pix``. If a contaminant falls within the
     nominal ring, the ring is shifted inward to sit just inside the nearest such
     source. ``gap`` is the room kept between the minimum aperture (``fwhm``) and
     the inner radius; it is reduced, down to ``APER_STEP_PIX``, when a
     contaminant leaves too little space.
     """
-    if annulus_pix is None:
-        annulus_pix = (20.0 + gap, 30.0 + gap)
     rin_nom, rout_nom = map(float, annulus_pix)
     width = rout_nom - rin_nom
     rout = rout_nom
@@ -1965,6 +1967,79 @@ def _aperture_radii_pix(fwhm: float, rin: float, gap: float = 0.0) -> np.ndarray
     if len(radii) == 0:
         radii = np.array([fwhm])
     return radii
+
+
+def _auto_gap_pix(fwhm: float, gap: float | None = None) -> float:
+    """Aperture-to-annulus separation [pix]: ``gap`` if given, else
+    ``ANNULUS_GAP_FWHM`` x FWHM with an ``ANNULUS_GAP_PIX`` floor."""
+    if gap is not None:
+        return float(gap)
+    return max(ANNULUS_GAP_PIX, ANNULUS_GAP_FWHM * float(fwhm))
+
+
+def _auto_ring_pix(
+    rap_max: float, gap: float, *, full_area: bool
+) -> tuple[float, float]:
+    """Sky annulus starting ``gap`` outside the largest aperture ``rap_max``.
+
+    With ``full_area`` the ring covers at least ``SKY_AREA_RATIO`` times the
+    aperture area; otherwise it is only ``MIN_ANNULUS_WIDTH_PIX`` wide.
+    """
+    rin = rap_max + gap
+    rout = rin + MIN_ANNULUS_WIDTH_PIX
+    if full_area:
+        rout = max(rout, float(np.sqrt(rin**2 + SKY_AREA_RATIO * rap_max**2)))
+    return rin, rout
+
+
+def _auto_geometry_pix(
+    fwhm: float, contam_seps: np.ndarray, gap: float | None = None
+) -> tuple[np.ndarray, float, float]:
+    """FWHM-scaled automatic aperture radii and sky annulus [pix].
+
+    Apertures run from 1 to ``APER_MAX_FWHM`` FWHM in ``APER_STEP_PIX`` steps;
+    the annulus starts ``_auto_gap_pix`` outside the largest one and is sized by
+    ``_auto_ring_pix``. The whole ring must stay ``CONTAM_MARGIN_PIX`` inside
+    the nearest contaminant. When it does not fit, the largest apertures are
+    dropped first, then the sky-area requirement is relaxed to the minimum
+    width, and finally a single FWHM aperture is used with the gap reduced
+    (``_sky_annulus_pix``), which raises when even that is contaminated.
+
+    Returns ``(aper_radii, rin, rout)``.
+    """
+    fwhm = float(fwhm)
+    gap = _auto_gap_pix(fwhm, gap)
+    grid = np.arange(fwhm, APER_MAX_FWHM * fwhm + 1e-9, APER_STEP_PIX)
+    seps = np.asarray(contam_seps, dtype=float)
+    limit = float(seps.min()) - CONTAM_MARGIN_PIX if seps.size else np.inf
+    for full_area in (True, False):
+        for rap_max in grid[::-1]:
+            rin, rout = _auto_ring_pix(rap_max, gap, full_area=full_area)
+            if rout <= limit:
+                return grid[grid <= rap_max], rin, rout
+    nominal = _auto_ring_pix(fwhm, gap, full_area=False)
+    rin, rout = _sky_annulus_pix(fwhm, seps, annulus_pix=nominal, gap=gap)
+    return np.array([fwhm]), rin, rout
+
+
+def _warn_if_edge_aperture(band: str, diff) -> bool:
+    """Warn when the selected aperture is the largest of a multi-aperture grid.
+
+    The light-curve optimum then probably lies outside the grid, so the sky
+    annulus or aperture limit should be inspected. Returns whether it warned.
+    """
+    apertures = getattr(diff, "apertures", None)
+    if apertures is None or np.ndim(apertures) == 0:
+        return False
+    n_apertures = np.shape(apertures)[-1]
+    if n_apertures < 2 or int(diff.aperture) != n_apertures - 1:
+        return False
+    logger.warning(
+        f"[{band}] selected the largest aperture ({_chosen_radius_pix(diff):.1f} "
+        "px); the optimum may lie outside the grid. Inspect the sky annulus or "
+        "pass a wider --aper_radii/--annulus grid."
+    )
+    return True
 
 
 #: Gaia field query radius for reference-WCS checks, in frame diagonals
@@ -2104,18 +2179,44 @@ def _gaia_catalog_df(ref, target_index, target_coord, pixscale):
     return df
 
 
+def _warn_reduced_geometry(
+    fwhm: float, aper_radii: np.ndarray, rin: float, rout: float, gap: float | None
+) -> None:
+    """Warn when a neighbour forced a smaller gap or sky area than requested."""
+    rap_max = float(aper_radii.max())
+    requested_gap = _auto_gap_pix(fwhm, gap)
+    separation = rin - rap_max
+    if separation < requested_gap - 1e-9:
+        logger.warning(
+            f"aperture-to-annulus separation reduced to {separation:.1f} px "
+            f"(requested {requested_gap:g} px): not enough room outside "
+            f"FWHM={fwhm:.1f} px"
+        )
+    area_ratio = (rout**2 - rin**2) / rap_max**2
+    if area_ratio < SKY_AREA_RATIO - 1e-9:
+        logger.warning(
+            f"sky annulus area is {area_ratio:.1f}x the largest aperture "
+            f"(target {SKY_AREA_RATIO:g}x): a neighbour limits the ring, so sky "
+            "noise is higher; consider masking it or a custom --annulus grid"
+        )
+
+
 def gaia_aperture_radii(
     ref: FITSImage,
     target_index: int,
     target_coord: SkyCoord,
     annulus_pix: tuple[float, float] | None = None,
-    annulus_gap: float = ANNULUS_GAP_PIX,
+    annulus_gap: float | None = None,
 ):
     """Size the sky annulus and aperture radii from Gaia contamination.
 
-    With automatic annulus radii the minimum aperture is the target FWHM and the maximum stays
-    ``annulus_gap`` pixels inside the inner sky-annulus radius, so that stellar
-    wings do not bias the sky estimate; the annulus is placed to exclude any Gaia source
+    With automatic annulus radii the geometry scales with the target FWHM
+    (``_auto_geometry_pix``): apertures from 1 to ``APER_MAX_FWHM`` FWHM, an
+    inner sky radius ``annulus_gap`` pixels outside them (``None``: 1 FWHM, at
+    least ``ANNULUS_GAP_PIX``) so that stellar wings do not bias the sky
+    estimate, and a ring with ``SKY_AREA_RATIO`` times the aperture area. With
+    ``annulus_pix`` that ring is used instead (no gap) and the apertures reach
+    its inner edge. Either ring excludes any Gaia source
     contributing >=10% of the target flux (``CONTAM_DMAG``). The Gaia catalog is
     fetched via ``_gaia_catalog_df`` (live query, cached to disk, with an offline
     cache fallback); when no catalog is available the helpers run with no
@@ -2151,16 +2252,11 @@ def gaia_aperture_radii(
             contam = np.array([])
 
     if annulus_pix is not None:
-        annulus_gap = 0.0
-    rin, rout = _sky_annulus_pix(fwhm, contam, annulus_pix=annulus_pix, gap=annulus_gap)
-    aper_radii = _aperture_radii_pix(fwhm, rin, gap=annulus_gap)
-    separation = rin - float(aper_radii.max())
-    if separation < annulus_gap:
-        logger.warning(
-            f"aperture-to-annulus separation reduced to {separation:.1f} px "
-            f"(requested {annulus_gap:g} px): not enough room outside "
-            f"FWHM={fwhm:.1f} px"
-        )
+        rin, rout = _sky_annulus_pix(fwhm, contam, annulus_pix=annulus_pix)
+        aper_radii = _aperture_radii_pix(fwhm, rin)
+    else:
+        aper_radii, rin, rout = _auto_geometry_pix(fwhm, contam, gap=annulus_gap)
+        _warn_reduced_geometry(fwhm, aper_radii, rin, rout, annulus_gap)
     logger.info(
         f"apertures: {len(aper_radii)} radii in "
         f"[{fwhm:.0f}, {aper_radii.max():.0f}] px, "
@@ -2536,7 +2632,7 @@ def build_reference(
     edge_margin: int | None = EDGE_MARGIN_PIX,
     avoid_nearby_star: float | str | None = None,
     annulus_pix: tuple[float, float] | None = None,
-    annulus_gap: float = ANNULUS_GAP_PIX,
+    annulus_gap: float | None = None,
     bad_pixel_map: np.ndarray | None = None,
     centroid_method: str = CENTROID_METHOD,
     source_indices: list[int] | None = None,
@@ -3279,7 +3375,7 @@ def run_band(
     edge_margin: int | None = EDGE_MARGIN_PIX,
     avoid_nearby_star: float | str | None = None,
     annulus_pix: tuple[float, float] | None = None,
-    annulus_gap: float = ANNULUS_GAP_PIX,
+    annulus_gap: float | None = None,
     nan_imputation_method: str = "linear",
     bad_pixel_map: np.ndarray | None = None,
     centroid_method: str = CENTROID_METHOD,
@@ -3591,6 +3687,7 @@ def run_band(
         if outcome is not None:
             outcome["failure_reason"] = "no valid frames after cleaning"
         return None
+    _warn_if_edge_aperture(band, diff)
     if outcome is not None:
         comparisons = diff.comparisons
         radius = _chosen_radius_pix(diff)
@@ -6399,9 +6496,10 @@ def parse_args(argv=None) -> argparse.Namespace:
         dest="annulus_pix",
         type=parse_pair,
         default=None,
-        help="Custom fixed sky annulus 'RIN,ROUT' in pixels (default: 20,30 "
-        "moved outward by --annulus_gap). Still shifts inward to exclude "
-        "contaminants.",
+        help="Custom fixed sky annulus 'RIN,ROUT' in pixels (default: "
+        f"FWHM-scaled, starting --annulus_gap outside apertures up to "
+        f"{APER_MAX_FWHM:g} FWHM, with >= {SKY_AREA_RATIO:g}x their area). "
+        "Still shifts inward to exclude contaminants.",
     )
     ap.add_argument(
         "--annulus_gap",
@@ -6411,8 +6509,9 @@ def parse_args(argv=None) -> argparse.Namespace:
         default=None,
         help="Minimum separation in pixels between the largest automatic "
         "aperture radius and the inner sky annulus, reduced with a warning when "
-        f"a neighbour leaves no room (default: {ANNULUS_GAP_PIX:g}). Not "
-        "allowed with --aper_radii or --annulus_pix.",
+        f"a neighbour leaves no room (default: {ANNULUS_GAP_FWHM:g} FWHM, at "
+        f"least {ANNULUS_GAP_PIX:g} px). Not allowed with --aper_radii or "
+        "--annulus_pix.",
     )
     ap.add_argument("--glob", default="*.fits", help="FITS glob pattern.")
     ap.add_argument(
@@ -6787,8 +6886,6 @@ def parse_args(argv=None) -> argparse.Namespace:
         if args.annulus_gap is not None:
             ap.error("--annulus_gap requires automatic aperture and sky annulus radii")
         args.annulus_gap = 0.0
-    elif args.annulus_gap is None:
-        args.annulus_gap = ANNULUS_GAP_PIX
     if args.ref_time is not None and args.ref_select != "time":
         ap.error("--ref_time requires --ref_select time")
     if args.ref_select == "time":

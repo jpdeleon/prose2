@@ -112,9 +112,9 @@ For each photometric band it:
 1. groups frames per band for the requested target,
 2. builds a per-band reference image and detects sources,
 3. identifies the target via WCS / Gaia cross-match (or an explicit `--tID`),
-4. sizes the sky annulus to exclude Gaia contaminants (≥10 % of the target
-   flux, Δmag < 2.5) and sets aperture radii from the target FWHM up to that
-   annulus,
+4. sets aperture radii from 1 to 3 × the target FWHM and a FWHM-scaled sky
+   annulus outside them, kept clear of Gaia contaminants (≥10 % of the target
+   flux, Δmag < 2.5),
 5. runs aperture photometry in parallel (`prose.SequenceParallel`),
 6. performs automatic differential photometry (Broeg et al. 2005), or uses the
    comparison stars you pass with `--cID`,
@@ -353,15 +353,33 @@ entirely).
 
 ### Custom aperture grid
 
-By default the apertures start at the target FWHM and stop at least
-`--annulus_gap` pixels (default 10) inside the inner sky annulus, so that stellar
-wings do not bias the sky estimate. The annulus is nominally 20–30 px moved
-outward by the gap (30–40 px by default). With `--annulus_pix RIN,ROUT`, the
-supplied radii set the nominal ring and the automatic apertures extend up to
-its inner edge without an additional gap. The ring is shifted
-inward to exclude any Gaia source contributing ≥10% of the target flux
-(Δmag < 2.5); if that leaves no room for the gap, it is reduced with a warning
-(`--annulus_gap 0` lets the apertures reach the ring). The Gaia result is cached
+By default the geometry scales with the reference-frame FWHM, so focused and
+defocused stars get comparable apertures and sky:
+
+| Quantity | Default |
+|---|---|
+| Aperture radii | 1 → 3 FWHM (inclusive), in 2 px steps |
+| Inner sky radius | largest aperture + `--annulus_gap` (default 1 FWHM, at least 10 px) |
+| Outer sky radius | sky area ≥ 5× the largest aperture's area, ring at least 10 px wide |
+
+For example, FWHM = 5 px gives apertures 5–15 px and a 25–41.8 px ring;
+FWHM = 12 px gives apertures 12–36 px and a 48–93.7 px ring. The gap keeps
+stellar wings out of the sky estimate, and the area ratio keeps sky noise
+small next to the aperture's.
+
+The whole ring must stay 2 px inside the nearest Gaia source contributing ≥10%
+of the target flux (Δmag < 2.5). When a neighbour is in the way, the pipeline
+first drops the largest apertures, then shrinks the ring to its 10 px minimum
+width, and finally falls back to a single FWHM aperture with a reduced gap.
+Each step that lowers the requested gap or sky area logs a warning; if even the
+last step would enclose the neighbour, the run stops and asks for a custom grid.
+With `--annulus_pix RIN,ROUT`, the supplied radii set the nominal ring (still
+shifted inward off contaminants) and the automatic apertures extend up to its
+inner edge without a gap.
+
+If the selected aperture is the largest in the grid, the log warns that the
+optimum probably lies outside the grid; inspect the field or pass a wider
+`--aper_radii`/`--annulus` grid. The Gaia result is cached
 under `~/.cache/prose_photometry/gaia/` (keyed by target coordinates); if Gaia
 is unreachable on a later run the cached result is reused, and if no cache
 exists no contaminants are excluded. To set an explicit grid (and skip the Gaia

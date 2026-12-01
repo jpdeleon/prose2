@@ -469,8 +469,10 @@ def test_contaminant_seps_excludes_faint_neighbour():
     assert contam.size == 0  # dmag 3 -> ~6% flux, below the 10% threshold
 
 
-def test_sky_annulus_nominal_twenty_to_thirty_pix_without_contaminants():
-    rin, rout = rp._sky_annulus_pix(fwhm=5.0, contam_seps=np.array([]))
+def test_sky_annulus_keeps_nominal_ring_without_contaminants():
+    rin, rout = rp._sky_annulus_pix(
+        fwhm=5.0, contam_seps=np.array([]), annulus_pix=(20, 30)
+    )
     assert (rin, rout) == (20.0, 30.0)
 
 
@@ -483,14 +485,18 @@ def test_sky_annulus_respects_explicit_override():
 
 def test_sky_annulus_shifts_inward_to_exclude_contaminant():
     # contaminant at 25 px sits inside the nominal 20-30 px ring
-    rin, rout = rp._sky_annulus_pix(fwhm=5.0, contam_seps=np.array([25.0]))
+    rin, rout = rp._sky_annulus_pix(
+        fwhm=5.0, contam_seps=np.array([25.0]), annulus_pix=(20, 30)
+    )
     assert rout < 25.0  # ring pulled inside the contaminant
     assert rout == 25.0 - rp.CONTAM_MARGIN_PIX
     assert rin < rout
 
 
 def test_sky_annulus_ignores_contaminant_beyond_nominal_ring():
-    rin, rout = rp._sky_annulus_pix(fwhm=5.0, contam_seps=np.array([80.0]))
+    rin, rout = rp._sky_annulus_pix(
+        fwhm=5.0, contam_seps=np.array([80.0]), annulus_pix=(20, 30)
+    )
     assert (rin, rout) == (20.0, 30.0)  # distant contaminant leaves ring nominal
 
 
@@ -508,13 +514,11 @@ def test_aperture_radii_never_empty_when_no_room():
 def test_bright_contaminant_yields_smaller_aperture_than_faint_neighbour():
     """End-to-end via the helpers: a >=10%-flux neighbour shrinks the aperture."""
     fwhm = 5.0
-    # contaminant at 25 px sits inside the default 20-30 px annulus
-    bright = rp._contaminant_seps(np.array([25.0]), np.array([13.0]), 12.0)  # dmag 1
-    faint = rp._contaminant_seps(np.array([25.0]), np.array([17.0]), 12.0)  # dmag 5
-    rin_bright, _ = rp._sky_annulus_pix(fwhm, bright)
-    rin_faint, _ = rp._sky_annulus_pix(fwhm, faint)
-    aper_bright = rp._aperture_radii_pix(fwhm, rin_bright)
-    aper_faint = rp._aperture_radii_pix(fwhm, rin_faint)
+    # contaminant at 35 px sits inside the default automatic annulus
+    bright = rp._contaminant_seps(np.array([35.0]), np.array([13.0]), 12.0)  # dmag 1
+    faint = rp._contaminant_seps(np.array([35.0]), np.array([17.0]), 12.0)  # dmag 5
+    aper_bright, _, _ = rp._auto_geometry_pix(fwhm, bright)
+    aper_faint, _, _ = rp._auto_geometry_pix(fwhm, faint)
     assert aper_bright.max() < aper_faint.max()
 
 
