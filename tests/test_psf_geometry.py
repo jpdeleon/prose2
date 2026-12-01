@@ -1,0 +1,332 @@
+"""Automatic aperture grid, sky annulus and cutout size sized from the PSF light."""
+
+import logging
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from scipy.ndimage import gaussian_filter
+
+from prose.scripts import psf_extent as pe
+from prose.scripts import run_photometry as rp
+
+
+def _extent(r90, r99):
+    return rp.PsfExtent(r90, r99, "epsf")
+
+
+def _sky_to_aperture_area(radii, rin, rout):
+    return (rout**2 - rin**2) / float(np.max(radii)) ** 2
+
+
+def _donut_stamp(r_out, size, seeing=4.0):
+    y, x = np.indices((size, size))
+    c = (size - 1) / 2
+    r = np.hypot(x - c, y - c)
+    ring = ((r <= r_out) & (r >= 0.4 * r_out)).astype(float)
+    return gaussian_filter(ring, seeing / 2.3548)
+
+
+# ---------------------------------------------------------------- gap
+
+
+@pytest.mark.parametrize(
+    "r99, expected", [(6.0, 10.0), (20.0, 10.0), (30.0, 15.0), (50.0, 25.0)]
+)
+def test_auto_gap_is_half_r99_with_ten_pixel_floor(r99, expected):
+    assert rp._auto_gap_pix(r99) == expected
+
+
+def test_explicit_gap_is_used_as_given():
+    assert rp._auto_gap_pix(40.0, 3.0) == 3.0
+
+
+# ------------------------------------------------- uncontaminated field
+
+
+def test_default_grid_runs_from_r90_to_two_r99_inclusive():
+    radii, rin, rout = rp._auto_geometry_pix(_extent(4.0, 6.0), np.array([]))
+
+    np.testing.assert_allclose(radii, [4.0, 6.0, 8.0, 10.0, 12.0])
+    assert rin == 12.0 + 10.0
+    assert rout == pytest.approx(np.sqrt(22.0**2 + rp.SKY_AREA_RATIO * 12.0**2))
+
+
+@pytest.mark.parametrize(
+    "r90, r99", [(2.0, 2.5), (4.6, 6.4), (10.6, 12.8), (19.7, 22.1), (29.1, 31.8)]
+)
+def test_default_geometry_follows_psf_light(r90, r99):
+    radii, rin, rout = rp._auto_geometry_pix(_extent(r90, r99), np.array([]))
+
+    assert radii[0] == r90
+    assert radii.max() <= rp.APER_MAX_R99 * r99 + 1e-9
+    assert radii.max() > rp.APER_MAX_R99 * r99 - rp.APER_STEP_PIX
+    assert rin - radii.max() == pytest.approx(rp._auto_gap_pix(r99))
+    assert rout - rin >= rp.MIN_ANNULUS_WIDTH_PIX
+    assert _sky_to_aperture_area(radii, rin, rout) >= rp.SKY_AREA_RATIO - 1e-9
+
+
+def test_donut_gets_smaller_geometry_than_gaussian_of_same_fwhm():
+    fwhm = 17.0  # Gaussian-fit FWHM of a 10 px ring blurred by 4 px seeing
+    donut = pe.enclosed_energy_radii(_donut_stamp(10.0, 81), fwhm)
+    radii_d, rin_d, rout_d = rp._auto_geometry_pix(donut, np.array([]))
+    radii_g, rin_g, rout_g = rp._auto_geometry_pix(
+        pe.gaussian_extent(fwhm), np.array([])
+    )
+
+    assert donut.source == "epsf"
+    assert radii_d.max() < radii_g.max()
+    assert rout_d < rout_g
+
+
+def test_small_psf_ring_keeps_minimum_width():
+    _, rin, rout = rp._auto_geometry_pix(_extent(2.0, 2.5), np.array([]))
+
+    assert rout - rin == pytest.approx(rp.MIN_ANNULUS_WIDTH_PIX)
+
+
+def test_degenerate_extent_still_gives_one_aperture():
+    radii, _, _ = rp._auto_geometry_pix(_extent(6.0, 2.0), np.array([]))
+
+    np.testing.assert_allclose(radii, [6.0])
+
+
+def test_explicit_gap_moves_ring():
+    radii, rin, _ = rp._auto_geometry_pix(_extent(10.0, 13.0), np.array([]), gap=3.0)
+
+    assert rin == pytest.approx(radii.max() + 3.0)
+
+
+def test_distant_contaminant_leaves_default_geometry():
+    extent = _extent(4.0, 6.0)
+
+    np.testing.assert_array_equal(
+        rp._auto_geometry_pix(extent, np.array([80.0]))[0],
+        rp._auto_geometry_pix(extent, np.array([]))[0],
+    )
+
+
+# ---------------------------------------------------- contaminated field
+
+
+def test_contaminant_shrinks_apertures_but_keeps_sky_area_and_gap():
+    radii, rin, rout = rp._auto_geometry_pix(_extent(4.0, 6.0), np.array([33.0]))
+
+    np.testing.assert_allclose(radii, [4.0, 6.0, 8.0, 10.0])
+    assert rout <= 33.0 - rp.CONTAM_MARGIN_PIX
+    assert rin - radii.max() == pytest.approx(10.0)
+    assert _sky_to_aperture_area(radii, rin, rout) >= rp.SKY_AREA_RATIO - 1e-9
+
+
+def test_tight_neighbour_relaxes_sky_area_before_gap():
+    radii, rin, rout = rp._auto_geometry_pix(_extent(12.0, 16.0), np.array([35.0]))
+
+    np.testing.assert_allclose(radii, [12.0])
+    assert rin == pytest.approx(22.0)  # 10 px gap kept
+    assert rout == pytest.approx(rin + rp.MIN_ANNULUS_WIDTH_PIX)
+    assert rout <= 35.0 - rp.CONTAM_MARGIN_PIX
+
+
+def test_very_tight_neighbour_reduces_gap_to_single_aperture():
+    radii, rin, rout = rp._auto_geometry_pix(_extent(5.0, 7.0), np.array([22.0]))
+
+    np.testing.assert_allclose(radii, [5.0])
+    assert rout <= 22.0 - rp.CONTAM_MARGIN_PIX
+    assert rout - rin >= 5.0
+    assert rin - radii.max() >= rp.APER_STEP_PIX
+
+
+def test_impossible_ring_raises():
+    with pytest.raises(ValueError, match="uncontaminated sky annulus"):
+        rp._auto_geometry_pix(_extent(20.0, 25.0), np.array([25.0]))
+
+
+# ------------------------------------------------- gaia_aperture_radii
+
+
+class _Reference:
+    fwhm = 5.0
+    header = {"PIXSCALE": 0.4}
+    telescope = SimpleNamespace(pixel_scale=0.4)
+
+
+@pytest.fixture
+def no_gaia(monkeypatch):
+    monkeypatch.setattr(rp, "_gaia_catalog_df", lambda *a, **k: None)
+
+
+def test_reference_extent_falls_back_to_gaussian_without_epsf():
+    assert rp._reference_psf_extent(_Reference()) == pe.gaussian_extent(5.0)
+
+
+def test_reference_extent_measures_epsf_stamp():
+    ref = SimpleNamespace(fwhm=17.0, epsf=SimpleNamespace(data=_donut_stamp(10.0, 81)))
+
+    extent = rp._reference_psf_extent(ref)
+
+    assert extent.source == "epsf"
+    assert extent.r99 < pe.gaussian_extent(17.0).r99
+
+
+def test_gaia_radii_default_uses_psf_light(no_gaia):
+    radii, rin, rout = rp.gaia_aperture_radii(_Reference(), 0, None)
+    expected = rp._auto_geometry_pix(pe.gaussian_extent(5.0), np.array([]))
+
+    np.testing.assert_array_equal(radii, expected[0])
+    assert (rin, rout) == expected[1:]
+
+
+def test_gaia_radii_explicit_gap(no_gaia):
+    radii, rin, _ = rp.gaia_aperture_radii(_Reference(), 0, None, annulus_gap=19.0)
+
+    assert rin == pytest.approx(radii.max() + 19.0)
+
+
+def test_gaia_radii_manual_annulus_is_unchanged(no_gaia):
+    radii, rin, rout = rp.gaia_aperture_radii(
+        _Reference(), 0, None, annulus_pix=(30.0, 50.0), annulus_gap=19.0
+    )
+
+    assert (rin, rout) == (30.0, 50.0)
+    np.testing.assert_array_equal(radii, np.arange(5.0, 30.0, rp.APER_STEP_PIX))
+
+
+def test_gaia_radii_warns_when_sky_area_is_relaxed(monkeypatch, caplog):
+    monkeypatch.setattr(rp, "_gaia_catalog_df", lambda *a, **k: None)
+    monkeypatch.setattr(
+        rp, "_auto_geometry_pix", lambda *a, **k: (np.array([12.0]), 24.0, 34.0)
+    )
+
+    with caplog.at_level(logging.WARNING, logger="prose_run_photometry"):
+        rp.gaia_aperture_radii(_Reference(), 0, None)
+
+    assert "sky annulus area" in caplog.text
+
+
+# ------------------------------------------------- adaptive cutout size
+
+
+def _truncating_refit(true_fwhm, calls):
+    """Fake refit: a stamp of side ``size`` measures at most size / 2.5 px."""
+
+    def refit(ref, size, centroid_method):
+        calls.append(size)
+        return SimpleNamespace(fwhm=min(true_fwhm, size / 2.5))
+
+    return refit
+
+
+def test_cutout_grows_until_defocused_star_fits(monkeypatch):
+    calls = []
+    monkeypatch.setattr(rp, "_refit_reference_psf", _truncating_refit(30.0, calls))
+    ref = SimpleNamespace(fwhm=rp.CUTOUT_SIZE / 2.5)  # clipped at 35 px
+
+    ref, size = rp.adapt_cutout_size(ref, None)
+
+    assert calls == [71, 143, 151]
+    assert size == 151
+    assert ref.fwhm == 30.0
+
+
+def test_cutout_shrinks_after_clipped_overestimate(monkeypatch):
+    calls = []
+
+    def refit(ref, size, centroid_method):
+        calls.append(size)
+        return SimpleNamespace(fwhm=34.2)
+
+    monkeypatch.setattr(rp, "_refit_reference_psf", refit)
+
+    _, size = rp.adapt_cutout_size(SimpleNamespace(fwhm=62.0), None)
+
+    assert calls == [pe.MAX_CUTOUT_SIZE, 173]
+    assert size == 173
+
+
+def test_cutout_growth_stops_after_max_iterations(monkeypatch):
+    calls = []
+    monkeypatch.setattr(rp, "_refit_reference_psf", _truncating_refit(1e3, calls))
+
+    _, size = rp.adapt_cutout_size(SimpleNamespace(fwhm=14.0), None)
+
+    assert len(calls) <= rp.MAX_CUTOUT_ITERATIONS
+    assert size <= pe.MAX_CUTOUT_SIZE
+
+
+def test_focused_star_keeps_default_cutout(monkeypatch):
+    calls = []
+    monkeypatch.setattr(rp, "_refit_reference_psf", _truncating_refit(4.0, calls))
+    ref = SimpleNamespace(fwhm=4.0)
+
+    out, size = rp.adapt_cutout_size(ref, None)
+
+    assert (out, size, calls) == (ref, rp.CUTOUT_SIZE, [])
+
+
+@pytest.mark.parametrize("fwhm, warns", [(4.0, False), (20.0, True)])
+def test_explicit_cutout_is_kept(monkeypatch, caplog, fwhm, warns):
+    calls = []
+    monkeypatch.setattr(rp, "_refit_reference_psf", _truncating_refit(fwhm, calls))
+
+    with caplog.at_level(logging.WARNING, logger="prose_run_photometry"):
+        _, size = rp.adapt_cutout_size(SimpleNamespace(fwhm=fwhm), 41)
+
+    assert (size, calls) == (41, [])
+    assert ("may clip stars" in caplog.text) is warns
+
+
+# ------------------------------------------------------------ CLI
+
+
+BASE_ARGS = ["--target_name", "X", "--data_dir", "data", "--results_dir", "out"]
+
+
+def test_cli_default_gap_is_automatic():
+    assert rp.parse_args(BASE_ARGS).annulus_gap is None
+
+
+def test_cli_default_cutout_is_automatic():
+    assert rp.parse_args(BASE_ARGS).cutout_size is None
+
+
+def test_cli_explicit_cutout():
+    assert rp.parse_args([*BASE_ARGS, "--cutout_size", "51"]).cutout_size == 51
+
+
+# ------------------------------------------------- edge-aperture warning
+
+
+@pytest.mark.parametrize(
+    "apertures",
+    [np.array([5.0, 7.0, 9.0]), np.array([[5.0, 7.0, 9.0], [5.1, 7.1, 9.1]])],
+)
+def test_warns_when_best_aperture_is_largest(apertures, caplog):
+    diff = SimpleNamespace(apertures=apertures, aperture=2)
+
+    with caplog.at_level(logging.WARNING, logger="prose_run_photometry"):
+        assert rp._warn_if_edge_aperture("rp", diff) is True
+
+    assert "largest aperture" in caplog.text
+
+
+def test_no_warning_for_interior_aperture(caplog):
+    diff = SimpleNamespace(apertures=np.array([5.0, 7.0, 9.0]), aperture=1)
+
+    with caplog.at_level(logging.WARNING, logger="prose_run_photometry"):
+        assert rp._warn_if_edge_aperture("rp", diff) is False
+
+    assert caplog.text == ""
+
+
+def test_single_aperture_grid_does_not_warn():
+    diff = SimpleNamespace(apertures=np.array([5.0]), aperture=0)
+
+    assert rp._warn_if_edge_aperture("rp", diff) is False
+
+
+@pytest.mark.parametrize(
+    "diff",
+    [SimpleNamespace(aperture=0), SimpleNamespace(apertures=None, aperture=0)],
+)
+def test_missing_aperture_grid_does_not_warn(diff):
+    assert rp._warn_if_edge_aperture("rp", diff) is False

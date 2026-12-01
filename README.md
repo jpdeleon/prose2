@@ -112,9 +112,9 @@ For each photometric band it:
 1. groups frames per band for the requested target,
 2. builds a per-band reference image and detects sources,
 3. identifies the target via WCS / Gaia cross-match (or an explicit `--tID`),
-4. sizes the sky annulus to exclude Gaia contaminants (≥10 % of the target
-   flux, Δmag < 2.5) and sets aperture radii from the target FWHM up to that
-   annulus,
+4. sizes the star cutouts to the reference FWHM, then sets aperture radii and a
+   sky annulus from where the stacked star's light actually lies, kept clear of
+   Gaia contaminants (≥10 % of the target flux, Δmag < 2.5),
 5. runs aperture photometry in parallel (`prose.SequenceParallel`),
 6. performs automatic differential photometry (Broeg et al. 2005), or uses the
    comparison stars you pass with `--cID`,
@@ -353,15 +353,49 @@ entirely).
 
 ### Custom aperture grid
 
-By default the apertures start at the target FWHM and stop at least
-`--annulus_gap` pixels (default 10) inside the inner sky annulus, so that stellar
-wings do not bias the sky estimate. The annulus is nominally 20–30 px moved
-outward by the gap (30–40 px by default). With `--annulus_pix RIN,ROUT`, the
-supplied radii set the nominal ring and the automatic apertures extend up to
-its inner edge without an additional gap. The ring is shifted
-inward to exclude any Gaia source contributing ≥10% of the target flux
-(Δmag < 2.5); if that leaves no room for the gap, it is reduced with a warning
-(`--annulus_gap 0` lets the apertures reach the ring). The Gaia result is cached
+By default the geometry is sized from where the target-band reference star's
+light actually lies, not from its Gaussian FWHM alone. A defocused star is a
+ring, and a Gaussian fit to a ring overstates its size: 99% of a ring's light
+falls within about 0.6–0.9 FWHM, against 1.29 FWHM for a Gaussian. The pipeline
+therefore measures **r90** and **r99**, the radii enclosing 90% and 99% of the
+light, from the azimuthal-median profile of the stacked reference star (the
+ePSF). It falls back to the Gaussian values (0.91 and 1.29 FWHM) when the stamp
+cannot be measured, and logs which one it used (`PSF light: r90=…, r99=…`).
+
+| Quantity | Default |
+|---|---|
+| Aperture radii | r90 → 2 × r99 (inclusive), in 2 px steps |
+| Inner sky radius | largest aperture + `--annulus_gap` (default 0.5 × r99, at least 10 px) |
+| Outer sky radius | sky area ≥ 5× the largest aperture's area, ring at least 10 px wide |
+
+For example, an in-focus star with FWHM 4 px gives apertures 4–12 px and a
+22–35 px ring. A ring-shaped star with outer radius 20 px (Gaussian-fit FWHM
+≈ 34 px) gives apertures 20–48 px and a 60–123 px ring, instead of the 34–102 px
+apertures that 1–3 FWHM would give. The gap keeps stellar wings out of the sky
+estimate, and the area ratio keeps sky noise small next to the aperture's.
+
+**Star cutouts.** The ePSF is a median of square cutouts around the detected
+stars. A fixed 35 px cutout clips any star wider than about 17 px in radius,
+and the PSF fit is then wrong. By default (`--cutout_size` not given) the
+cutout starts at 35 px and is resized to span ±2.5 FWHM (odd, 35–201 px). The
+reference stars are re-cut and refit until the size settles (at most 4 rounds),
+and the final size is used for all frames, the plots and the default
+`--edge_margin`. An explicit `--cutout_size` is kept as given, with a warning
+when it is likely to clip the stars.
+
+The whole ring must stay 2 px inside the nearest Gaia source contributing ≥10%
+of the target flux (Δmag < 2.5). When a neighbour is in the way, the pipeline
+first drops the largest apertures, then shrinks the ring to its 10 px minimum
+width, and finally falls back to a single r90 aperture with a reduced gap.
+Each step that lowers the requested gap or sky area logs a warning; if even the
+last step would enclose the neighbour, the run stops and asks for a custom grid.
+With `--annulus_pix RIN,ROUT`, the supplied radii set the nominal ring (still
+shifted inward off contaminants) and the automatic apertures extend up to its
+inner edge without a gap.
+
+If the selected aperture is the largest in the grid, the log warns that the
+optimum probably lies outside the grid; inspect the field or pass a wider
+`--aper_radii`/`--annulus` grid. The Gaia result is cached
 under `~/.cache/prose_photometry/gaia/` (keyed by target coordinates); if Gaia
 is unreachable on a later run the cached result is reused, and if no cache
 exists no contaminants are excluded. To set an explicit grid (and skip the Gaia
