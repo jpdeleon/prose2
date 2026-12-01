@@ -97,7 +97,22 @@ flowchart LR
 ```
 
 Centroid refinement uses a quadratic peak fit for compact PSFs and switches to
-center-of-mass for broad or defocused PSFs. Its cutout and displacement limit
+center-of-mass for broad or defocused PSFs. A source also uses center-of-mass
+when its quadratic and center-of-mass positions disagree by more than
+max(1 px, 0.15 FWHM) and the rim around the center of mass is brighter than
+its center by more than three times the local background noise (MAD of the
+centroid box border). This distinguishes a ring from a compact star with a nearby
+companion. A quadratic fit can lock onto the brightest part of a
+ring-shaped defocused star, whose per-frame FWHM can be far below its size
+(#106). The center of mass is taken above the median of the box border, so the
+sky does not pull it toward the starting position. Under `auto`, each source's
+method is chosen from the reference and up to five aligned exposures spread
+over that band's run. A reference COM choice is retained, and two sampled
+COM votes promote a quadratic choice (one if only one sample is usable).
+The resulting method is shared by all workers, so the
+aperture center does not alternate between the two estimators. A quadratic
+fit that is invalid or moves too far still falls back to center-of-mass in
+that frame. Its cutout and displacement limit
 scale with measured FWHM; invalid or excessive corrections fall back to the
 original connected-region centroid. Per-source method, shift, and validity
 diagnostics are retained on each image.
@@ -112,9 +127,9 @@ For each photometric band it:
 1. groups frames per band for the requested target,
 2. builds a per-band reference image and detects sources,
 3. identifies the target via WCS / Gaia cross-match (or an explicit `--tID`),
-4. sizes the sky annulus to exclude Gaia contaminants (≥10 % of the target
-   flux, Δmag < 2.5) and sets aperture radii from the target FWHM up to that
-   annulus,
+4. sizes the star cutouts to the reference FWHM, then sets aperture radii and a
+   sky annulus from where the stacked star's light actually lies, kept clear of
+   Gaia contaminants (≥10 % of the target flux, Δmag < 2.5),
 5. runs aperture photometry in parallel (`prose.SequenceParallel`),
 6. performs automatic differential photometry (Broeg et al. 2005), or uses the
    comparison stars you pass with `--cID`,
@@ -261,7 +276,7 @@ existing text such as star IDs, and the panel edge
 | Target | `--target_name` (required), `--target_coord`, `--tID`, `--cID`, `--avoid_cids` |
 | Input / output | `--data_dir`, `--results_dir`, `--glob`, `--overwrite` |
 | Bands & reference | `--bands`, `--ref_band`, `--refid`, `--ref_select`, `--ref_select_top_k` |
-| Apertures | `--aper_radii`, `--annulus`, `--aper_unit` (see below) |
+| Apertures | `--annulus_gap`, `--annulus_pix`, `--aper_radii`, `--annulus`, `--aper_unit` (see below) |
 | Detection / PSF / alignment | `--min_star_separation`, `--min_star_area`, `--max_num_stars`, `--n_stars_align`, `--cutout_size`, `--centroid_method`, `--ccd_trim` |
 | Time & plots | `--use_barycorrpy`, `--bin_size_minutes`, `--plot_gaia_sources`, `--gif`, `--gif_stride` |
 | Light-curve cleaning | `--sig_bkg`, `--sig_fwhm`, `--sig_dx`, `--sig_dy`, `--sig_flux`, `--flux_poly_deg` |
@@ -347,19 +362,75 @@ into each cutout's WCS) on the target zoom panels of the `*_apertures.png` and
 `*_stacks.png` figures. Neighbouring sources are labelled with their delta G
 magnitude in the aperture plot; the stack plot shows markers without magnitude
 text. This lets you see which Gaia stars the sky annulus was sized to exclude.
-It reuses the per-run Gaia cache, so the only extra query happens when you
+It reuses the cached Gaia cone, so the only extra query happens when you
 combine it with an explicit `--aper_radii` grid (which otherwise skips Gaia
 entirely).
 
 ### Custom aperture grid
 
-By default the aperture runs from the target FWHM up to the inner sky annulus.
-The sky annulus is nominally 6–10×FWHM but is shifted inward to exclude any
-Gaia source contributing ≥10% of the target flux (Δmag < 2.5), and `rout` is
-clamped to 100 px when the FWHM is large (defocus). The Gaia result is cached
-under `~/.cache/prose_photometry/gaia/` (keyed by target coordinates); if Gaia
-is unreachable on a later run the cached result is reused, and if no cache
-exists an FWHM-only annulus is used. To set an explicit grid (and skip the Gaia
+By default the geometry is sized from where the target-band reference star's
+light actually lies, not from its Gaussian FWHM alone. A defocused star is a
+ring, and a Gaussian fit to a ring overstates its size: 99% of a ring's light
+falls within about 0.6–0.9 FWHM, against 1.29 FWHM for a Gaussian. The pipeline
+therefore measures **r90** and **r99**, the radii enclosing 90% and 99% of the
+light, from the azimuthal-median profile of the stacked reference star (the
+ePSF). It falls back to the Gaussian values (0.91 and 1.29 FWHM) when the stamp
+cannot be measured, and logs which one it used (`PSF light: r90=…, r99=…`).
+
+| Quantity | Default |
+|---|---|
+| Aperture radii | r90 → 2 × r99 (inclusive), in 2 px steps |
+| Inner sky radius | largest aperture + `--annulus_gap` (default 0.5 × r99, at least 10 px) |
+| Outer sky radius | sky area ≥ 5× the largest aperture's area, ring at least 10 px wide |
+
+For example, an in-focus star with FWHM 4 px gives apertures 4–12 px and a
+22–35 px ring. A ring-shaped star with outer radius 20 px (Gaussian-fit FWHM
+≈ 34 px) gives apertures 20–48 px and a 60–123 px ring, instead of the 34–102 px
+apertures that 1–3 FWHM would give. The gap keeps stellar wings out of the sky
+estimate, and the area ratio keeps sky noise small next to the aperture's.
+
+**Star cutouts.** The ePSF is a median of square cutouts around the detected
+stars. A fixed 35 px cutout clips any star wider than about 17 px in radius,
+and the PSF fit is then wrong. By default (`--cutout_size` not given) the
+cutout starts at 35 px and is resized to span ±2.5 FWHM (odd, 35–201 px). The
+reference stars are re-cut and refit until the size settles (at most 4 rounds),
+and the final size is used for all frames, the plots and the default
+`--edge_margin`. An explicit `--cutout_size` is kept as given, with a warning
+when it is likely to clip the stars.
+
+The whole ring must stay 2 px inside the nearest Gaia source contributing ≥10%
+of the target flux (Δmag < 2.5). When a neighbour is in the way, the pipeline
+first drops the largest apertures, then shrinks the ring to its 10 px minimum
+width, and finally falls back to a single r90 aperture with a reduced gap.
+Each step that lowers the requested gap or sky area logs a warning; if even the
+last step would enclose the neighbour, the run stops and asks for a custom grid.
+With `--annulus_pix RIN,ROUT`, the supplied radii set the nominal ring (still
+shifted inward off contaminants) and the automatic apertures extend up to its
+inner edge without a gap.
+
+If the selected aperture is the largest in the grid, the log warns that the
+optimum probably lies outside the grid; inspect the field or pass a wider
+`--aper_radii`/`--annulus` grid.
+
+Gaia rows are cached as raw J2015.5 cones under
+`~/.cache/prose_photometry/gaia_cone/v2/`, named by center and radius (e.g.
+`ra243.94088_dec+17.02390_gaiadr2_r23.9am.csv`; the radius is rounded down, so
+a name never claims more sky than was queried). A frame needs a cone of one
+frame diagonal around the target, and any cached cone containing it is reused,
+whatever the instrument or observing date. The rows are then propagated to the
+frame date and trimmed to the frame with its WCS. Gaia is queried only when no
+cached cone covers the frame (for example, a wider-field instrument), and a new
+cone is 10% plus 1 arcmin wider than needed. Cones are downloaded completely,
+in synchronous TAP pages of 2,000 rows keyed on Gaia `source_id` (30 s per
+service attempt; later pages start with the service that answered the previous
+one, so a stalled archive costs one timeout per cone, not one per page),
+keeping only the designation, `source_id`, position, proper motion and G
+magnitude; a cone is cached only after its last page arrives. The
+reference-WCS check and target proper-motion lookup reuse covering cones. If
+Gaia is unreachable, the widest overlapping cached cone is used with a warning,
+and if none exists an FWHM-only annulus is used (#105). Automatic sizing logs
+this fallback so muscatdb can display the completed job as “Done with
+warnings.” To set an explicit grid (and skip the Gaia
 query entirely), use `--aper_radii MIN,MAX,DR` together with
 `--annulus RIN,ROUT`. The grid is **inclusive of MAX** (`10,20,2` →
 `[10, 12, 14, 16, 18, 20]`). `--aper_unit` selects the unit for both flags:
@@ -375,7 +446,8 @@ python -m prose.scripts.run_photometry ... \
 ```
 
 `--annulus` is required whenever `--aper_radii` is given, and `--annulus` /
-`--aper_unit` only apply together with `--aper_radii`.
+`--aper_unit` only apply together with `--aper_radii`. `--annulus_gap` applies
+only when both the aperture radii and sky annulus radii are automatic.
 
 ### Reliability notes
 
@@ -462,9 +534,9 @@ python -m prose.scripts.run_photometry ... \
   matching, Gaia aperture sizing, nearby-star screening, plots and BJD. The log
   names the Gaia source, its proper motion, and how far it moved. When several
   sources pass, the one closest to the coordinate at J2000, J2015.5 or the
-  observing date wins, and a warning asks you to check the target. The Gaia
-  field cache is keyed to the observation epoch (0.1 yr), because its rows
-  are propagated to the frame date. If Gaia is
+  observing date wins, and a warning asks you to check the target. Cached
+  Gaia cones hold J2015.5 rows and are propagated to each frame's date at run
+  time, so one cone serves every epoch. If Gaia is
   unreachable, the frame has no date, or no source matches, the input
   coordinate is used unchanged with a warning. Where a step needs the target's
   Gaia row (annulus contamination, the nearby-stars table, the cutout

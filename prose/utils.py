@@ -902,23 +902,22 @@ def check_skycoord(skycoord):
 def _run_with_timeout(func, timeout):
     """Run *func* (blocking I/O) under a hard wall-clock *timeout* in seconds.
 
-    astroquery's synchronous TAP calls have no timeout and hang indefinitely
-    when the remote service stalls, blocking the whole pipeline. We run the
-    call in a worker thread and abandon it if it overruns. ``socket`` default
-    timeout is set so the abandoned thread's connection actually closes instead
-    of lingering. Raises ``concurrent.futures.TimeoutError`` on overrun.
+    A stalled library call must neither block fallback to the next service
+    nor be joined during interpreter shutdown after photometry succeeds.
     """
     import concurrent.futures
-    import socket
+    import threading
 
-    previous_timeout = socket.getdefaulttimeout()
-    socket.setdefaulttimeout(timeout)
-    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-    try:
-        return executor.submit(func).result(timeout=timeout)
-    finally:
-        socket.setdefaulttimeout(previous_timeout)
-        executor.shutdown(wait=False)
+    result = concurrent.futures.Future()
+
+    def run():
+        try:
+            result.set_result(func())
+        except BaseException as exc:
+            result.set_exception(exc)
+
+    threading.Thread(target=run, daemon=True).start()
+    return result.result(timeout=timeout)
 
 
 ARI_TAP_URL = "https://gaia.ari.uni-heidelberg.de/tap"
@@ -957,12 +956,28 @@ def _with_designation_column(table):
     return table
 
 
-def gaia_query(center, fov, *args, limit=10000, circular=True, timeout=NETWORK_TIMEOUT_S):
+def gaia_query(
+    center,
+    fov,
+    *args,
+    limit=10000,
+    circular=True,
+    timeout=NETWORK_TIMEOUT_S,
+    after_source_id=None,
+    prefer=None,
+):
     """Query Gaia DR2 around *center*, brightest sources first.
 
+    With *after_source_id* the rows are instead those with a larger
+    ``source_id``, in ``source_id`` order, so a large cone can be read in
+    pages of *limit* rows (keyset paging).
+
     The ESA archive is tried first, then the ARI Heidelberg mirror, then VizieR,
-    each bounded by *timeout* seconds. The error of the last service is raised
-    when all of them fail.
+    each bounded by *timeout* seconds. *prefer* ("ESA", "ARI" or "VizieR")
+    moves that service to the front, so the pages of one cone can stay on the
+    service that answered the first page instead of re-waiting on a stalled
+    one. The answering service is recorded in ``table.meta["gaia_service"]``.
+    The error of the last service is raised when all of them fail.
 
     https://gea.esac.esa.int/archive/documentation/GEDR3/Gaia_archive/chap_datamodel/sec_dm_main_tables/ssec_dm_gaia_source.html
     """
@@ -988,7 +1003,7 @@ def gaia_query(center, fov, *args, limit=10000, circular=True, timeout=NETWORK_T
 
     fields = ",".join(args) or "*"
 
-    def _adql(table_name, projection, ra_col, dec_col, mag_col):
+    def _adql(table_name, projection, ra_col, dec_col, mag_col, id_col):
         if circular:
             condition = (
                 f"1=CONTAINS(POINT('ICRS', {ra_col}, {dec_col}), "
@@ -999,9 +1014,13 @@ def gaia_query(center, fov, *args, limit=10000, circular=True, timeout=NETWORK_T
                 f"{ra_col} BETWEEN {ra-ra_fov/2} AND {ra+ra_fov/2} AND "
                 f"{dec_col} BETWEEN {dec-dec_fov/2} AND {dec+dec_fov/2}"
             )
+        order_col = mag_col
+        if after_source_id is not None:
+            condition = f"{condition} AND {id_col} > {int(after_source_id)}"
+            order_col = id_col
         return (
             f"select top {limit} {projection} from {table_name} where "
-            f"{condition} order by {mag_col}"
+            f"{condition} order by {order_col}"
         )
 
     def _vizier():
@@ -1009,23 +1028,31 @@ def gaia_query(center, fov, *args, limit=10000, circular=True, timeout=NETWORK_T
             _VIZIER_GAIA_COLUMNS.get(field.strip().lower(), field)
             for field in fields.split(",")
         )
-        query = _adql('"I/345/gaia2"', projection, "RA_ICRS", "DE_ICRS", "Gmag")
+        query = _adql(
+            '"I/345/gaia2"', projection, "RA_ICRS", "DE_ICRS", "Gmag", "Source"
+        )
         table = _query_tap(VIZIER_TAP_URL, query)
         for canonical, native in _VIZIER_GAIA_COLUMNS.items():
             if native in table.colnames:
                 table.rename_column(native, canonical)
         return table
 
-    official_query = _adql("gaiadr2.gaia_source", fields, "ra", "dec", "phot_g_mean_mag")
+    official_query = _adql(
+        "gaiadr2.gaia_source", fields, "ra", "dec", "phot_g_mean_mag", "source_id"
+    )
     services = (
         ("ESA", lambda: _query_esa(official_query)),
         ("ARI", lambda: _query_tap(ARI_TAP_URL, official_query)),
         ("VizieR", _vizier),
     )
+    # stable sort: the preferred service first, the others in their usual order
+    services = sorted(services, key=lambda service: service[0] != prefer)
 
     for name, query_service in services:
         try:
-            return _with_designation_column(_run_with_timeout(query_service, timeout))
+            table = _with_designation_column(_run_with_timeout(query_service, timeout))
+            table.meta["gaia_service"] = name
+            return table
         except Exception as exc:  # noqa: BLE001 - try the next service
             logging.getLogger("prose").warning(
                 f"{name} Gaia TAP query failed ({exc})"
