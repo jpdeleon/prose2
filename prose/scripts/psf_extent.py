@@ -33,8 +33,8 @@ SKY_BORDER_FRACTION = 0.8
 MIN_SKY_WIDTH_PIX = 2.0
 # Border brighter than this fraction of the peak means the star fills the stamp.
 TRUNCATION_LEVEL = 0.05
-# The star ends where its azimuthal-median profile first drops to this fraction
-# of the profile peak; light is integrated only out to there.
+# A drop below this fraction of peak surface brightness identifies the outskirts.
+# A later rise above it marks a separate source outside the stellar profile.
 PROFILE_EDGE_LEVEL = 0.002
 
 
@@ -111,7 +111,7 @@ def enclosed_energy_radii(stamp: np.ndarray | None, fwhm: float) -> PsfExtent:
     measured = _background_subtracted(stamp, r_light, r_sky)
     if measured is None:
         return fallback
-    growth = _median_growth_curve(*measured)
+    growth = _growth_curve(*measured)
     if growth is None:
         return fallback
     radii, cum = growth
@@ -121,34 +121,37 @@ def enclosed_energy_radii(stamp: np.ndarray | None, fwhm: float) -> PsfExtent:
     return PsfExtent(max(r90, 1.0), max(r99, r90, 1.0), "epsf")
 
 
-def _median_growth_curve(
+def _growth_curve(
     r: np.ndarray, values: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray] | None:
-    """Enclosed light vs outer radius from the azimuthal-median profile.
+    """Enclosed light vs outer radius from the azimuthal-mean profile.
 
-    Uses 1 px rings; each ring's light is its pixel count times its median, so
-    neighbours that survive the ePSF stack barely count. Integration stops
-    where the profile first falls to ``PROFILE_EDGE_LEVEL`` of its peak.
+    Accumulates sky-subtracted pixel flux in 1 px rings, including the faint
+    wings after the profile falls below ``PROFILE_EDGE_LEVEL`` of its peak.
+    A subsequent rise above that level cuts off the integration.
     Returns ``(outer_radii, cumulative_light)`` or ``None`` when the star has
     no positive light or never reaches that level (truncated).
     """
+    if not r.size:
+        return None
     ring = np.floor(r).astype(int)
-    n_rings = int(ring.max()) + 1
-    counts = np.bincount(ring, minlength=n_rings)
-    profile = np.array(
-        [np.median(values[ring == k]) if counts[k] else 0.0 for k in range(n_rings)]
-    )
+    counts = np.bincount(ring)
+    flux = np.bincount(ring, weights=values)
+    profile = np.divide(flux, counts, out=np.zeros_like(flux), where=counts > 0)
     k_peak = int(np.argmax(profile))
     if not profile[k_peak] > 0:
         return None
-    below = np.nonzero(profile[k_peak:] <= PROFILE_EDGE_LEVEL * profile[k_peak])[0]
+    threshold = PROFILE_EDGE_LEVEL * profile[k_peak]
+    below = np.flatnonzero(profile[k_peak:] <= threshold)
     if below.size == 0:
         return None
     k_edge = k_peak + int(below[0])
-    cum = np.cumsum(counts[: k_edge + 1] * profile[: k_edge + 1])
+    outer_rise = np.flatnonzero(profile[k_edge:] > threshold)
+    stop = k_edge + int(outer_rise[0]) if outer_rise.size else len(flux)
+    cum = np.cumsum(flux[:stop])
     if not np.isfinite(cum[-1]) or cum[-1] <= 0:
         return None
-    return np.arange(1, k_edge + 2, dtype=float), cum
+    return np.arange(1, stop + 1, dtype=float), cum
 
 
 def required_cutout_size(fwhm: float) -> int:

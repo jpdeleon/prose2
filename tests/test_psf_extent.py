@@ -47,6 +47,18 @@ def test_gaussian_stamp_radii_match_analytic(sky):
     assert ext.r99 == pytest.approx(1.289 * 5.0, abs=0.75)
 
 
+def test_elongated_star_radii_match_enclosed_pixel_flux():
+    y, x = np.indices((101, 101)) - 50
+    flux = np.exp(-0.5 * ((x / 8) ** 2 + (y / 4) ** 2))
+    r = np.hypot(x, y)
+    extent = pe.enclosed_energy_radii(flux + 0.3, fwhm=6 * 2.3548)
+
+    assert extent.source == "epsf"
+    for radius, fraction in [(extent.r90, 0.9), (extent.r99, 0.99)]:
+        assert flux[r < radius - 1].sum() < fraction * flux.sum()
+        assert flux[r < radius].sum() >= fraction * flux.sum()
+
+
 def test_donut_r99_tracks_ring_not_gaussian_fwhm():
     # Gaussian fit to this ring gives FWHM ~17 px (r99 ~22 px if Gaussian).
     ext = pe.enclosed_energy_radii(_donut_stamp(10.0, 81), fwhm=17.0)
@@ -101,6 +113,14 @@ def test_required_cutout_size_is_odd_and_covers_half_width(fwhm):
 @pytest.mark.parametrize("fwhm", [0.0, -1.0, np.nan, np.inf])
 def test_required_cutout_size_invalid_fwhm_keeps_default(fwhm):
     assert pe.required_cutout_size(fwhm) == pe.MIN_CUTOUT_SIZE
+
+
+def test_separate_neighbour_inside_light_radius_is_excluded():
+    stamp = _donut_stamp(10.0, 101)
+    isolated = pe.enclosed_energy_radii(stamp, fwhm=17.0)
+    assert isolated.source == "epsf"
+    stamp[50, 79:82] += 0.8
+    assert pe.enclosed_energy_radii(stamp, fwhm=17.0) == isolated
 
 
 def test_neighbours_beyond_light_radius_do_not_inflate_r99():

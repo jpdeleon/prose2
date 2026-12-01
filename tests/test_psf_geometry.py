@@ -136,9 +136,17 @@ def test_very_tight_neighbour_reduces_gap_to_single_aperture():
     assert rin - radii.max() >= rp.APER_STEP_PIX
 
 
-def test_impossible_ring_raises():
+def test_broad_psf_keeps_minimum_width_when_gap_is_reduced():
+    radii, rin, rout = rp._auto_geometry_pix(_extent(20.0, 24.0), np.array([38.0]))
+
+    np.testing.assert_array_equal(radii, [20.0])
+    assert (rin, rout) == (26.0, 36.0)
+
+
+@pytest.mark.parametrize("r90, sep", [(20.0, 25.0), (5.0, 16.0)])
+def test_impossible_ring_raises(r90, sep):
     with pytest.raises(ValueError, match="uncontaminated sky annulus"):
-        rp._auto_geometry_pix(_extent(20.0, 25.0), np.array([25.0]))
+        rp._auto_geometry_pix(_extent(r90, 25.0), np.array([sep]))
 
 
 # ------------------------------------------------- gaia_aperture_radii
