@@ -91,7 +91,6 @@ from rich.progress import track
 
 from prose import FITSImage, Fluxes, Image, Sequence, blocks, datacube
 from prose import __version__ as _PROSE_VERSION
-from prose.blocks import catalogs
 from prose.core.block import Block
 from prose.core.image import banzai_wcs_solved
 from prose.core.source import PointSource, Sources
@@ -129,19 +128,17 @@ from prose.utils import (
     LCO_SITES,
     PIXSCALES,
     _FILTER_ALIASES,
-    coord_cache_path,
     easy_median,
     frames_from_obslog,
     gaia_query,
     get_frame_saturation,
     get_simbad_data,
     header_jd,
-    load_cached_df,
     pixel_unit,
     read_filename_per_band,
-    save_cached_df,
     z_scale,
 )
+from prose.gaia_cache import cached_gaia_cone, gaia_cone
 
 # --------------------------- constants / defaults ---------------------------
 # ignore if using BANZAI-reduced fits files
@@ -2061,45 +2058,44 @@ def _warn_if_edge_aperture(band: str, diff) -> bool:
 #: diagonal of its centre.
 REFERENCE_WCS_QUERY_RADIUS_DIAGONALS = 0.75
 REFERENCE_WCS_GAIA_LIMIT = 3000
-_gaia_field_cache: dict = {}
+#: Gaia cone requested for a frame, in frame diagonals around the target:
+#: covers the whole frame wherever the target lies on it. Both the WCS check
+#: and the frame catalog request this cone, so they share one cached file.
+GAIA_CONE_RADIUS_DIAGONALS = 1.0
+#: a frame catalog without a Gaia source this close to the target is suspect
+GAIA_TARGET_PRESENT_ARCSEC = 15.0
+
+
+def _frame_diagonal_arcmin(ref, pixel_scale: float) -> float:
+    height, width = ref.data.shape
+    return math.hypot(height, width) * float(pixel_scale) / 60.0
+
+
+def _frame_gaia_rows(ref, center: SkyCoord, pixel_scale: float):
+    """Raw (J2015.5) Gaia rows of the cached cone covering the frame (#105)."""
+    radius = GAIA_CONE_RADIUS_DIAGONALS * _frame_diagonal_arcmin(ref, pixel_scale)
+    return gaia_cone(center, radius, gaia_query)
+
+
+def _rows_within(df: pd.DataFrame, center: SkyCoord, radius_arcmin: float):
+    coords = SkyCoord(df.ra.to_numpy(), df.dec.to_numpy(), unit="deg")
+    return df[coords.separation(center).arcmin <= radius_arcmin]
 
 
 def _gaia_field_coords(ref, target_coord: SkyCoord, pixel_scale: float):
     """Gaia stars covering the frame around the target, brightest first, at
-    the observation epoch. Cached in memory and on disk; ``None`` when neither
-    Gaia nor a cache is available."""
-    height, width = ref.data.shape
-    fov_deg = (
-        2
-        * REFERENCE_WCS_QUERY_RADIUS_DIAGONALS
-        * math.hypot(height, width)
-        * float(pixel_scale)
-        / 3600.0
+    the observation epoch, from the shared cone cache; ``None`` when neither
+    Gaia nor a cached cone is available."""
+    rows = _frame_gaia_rows(ref, target_coord, pixel_scale)
+    if rows is None:
+        logger.warning("no Gaia field for the reference WCS check")
+        return None
+    radius = REFERENCE_WCS_QUERY_RADIUS_DIAGONALS * _frame_diagonal_arcmin(
+        ref, pixel_scale
     )
-    obs_time = _observation_time(ref)
-    epoch_key = f"ep{obs_time.jyear:.1f}" if obs_time is not None else "epNA"
-    cache_path = coord_cache_path(
-        "gaia_field", target_coord, f"fov{fov_deg * 60:.1f}", epoch_key
-    )
-    if cache_path in _gaia_field_cache:
-        return _gaia_field_cache[cache_path]
-    df = load_cached_df(cache_path)
-    if df is None:
-        try:
-            table = gaia_query(
-                target_coord, fov_deg, "*", limit=REFERENCE_WCS_GAIA_LIMIT
-            )
-            df = _gaia_df_at_epoch(table.to_pandas(), obs_time)
-        except Exception as exc:  # noqa: BLE001 - the check degrades to unverified
-            logger.warning(
-                f"Gaia field query for the reference WCS check failed ({exc})"
-            )
-            _gaia_field_cache[cache_path] = None
-            return None
-        save_cached_df(cache_path, df)
-    coords = SkyCoord(df.ra.to_numpy(), df.dec.to_numpy(), unit="deg")
-    _gaia_field_cache[cache_path] = coords
-    return coords
+    rows = _rows_within(rows, target_coord, radius).head(REFERENCE_WCS_GAIA_LIMIT)
+    df = _gaia_df_at_epoch(rows, _observation_time(ref))
+    return SkyCoord(df.ra.to_numpy(), df.dec.to_numpy(), unit="deg")
 
 
 def check_reference_wcs(ref, target_coord: SkyCoord, pixel_scale: float, label: str):
@@ -2132,64 +2128,59 @@ def check_reference_wcs(ref, target_coord: SkyCoord, pixel_scale: float, label: 
     return verdict
 
 
-# in-memory Gaia cache: query once per run, reuse across the run's bands
-_gaia_cache: dict = {}
+def _frame_center(ref) -> SkyCoord:
+    height, width = ref.data.shape
+    return ref.wcs.pixel_to_world((width - 1) / 2, (height - 1) / 2)
+
+
+def _trim_to_frame(df: pd.DataFrame, ref) -> pd.DataFrame:
+    """Rows on the frame, with their pixel ``x``/``y`` from ``ref.wcs``.
+
+    Without a usable WCS the rows are returned untrimmed and without pixels.
+    """
+    try:
+        coords = SkyCoord(df.ra.to_numpy(), df.dec.to_numpy(), unit="deg")
+        x, y = (np.asarray(v, float) for v in ref.wcs.world_to_pixel(coords))
+    except Exception as exc:  # noqa: BLE001 - consumers re-project with the WCS
+        logger.warning(f"Gaia catalog not trimmed to the frame ({exc})")
+        return df.reset_index(drop=True)
+    height, width = ref.data.shape
+    inside = np.isfinite(x) & np.isfinite(y)
+    inside &= (x > 0) & (x < width) & (y > 0) & (y < height)
+    return df.assign(x=x, y=y)[inside].reset_index(drop=True)
+
+
+def _warn_if_target_missing(df: pd.DataFrame, target_coord: SkyCoord | None):
+    if target_coord is None or not len(df):
+        return
+    coords = SkyCoord(df.ra.to_numpy(), df.dec.to_numpy(), unit="deg")
+    nearest = float(np.min(target_coord.separation(coords).arcsec))
+    if nearest > GAIA_TARGET_PRESENT_ARCSEC:
+        logger.warning(
+            f"no Gaia source within {GAIA_TARGET_PRESENT_ARCSEC:g} arcsec of the "
+            f"target (nearest {nearest:.1f} arcsec); check the target coordinate"
+        )
 
 
 def _gaia_catalog_df(ref, target_index, target_coord, pixscale):
-    """Gaia catalog DataFrame around the target, querying live and refreshing the
-    on-disk cache (``CACHE_DIR/gaia``); if the live query fails, fall back to a
-    previous run's cached result. Returns ``None`` when neither is available.
-    Queried once per process and reused across the run's bands.
+    """Gaia catalog of the frame at its observation date (#105).
+
+    Rows come from the shared raw cone cache (:mod:`prose.gaia_cache`), which
+    queries Gaia only when no cached cone covers the frame and falls back to
+    the widest cached cone when Gaia is unreachable. They are propagated to
+    the observation date with :func:`_gaia_df_at_epoch`, then trimmed to the
+    frame with ``x``/``y`` pixel positions. Returns ``None`` when neither Gaia
+    nor a cached cone is available.
     """
-    # GaiaCatalog propagates rows to the image date, so a cache from another
-    # epoch holds moved positions; key it to 0.1 yr (a 1 arcsec/yr star moves
-    # 0.1 arcsec within one key) (#55 A1).
-    obs_time = _observation_time(ref)
-    epoch_key = f"ep{obs_time.jyear:.1f}" if obs_time is not None else "epNA"
-    cache_path = coord_cache_path("gaia", target_coord, GAIA_CUTOUT[0], epoch_key)
-    if cache_path in _gaia_cache:  # same target, another band of this run
-        return _gaia_cache[cache_path]
-
-    df = load_cached_df(cache_path)
-    if df is not None:
-        _gaia_cache[cache_path] = df
-        return df
-
-    try:
-        c = ref.copy()
-        c.metadata["pixel_scale"] = float(pixscale)  # required before Gaia query
-        c = catalogs.GaiaCatalog(mode="replace")(c)
-        df = c.catalogs["gaia"]
-        is_valid = False
-        if df is not None and len(df) and target_coord is not None:
-            from astropy.coordinates import SkyCoord
-
-            gaia_coords = SkyCoord(df.ra.values, df.dec.values, unit="deg")
-            min_sep = float(np.min(target_coord.separation(gaia_coords).arcsec))
-            if min_sep <= 15.0:
-                is_valid = True
-            else:
-                logger.warning(
-                    f"Queried Gaia catalog center is far from target coordinates "
-                    f"(min separation {min_sep:.1f} arcsec); skipping caching to prevent contamination."
-                )
-        if is_valid and save_cached_df(cache_path, df):  # refresh cache whenever online
-            logger.info(f"cached Gaia result -> {cache_path}")
-    except Exception as exc:  # noqa: BLE001 - degrade to cache then FWHM-only
-        is_timeout = "timeout" in str(exc).lower() or "time out" in str(exc).lower()
-        if is_timeout:
-            logger.warning(f"Gaia query timed out: {exc}")
-        df = load_cached_df(cache_path)
-        if df is not None:
-            logger.warning(
-                f"Gaia query unavailable ({exc}); using cached result {cache_path}"
-            )
-        else:
-            logger.warning(
-                f"Gaia query unavailable ({exc}) and no cache; using FWHM-only geometry"
-            )
-    _gaia_cache[cache_path] = df  # store even None to avoid re-querying per band
+    center = target_coord if target_coord is not None else _frame_center(ref)
+    rows = _frame_gaia_rows(ref, center, pixscale)
+    if rows is None:
+        return None
+    df = _gaia_df_at_epoch(rows, _observation_time(ref))
+    if "DESIGNATION" in df:
+        df = df.rename(columns={"DESIGNATION": "id"})
+    df = _trim_to_frame(df, ref)
+    _warn_if_target_missing(df, target_coord)
     return df
 
 
@@ -2261,7 +2252,10 @@ def gaia_aperture_radii(
     df = _gaia_catalog_df(ref, target_index, target_coord, pixscale)
 
     contam = np.array([])
-    if df is not None and len(df):
+    if df is None:
+        # muscatdb #505 recognizes this single-line aperture fallback warning.
+        logger.warning("Gaia query unavailable and no cache; using FWHM-only geometry")
+    elif len(df):
         try:
             gaia_coords = SkyCoord(df.ra.values, df.dec.values, unit="deg")
             target_row = gaia_target_row(target_coord, gaia_coords)
@@ -6149,20 +6143,26 @@ def resolve_target_at_epoch(target_coord: SkyCoord, obs_time: Time | None) -> Sk
         )
         return target_coord
     try:
-        table = gaia_query(
-            target_coord,
-            2 * TARGET_GAIA_SEARCH_ARCSEC / 3600.0,
-            "*",
-            limit=TARGET_GAIA_QUERY_LIMIT,
-        )
-        gaia = normalize_gaia_columns(table.to_pandas())
+        radius = TARGET_GAIA_SEARCH_ARCSEC / 60.0
+        rows = cached_gaia_cone(target_coord, radius)
+        live_query = rows is None
+        if live_query:
+            rows = gaia_query(
+                target_coord,
+                2 * TARGET_GAIA_SEARCH_ARCSEC / 3600.0,
+                "*",
+                limit=TARGET_GAIA_QUERY_LIMIT,
+            ).to_pandas()
+        else:
+            rows = _rows_within(rows, target_coord, radius)
+        gaia = normalize_gaia_columns(rows)
     except Exception as exc:  # noqa: BLE001 - network/catalog errors degrade
         logger.warning(
             f"Gaia query for target identification failed ({exc}); using the "
             "input coordinate without proper-motion propagation"
         )
         return target_coord
-    if len(gaia) >= TARGET_GAIA_QUERY_LIMIT:
+    if live_query and len(gaia) >= TARGET_GAIA_QUERY_LIMIT:
         logger.warning(
             f"Gaia target search hit its {TARGET_GAIA_QUERY_LIMIT}-row limit "
             "(brightest first); a faint target may be missing from it"

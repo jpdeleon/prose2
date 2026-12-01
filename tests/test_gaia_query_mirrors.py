@@ -1,6 +1,8 @@
 """``gaia_query`` service fallback, query form and result columns (#102)."""
 
 from types import SimpleNamespace
+import subprocess
+import sys
 
 import astropy.units as u
 import pytest
@@ -14,6 +16,26 @@ from prose.blocks.catalogs import GaiaCatalog
 ARI_URL = "https://gaia.ari.uni-heidelberg.de/tap"
 VIZIER_URL = "https://tapvizier.u-strasbg.fr/TAPVizieR/tap"
 CENTER = SkyCoord(150.0, 20.0, unit="deg")
+
+
+def test_stalled_query_does_not_hold_photometry_process_open():
+    script = """
+import threading
+from concurrent.futures import TimeoutError
+from prose.utils import _run_with_timeout
+try:
+    _run_with_timeout(threading.Event().wait, 0.05)
+except TimeoutError:
+    print("photometry finished", flush=True)
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=45,
+        check=True,
+    )
+    assert "photometry finished" in completed.stdout.splitlines()
 
 
 def _result(designation="designation"):
@@ -66,7 +88,9 @@ def services(monkeypatch):
             return launch(self.name, query)
 
     monkeypatch.setattr(
-        utils, "_query_esa", lambda query: launch("ESA", query).get_results()
+        utils,
+        "_query_esa",
+        lambda query: launch("ESA", query).get_results(),
     )
     monkeypatch.setattr(tap, "TapPlus", FakeTapPlus)
     return state
@@ -91,6 +115,42 @@ def test_services_are_tried_in_order(services, down, expected):
 
     assert _names(services) == expected
     assert len(table) == 1
+
+
+@pytest.mark.parametrize(
+    "down, expected",
+    [
+        (set(), "ESA"),
+        ({"ESA"}, "ARI"),
+        ({"ESA", "ARI"}, "VizieR"),
+    ],
+)
+def test_result_records_the_service_that_answered(services, down, expected):
+    services.fail = down
+
+    table = utils.gaia_query(CENTER, 0.1, "*")
+
+    assert table.meta["gaia_service"] == expected
+
+
+@pytest.mark.parametrize(
+    "prefer, down, expected",
+    [
+        ("ARI", set(), ["ARI"]),
+        ("VizieR", set(), ["VizieR"]),
+        ("ARI", {"ARI"}, ["ARI", "ESA"]),
+        ("ARI", {"ARI", "ESA"}, ["ARI", "ESA", "VizieR"]),
+        ("unknown", set(), ["ESA"]),
+    ],
+)
+def test_preferred_service_is_tried_first_then_the_usual_order(
+    services, prefer, down, expected
+):
+    services.fail = down
+
+    utils.gaia_query(CENTER, 0.1, "*", prefer=prefer)
+
+    assert _names(services) == expected
 
 
 def test_raises_the_last_error_when_every_service_fails(services):
@@ -135,6 +195,17 @@ def test_vizier_box_and_selected_fields(services):
     assert table.colnames == ["source_id", "phot_g_mean_mag"]
     assert table["source_id"][0] == 1
     assert table["phot_g_mean_mag"].quantity[0] == 12 * u.mag
+
+
+def test_keyset_page_filters_and_orders_by_each_service_source_id(services):
+    services.fail = {"ESA", "ARI"}
+
+    utils.gaia_query(CENTER, 0.1, "source_id", limit=3, after_source_id=42)
+
+    for name, query in services.calls:
+        id_col = "Source" if name == "VizieR" else "source_id"
+        assert query.startswith("select top 3 ")
+        assert query.endswith(f"AND {id_col} > 42 order by {id_col}"), name
 
 
 def test_ari_runs_the_official_query(services):

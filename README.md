@@ -347,7 +347,7 @@ into each cutout's WCS) on the target zoom panels of the `*_apertures.png` and
 `*_stacks.png` figures. Neighbouring sources are labelled with their delta G
 magnitude in the aperture plot; the stack plot shows markers without magnitude
 text. This lets you see which Gaia stars the sky annulus was sized to exclude.
-It reuses the per-run Gaia cache, so the only extra query happens when you
+It reuses the cached Gaia cone, so the only extra query happens when you
 combine it with an explicit `--aper_radii` grid (which otherwise skips Gaia
 entirely).
 
@@ -395,10 +395,27 @@ inner edge without a gap.
 
 If the selected aperture is the largest in the grid, the log warns that the
 optimum probably lies outside the grid; inspect the field or pass a wider
-`--aper_radii`/`--annulus` grid. The Gaia result is cached
-under `~/.cache/prose_photometry/gaia/` (keyed by target coordinates); if Gaia
-is unreachable on a later run the cached result is reused, and if no cache
-exists no contaminants are excluded. To set an explicit grid (and skip the Gaia
+`--aper_radii`/`--annulus` grid.
+
+Gaia rows are cached as raw J2015.5 cones under
+`~/.cache/prose_photometry/gaia_cone/v2/`, named by center and radius (e.g.
+`ra243.94088_dec+17.02390_gaiadr2_r23.9am.csv`; the radius is rounded down, so
+a name never claims more sky than was queried). A frame needs a cone of one
+frame diagonal around the target, and any cached cone containing it is reused,
+whatever the instrument or observing date. The rows are then propagated to the
+frame date and trimmed to the frame with its WCS. Gaia is queried only when no
+cached cone covers the frame (for example, a wider-field instrument), and a new
+cone is 10% plus 1 arcmin wider than needed. Cones are downloaded completely,
+in synchronous TAP pages of 2,000 rows keyed on Gaia `source_id` (30 s per
+service attempt; later pages start with the service that answered the previous
+one, so a stalled archive costs one timeout per cone, not one per page),
+keeping only the designation, `source_id`, position, proper motion and G
+magnitude; a cone is cached only after its last page arrives. The
+reference-WCS check and target proper-motion lookup reuse covering cones. If
+Gaia is unreachable, the widest overlapping cached cone is used with a warning,
+and if none exists an FWHM-only annulus is used (#105). Automatic sizing logs
+this fallback so muscatdb can display the completed job as “Done with
+warnings.” To set an explicit grid (and skip the Gaia
 query entirely), use `--aper_radii MIN,MAX,DR` together with
 `--annulus RIN,ROUT`. The grid is **inclusive of MAX** (`10,20,2` →
 `[10, 12, 14, 16, 18, 20]`). `--aper_unit` selects the unit for both flags:
@@ -502,9 +519,9 @@ only when both the aperture radii and sky annulus radii are automatic.
   matching, Gaia aperture sizing, nearby-star screening, plots and BJD. The log
   names the Gaia source, its proper motion, and how far it moved. When several
   sources pass, the one closest to the coordinate at J2000, J2015.5 or the
-  observing date wins, and a warning asks you to check the target. The Gaia
-  field cache is keyed to the observation epoch (0.1 yr), because its rows
-  are propagated to the frame date. If Gaia is
+  observing date wins, and a warning asks you to check the target. Cached
+  Gaia cones hold J2015.5 rows and are propagated to each frame's date at run
+  time, so one cone serves every epoch. If Gaia is
   unreachable, the frame has no date, or no source matches, the input
   coordinate is used unchanged with a warning. Where a step needs the target's
   Gaia row (annulus contamination, the nearby-stars table, the cutout
