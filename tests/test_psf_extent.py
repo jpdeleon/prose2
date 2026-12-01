@@ -115,7 +115,7 @@ def test_required_cutout_size_invalid_fwhm_keeps_default(fwhm):
     assert pe.required_cutout_size(fwhm) == pe.MIN_CUTOUT_SIZE
 
 
-def test_separate_neighbour_inside_light_radius_is_excluded():
+def test_neighbour_beyond_profile_edge_is_excluded():
     stamp = _donut_stamp(10.0, 101)
     isolated = pe.enclosed_energy_radii(stamp, fwhm=17.0)
     assert isolated.source == "epsf"
