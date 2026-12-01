@@ -1032,6 +1032,54 @@ class SelectSourceIndices(Block):
 # --------------------------- reference building ---------------------------
 
 
+def _photometry_centroid_block(
+    method: str, ref, sample_files=(), alignment_blocks=None
+):
+    """Centroid block for the per-frame photometry sequence.
+
+    Fix each source's method before workers start, using the reference and
+    aligned samples spanning the band (#106).
+    """
+    if method != "auto":
+        return _centroid_block(method)
+    classifier = blocks.AdaptiveCentroid()
+    chosen = classifier.choose_methods(ref)
+    if chosen is None:
+        logger.warning(
+            "centroid methods could not be chosen on the reference frame; "
+            "deciding per frame"
+        )
+        return blocks.AdaptiveCentroid()
+    if len(sample_files):
+        align = Sequence(alignment_blocks())
+        com_votes = np.zeros(len(chosen), dtype=int)
+        seen = np.zeros_like(com_votes)
+        for sample in _select_stack_frames(sample_files, 5):
+            try:
+                align.run(sample, show_progress=False)
+                image = align.last_image
+                if image.discard or len(image.sources) != len(chosen):
+                    continue
+                methods = classifier.choose_methods(image)
+                if methods is None:
+                    continue
+                seen += methods != "unseen"
+                com_votes += methods == "com"
+            except Exception as exc:  # noqa: BLE001 - a rejected sample cannot vote
+                logger.warning(f"centroid sample {sample} skipped ({exc})")
+        # Preserve a ring seen on the reference. Else require corroboration
+        # from two sampled frames when at least two observations are usable.
+        rings = (seen > 0) & (com_votes >= np.minimum(2, seen))
+        chosen = np.where(rings, "com", chosen)
+    chosen = np.where(chosen == "unseen", "quadratic", chosen)
+    n_com = int(np.sum(chosen == "com"))
+    logger.info(
+        f"centroid method fixed per source from the reference and sampled frames: "
+        f"{n_com} COM, {len(chosen) - n_com} quadratic"
+    )
+    return blocks.AdaptiveCentroid(source_methods=chosen)
+
+
 def _centroid_block(method: str):
     """Return the configured production centroid block."""
     blocks_by_method = {
@@ -2996,6 +3044,7 @@ def photometry_sequence(
     centroid_method: str = CENTROID_METHOD,
     workers: int | None = None,
     chunksize: int = 1,
+    centroid_sample_files=(),
 ) -> SequenceParallel:
     """Parallel per-image photometry sequence (mirrors the notebook).
 
@@ -3014,23 +3063,32 @@ def photometry_sequence(
         )
     if n_stars_align < requested:
         logger.info(f"capping alignment stars from {requested} to {n_stars_align}")
-    blocks_list = [
-        blocks.Trim(ccd_trim_size_yx),
-        MaskBadPixels(bad_pixel_map),
-        # blocks.AutoSourceDetection(
-        blocks.PointSourceDetection(
-            n=max_num_stars,
-            min_area=min_area,
-            min_separation=min_star_separation,
-            min_sources=2,
-        ),
-        # FilterPointSources(),
-        blocks.Cutouts(shape=cutout_size),
-        blocks.MedianEPSF(),
-        blocks.Gaussian2D(ref),
-        blocks.ComputeTransformTwirl(ref, n=n_stars_align),
-        blocks.AlignReferenceSources(ref, discard_tolerance=ALIGN_DISCARD_TOLERANCE),
-        _centroid_block(centroid_method),
+
+    def alignment_blocks():
+        return [
+            blocks.Trim(ccd_trim_size_yx),
+            MaskBadPixels(bad_pixel_map),
+            blocks.PointSourceDetection(
+                n=max_num_stars,
+                min_area=min_area,
+                min_separation=min_star_separation,
+                min_sources=2,
+            ),
+            blocks.Cutouts(shape=cutout_size),
+            blocks.MedianEPSF(),
+            blocks.Gaussian2D(ref),
+            blocks.ComputeTransformTwirl(ref, n=n_stars_align),
+            blocks.AlignReferenceSources(
+                ref, discard_tolerance=ALIGN_DISCARD_TOLERANCE
+            ),
+        ]
+
+    centroid = _photometry_centroid_block(
+        centroid_method, ref, centroid_sample_files, alignment_blocks
+    )
+    blocks_list = alignment_blocks()
+    blocks_list += [
+        centroid,
         blocks.AperturePhotometry(aper_radii, scale=scale),
         blocks.AnnulusBackground(rin=rin, rout=rout, scale=scale),
         MeasurePeaks(radius=float(np.max(aper_radii)), scale=scale),
@@ -3679,6 +3737,7 @@ def run_band(
         reference["rout"],
         workers=workers,
         chunksize=chunksize,
+        centroid_sample_files=files,
         scale=reference["scale"],
         ccd_trim_size_yx=ccd_trim_size_yx,
         max_num_stars=max_num_stars,

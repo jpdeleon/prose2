@@ -1,6 +1,7 @@
 import warnings
 
 import numpy as np
+from scipy.ndimage import map_coordinates
 from astropy.utils.exceptions import AstropyUserWarning
 from photutils.centroids import (
     centroid_2dg,
@@ -21,17 +22,68 @@ __all__ = [
 ]
 
 
+_METHODS = ("quadratic", "com")
+_RING_SIGMA = 3.0
+_MAD_TO_SIGMA = 1.4826
+
+
 def _odd_ceil(value):
     value = int(np.ceil(value))
     return value if value % 2 else value + 1
 
 
+def centroid_com_local_sky(data, mask=None):
+    """Center of mass above the median of the box border.
+
+    A sky pedestal pulls a plain center of mass toward the box center, i.e.
+    toward the starting position (#106); subtracting the border level and
+    clipping negative residuals removes that pull.
+    """
+    data = np.asarray(data, dtype=float)
+    if mask is not None:
+        data = np.where(mask, np.nan, data)
+    border = np.concatenate([data[0], data[-1], data[1:-1, 0], data[1:-1, -1]])
+    sky = np.nanmedian(border) if np.any(np.isfinite(border)) else 0.0
+    above = np.clip(np.nan_to_num(data - sky, nan=0.0), 0.0, None)
+    if not np.any(above > 0):
+        return np.nan, np.nan
+    return centroid_com(above)
+
+
+def _border_noise(data, centers, cutout):
+    """Robust (MAD) noise of the border of a ``cutout`` box around each center."""
+    half = cutout // 2
+    noise = np.zeros(len(centers))
+    for i, (x, y) in enumerate(np.rint(centers).astype(int)):
+        box = data[max(y - half, 0) : y + half + 1, max(x - half, 0) : x + half + 1]
+        if box.size == 0:
+            continue
+        border = np.concatenate([box[0], box[-1], box[1:-1, 0], box[1:-1, -1]])
+        border = border[np.isfinite(border)]
+        if border.size:
+            noise[i] = _MAD_TO_SIGMA * np.median(np.abs(border - np.median(border)))
+    return noise
+
+
 class AdaptiveCentroid(Block):
     """Refine centroids using a PSF-shape-aware production policy.
 
-    Compact frames use Photutils' quadratic centroid with center-of-mass as a
-    fallback. Broad/defocused frames use center-of-mass directly because a
-    quadratic peak fit can lock onto one side of a donut-shaped PSF.
+    Each source is centroided with Photutils' quadratic fit or with a
+    center of mass above the local sky (:func:`centroid_com_local_sky`).
+    COM is used when the frame is broad (FWHM at least ``defocus_fraction``
+    of ``compact_cutout``) or when the quadratic and COM centers of the
+    source disagree by more than ``max(min_disagree, disagree_fwhm * FWHM)``
+    and the source has a rim brighter than its center by more than three
+    times the local background noise:
+    a quadratic fit locks onto the brightest part of a ring-shaped defocused
+    star, whose per-frame FWHM can be far below its size (#106). Otherwise
+    the quadratic fit is used, with COM as a fallback when it is invalid or
+    moves too far.
+
+    ``source_methods`` fixes the method of each source for a whole run (see
+    :meth:`choose_methods`), so the aperture center does not alternate
+    between estimators from frame to frame. When its length differs from the
+    frame's source count, the per-frame decision is used instead.
 
     Parameters
     ----------
@@ -48,6 +100,14 @@ class AdaptiveCentroid(Block):
         Maximum accepted displacement in FWHM units, by default 0.25.
     min_shift : float, optional
         Minimum maximum displacement, by default 3 pixels.
+    disagree_fwhm : float, optional
+        Quadratic-COM disagreement, in FWHM units, above which a source uses
+        COM, by default 0.15.
+    min_disagree : float, optional
+        Lower bound on that disagreement, by default 1 pixel, so neighbours
+        biasing COM in a crowded box do not switch compact stars.
+    source_methods : sequence of {"quadratic", "com"}, optional
+        Method of each source, fixed for the run. ``None`` decides per frame.
     """
 
     def __init__(
@@ -58,6 +118,9 @@ class AdaptiveCentroid(Block):
         max_cutout=101,
         shift_fwhm=0.25,
         min_shift=3.0,
+        disagree_fwhm=0.15,
+        min_disagree=1.0,
+        source_methods=None,
         name=None,
     ):
         super().__init__(name=name, read=["sources", "data", "fwhm"])
@@ -67,6 +130,16 @@ class AdaptiveCentroid(Block):
         self.max_cutout = _odd_ceil(max_cutout)
         self.shift_fwhm = shift_fwhm
         self.min_shift = min_shift
+        self.disagree_fwhm = disagree_fwhm
+        self.min_disagree = min_disagree
+        if source_methods is not None:
+            source_methods = np.asarray(source_methods, dtype="<U9")
+            unknown = sorted(set(source_methods) - set(_METHODS))
+            if unknown:
+                raise ValueError(
+                    f"source_methods must be 'quadratic' or 'com', got {unknown}"
+                )
+        self.source_methods = source_methods
 
     @staticmethod
     def _measure(data, coords, cutout, centroid_func):
@@ -85,20 +158,91 @@ class AdaptiveCentroid(Block):
                 )
             ).T
 
-    def run(self, image):
-        original = image.sources.coords.copy()
+    def _geometry(self, image):
+        """``(fwhm, cutout, max_shift, defocused)`` of a frame."""
         fwhm = float(image.fwhm)
         if not np.isfinite(fwhm) or fwhm <= 0:
             fwhm = self.compact_cutout / 3
-
         cutout = min(
             self.max_cutout,
             _odd_ceil(max(self.compact_cutout, self.cutout_fwhm * fwhm)),
         )
         max_shift = max(self.min_shift, self.shift_fwhm * fwhm)
         defocused = fwhm >= self.defocus_fraction * self.compact_cutout
-        primary_func = centroid_com if defocused else centroid_quadratic
-        primary_name = "com" if defocused else "quadratic"
+        return fwhm, cutout, max_shift, defocused
+
+    def _candidates(self, image, coords, cutout):
+        """Quadratic and local-sky COM centers of ``coords``."""
+        quad = self._measure(image.data, coords, cutout, centroid_quadratic)
+        com = self._measure(image.data, coords, cutout, centroid_com_local_sky)
+        return quad, com
+
+    def _prefer_com(self, data, quad, com, fwhm, cutout):
+        """Require a central depression before treating disagreement as a ring."""
+        limit = max(self.min_disagree, self.disagree_fwhm * fwhm)
+        com_ok = np.all(np.isfinite(com), axis=1)
+        quad_ok = np.all(np.isfinite(quad), axis=1)
+        prefer_com = com_ok & ~quad_ok
+        distance = np.linalg.norm(quad - com, axis=1)
+        candidates = com_ok & quad_ok & (distance > limit)
+        if candidates.any():
+            # Sample around the COM at the radius of the fitted peak. A
+            # compact companion can pull the COM but brightens only one sector.
+            angles = np.arange(16) * (2 * np.pi / 16)
+            directions = np.column_stack((np.cos(angles), np.sin(angles)))
+            centers = com[candidates]
+            rim = centers[:, None, :] + distance[candidates, None, None] * directions
+
+            def sample(xy):
+                return map_coordinates(
+                    data,
+                    [xy[..., 1], xy[..., 0]],
+                    order=1,
+                    mode="nearest",
+                    output=float,
+                )
+
+            contrast = np.median(sample(rim), axis=1) - sample(centers)
+            margin = _RING_SIGMA * _border_noise(data, centers, cutout)
+            prefer_com[candidates] = contrast > margin
+        return prefer_com
+
+    def choose_methods(self, image):
+        """Classify aligned sources as quadratic or COM for the run.
+
+        Off-detector positions return ``"unseen"`` so they abstain when
+        combining samples. Return ``None`` without pixels or geometry.
+        """
+        if getattr(image, "data", None) is None:
+            return None
+        try:
+            coords = np.asarray(image.sources.coords, dtype=float)
+            fwhm, cutout, _, defocused = self._geometry(image)
+        except (AttributeError, TypeError, ValueError):
+            return None
+        inside = np.all(
+            (coords > 0) & (coords < np.asarray(image.data.shape[::-1]) - 1), axis=1
+        )
+        methods = np.full(len(coords), "unseen", dtype="<U9")
+        if defocused:
+            methods[inside] = "com"
+            return methods
+        quad, com = self._candidates(image, coords[inside], cutout)
+        methods[inside] = np.where(
+            self._prefer_com(image.data, quad, com, fwhm, cutout), "com", "quadratic"
+        )
+        return methods
+
+    def _primary_is_com(self, data, n, quad, com, fwhm, cutout, defocused, in_image):
+        if self.source_methods is not None and len(self.source_methods) == n:
+            return self.source_methods[in_image] == "com"
+        if defocused:
+            return np.ones(len(quad), dtype=bool)
+        return self._prefer_com(data, quad, com, fwhm, cutout)
+
+    def run(self, image):
+        original = image.sources.coords.copy()
+        fwhm, cutout, max_shift, defocused = self._geometry(image)
 
         in_image = np.all(original < image.shape[::-1] - (1, 1), axis=1)
         in_image &= np.all(original > (0, 0), axis=1)
@@ -107,32 +251,27 @@ class AdaptiveCentroid(Block):
         valid = np.zeros(len(original), dtype=bool)
 
         indices = np.flatnonzero(in_image)
-        candidates = self._measure(image.data, original[in_image], cutout, primary_func)
-        shifts = np.linalg.norm(candidates - original[in_image], axis=1)
-        accepted = np.all(np.isfinite(candidates), axis=1) & (shifts < max_shift)
-        final[indices[accepted]] = candidates[accepted]
-        methods[indices[accepted]] = primary_name
-        valid[indices[accepted]] = True
-
-        # On compact frames, COM is a robust fallback when a quadratic peak fit
-        # is invalid or jumps too far. Defocused frames already use COM.
-        fallback_local = (
-            np.flatnonzero(~accepted) if not defocused else np.empty(0, int)
+        start = original[in_image]
+        quad, com = self._candidates(image, start, cutout)
+        primary_com = self._primary_is_com(
+            image.data, len(original), quad, com, fwhm, cutout, defocused, in_image
         )
-        if len(fallback_local):
-            fallback = self._measure(
-                image.data, original[indices[fallback_local]], cutout, centroid_com
-            )
-            fallback_shifts = np.linalg.norm(
-                fallback - original[indices[fallback_local]], axis=1
-            )
-            fallback_ok = np.all(np.isfinite(fallback), axis=1) & (
-                fallback_shifts < max_shift
-            )
-            accepted_indices = indices[fallback_local[fallback_ok]]
-            final[accepted_indices] = fallback[fallback_ok]
-            methods[accepted_indices] = "com"
-            valid[accepted_indices] = True
+
+        def _ok(candidates):
+            shifts = np.linalg.norm(candidates - start, axis=1)
+            with np.errstate(invalid="ignore"):
+                return np.all(np.isfinite(candidates), axis=1) & (shifts < max_shift)
+
+        quad_ok, com_ok = _ok(quad), _ok(com)
+        use_quad = ~primary_com & quad_ok
+        # COM is the source's method, or the fallback when a quadratic fit is
+        # invalid or jumps too far.
+        use_com = ~use_quad & com_ok
+        final[indices[use_quad]] = quad[use_quad]
+        final[indices[use_com]] = com[use_com]
+        methods[indices[use_quad]] = "quadratic"
+        methods[indices[use_com]] = "com"
+        valid[indices[use_quad | use_com]] = True
 
         image.sources.coords = final
         image.centroid_methods = methods

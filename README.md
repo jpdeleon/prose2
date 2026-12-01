@@ -97,7 +97,22 @@ flowchart LR
 ```
 
 Centroid refinement uses a quadratic peak fit for compact PSFs and switches to
-center-of-mass for broad or defocused PSFs. Its cutout and displacement limit
+center-of-mass for broad or defocused PSFs. A source also uses center-of-mass
+when its quadratic and center-of-mass positions disagree by more than
+max(1 px, 0.15 FWHM) and the rim around the center of mass is brighter than
+its center by more than three times the local background noise (MAD of the
+centroid box border). This distinguishes a ring from a compact star with a nearby
+companion. A quadratic fit can lock onto the brightest part of a
+ring-shaped defocused star, whose per-frame FWHM can be far below its size
+(#106). The center of mass is taken above the median of the box border, so the
+sky does not pull it toward the starting position. Under `auto`, each source's
+method is chosen from the reference and up to five aligned exposures spread
+over that band's run. A reference COM choice is retained, and two sampled
+COM votes promote a quadratic choice (one if only one sample is usable).
+The resulting method is shared by all workers, so the
+aperture center does not alternate between the two estimators. A quadratic
+fit that is invalid or moves too far still falls back to center-of-mass in
+that frame. Its cutout and displacement limit
 scale with measured FWHM; invalid or excessive corrections fall back to the
 original connected-region centroid. Per-source method, shift, and validity
 diagnostics are retained on each image.

@@ -264,6 +264,28 @@ def test_centroid_method_selects_reference_and_photometry_blocks(method, expecte
     assert any(block.__class__.__name__ == expected for block in photometry.blocks)
 
 
+def test_auto_centroid_fixes_each_source_method_from_the_reference(monkeypatch):
+    from prose.blocks.centroids import AdaptiveCentroid
+    from prose.core.source import Sources
+
+    class FakeReference:
+        sources = Sources(np.array([[0.0, 0.0], [1.0, 1.0], [2.0, 0.0], [3.0, 1.0]]))
+        epsf = type("FakeEPSF", (), {"params": {}})()
+
+    chosen = np.array(["com", "quadratic", "quadratic", "com"])
+    monkeypatch.setattr(AdaptiveCentroid, "choose_methods", lambda self, im: chosen)
+    photometry = rp.photometry_sequence(
+        ref=FakeReference(),
+        aper_radii=np.array([3.0]),
+        rin=6.0,
+        rout=9.0,
+        n_stars_align=4,
+        centroid_method="auto",
+    )
+    (block,) = [b for b in photometry.blocks if isinstance(b, AdaptiveCentroid)]
+    np.testing.assert_array_equal(block.source_methods, chosen)
+
+
 def test_parse_args_bin_size_minutes_override():
     assert rp.parse_args(_argv("--bin_size_minutes", "20")).bin_size_minutes == 20.0
 
