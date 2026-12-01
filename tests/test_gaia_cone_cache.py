@@ -142,6 +142,41 @@ def test_cone_file_is_written_atomically(_isolated_cache):
     assert cone.center.separation(TARGET).arcsec < 0.1
 
 
+@pytest.mark.parametrize("radius", [23.94, 23.96, 23.9, 66.05, 0.99])
+def test_cone_name_never_overstates_the_queried_radius(_isolated_cache, radius):
+    path = gc.cone_path(_isolated_cache, TARGET, radius)
+    path.write_text("x")
+
+    (cone,) = gc.list_cones(_isolated_cache)
+
+    assert radius - 0.1 < cone.radius_arcmin <= radius
+
+
+def test_later_pages_skip_a_stalled_service(monkeypatch):
+    monkeypatch.setattr(gc, "CONE_PAGE_ROWS", 4)
+    catalog = Table.from_pandas(_paged_catalog(23))
+    esa_calls = []
+
+    def stalled_esa(query):
+        esa_calls.append(query)
+        raise TimeoutError("ESA stalled")
+
+    def ari(url, query):
+        limit = int(query.split("top ")[1].split()[0])
+        cursor = int(query.split("source_id > ")[1].split()[0])
+        rows = catalog[catalog["source_id"] > cursor]
+        rows.sort("source_id")
+        return rows[:limit]
+
+    monkeypatch.setattr(pu, "_query_esa", stalled_esa)
+    monkeypatch.setattr(pu, "_query_tap", ari)
+
+    df = gc.gaia_cone(TARGET, 4.0, pu.gaia_query)
+
+    assert sorted(df.source_id) == sorted(catalog["source_id"])
+    assert len(esa_calls) == 1
+
+
 def test_unrelated_files_in_the_cache_dir_are_ignored(_isolated_cache):
     folder = _isolated_cache / gc.GAIA_CONE_SUBDIR
     folder.mkdir(parents=True)

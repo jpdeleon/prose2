@@ -964,6 +964,7 @@ def gaia_query(
     circular=True,
     timeout=NETWORK_TIMEOUT_S,
     after_source_id=None,
+    prefer=None,
 ):
     """Query Gaia DR2 around *center*, brightest sources first.
 
@@ -972,8 +973,11 @@ def gaia_query(
     pages of *limit* rows (keyset paging).
 
     The ESA archive is tried first, then the ARI Heidelberg mirror, then VizieR,
-    each bounded by *timeout* seconds. The error of the last service is raised
-    when all of them fail.
+    each bounded by *timeout* seconds. *prefer* ("ESA", "ARI" or "VizieR")
+    moves that service to the front, so the pages of one cone can stay on the
+    service that answered the first page instead of re-waiting on a stalled
+    one. The answering service is recorded in ``table.meta["gaia_service"]``.
+    The error of the last service is raised when all of them fail.
 
     https://gea.esac.esa.int/archive/documentation/GEDR3/Gaia_archive/chap_datamodel/sec_dm_main_tables/ssec_dm_gaia_source.html
     """
@@ -1041,10 +1045,14 @@ def gaia_query(
         ("ARI", lambda: _query_tap(ARI_TAP_URL, official_query)),
         ("VizieR", _vizier),
     )
+    # stable sort: the preferred service first, the others in their usual order
+    services = sorted(services, key=lambda service: service[0] != prefer)
 
     for name, query_service in services:
         try:
-            return _with_designation_column(_run_with_timeout(query_service, timeout))
+            table = _with_designation_column(_run_with_timeout(query_service, timeout))
+            table.meta["gaia_service"] = name
+            return table
         except Exception as exc:  # noqa: BLE001 - try the next service
             logging.getLogger("prose").warning(
                 f"{name} Gaia TAP query failed ({exc})"

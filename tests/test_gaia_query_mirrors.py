@@ -117,6 +117,42 @@ def test_services_are_tried_in_order(services, down, expected):
     assert len(table) == 1
 
 
+@pytest.mark.parametrize(
+    "down, expected",
+    [
+        (set(), "ESA"),
+        ({"ESA"}, "ARI"),
+        ({"ESA", "ARI"}, "VizieR"),
+    ],
+)
+def test_result_records_the_service_that_answered(services, down, expected):
+    services.fail = down
+
+    table = utils.gaia_query(CENTER, 0.1, "*")
+
+    assert table.meta["gaia_service"] == expected
+
+
+@pytest.mark.parametrize(
+    "prefer, down, expected",
+    [
+        ("ARI", set(), ["ARI"]),
+        ("VizieR", set(), ["VizieR"]),
+        ("ARI", {"ARI"}, ["ARI", "ESA"]),
+        ("ARI", {"ARI", "ESA"}, ["ARI", "ESA", "VizieR"]),
+        ("unknown", set(), ["ESA"]),
+    ],
+)
+def test_preferred_service_is_tried_first_then_the_usual_order(
+    services, prefer, down, expected
+):
+    services.fail = down
+
+    utils.gaia_query(CENTER, 0.1, "*", prefer=prefer)
+
+    assert _names(services) == expected
+
+
 def test_raises_the_last_error_when_every_service_fails(services):
     services.fail = {"ESA", "ARI", "VizieR"}
 

@@ -19,6 +19,7 @@ hosts share the cache directory.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import tempfile
@@ -88,9 +89,11 @@ def cone_dir() -> Path:
 
 
 def cone_path(folder: Path, center: SkyCoord, radius_arcmin: float) -> Path:
+    """File for a cone; the radius is rounded down so the name never claims
+    coverage beyond what was queried."""
+    recorded = math.floor(round(radius_arcmin * 10, 6)) / 10
     name = (
-        f"ra{center.ra.deg:.5f}_dec{center.dec.deg:+.5f}"
-        f"_gaiadr2_r{radius_arcmin:.1f}am.csv"
+        f"ra{center.ra.deg:.5f}_dec{center.dec.deg:+.5f}_gaiadr2_r{recorded:.1f}am.csv"
     )
     return folder / name
 
@@ -140,15 +143,19 @@ def _query(center: SkyCoord, radius_arcmin: float, query: Callable) -> pd.DataFr
     diameter = (2 * radius_arcmin * u.arcmin).to(u.deg)
     pages = []
     after = -1
+    service = None  # later pages start with the service that answered last
     while True:
-        page = query(
+        table = query(
             center,
             diameter,
             *CONE_COLUMNS,
             limit=CONE_PAGE_ROWS,
             timeout=CONE_PAGE_TIMEOUT_S,
             after_source_id=after,
-        ).to_pandas()
+            prefer=service,
+        )
+        service = getattr(table, "meta", {}).get("gaia_service", service)
+        page = table.to_pandas()
         pages.append(page)
         if len(page) < CONE_PAGE_ROWS:
             break
