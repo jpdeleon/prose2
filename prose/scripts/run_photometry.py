@@ -9,8 +9,9 @@ frames for a single target, it:
 1. groups frames per photometric band for the requested target,
 2. builds a per-band reference image and detects sources,
 3. identifies the target via WCS / catalog cross-match,
-4. sizes the sky annulus to avoid Gaia contaminants (>=10% of target flux)
-   and sets aperture radii from the target FWHM up to that annulus,
+4. sizes star cutouts to the reference FWHM, then sets aperture radii and a sky
+   annulus from the stacked star's r90/r99 light radii, avoiding Gaia
+   contaminants (>=10% of target flux),
 5. runs aperture photometry in parallel (``prose.SequenceParallel``),
 6. performs automatic differential photometry (Broeg et al. 2005),
 7. converts GJD-UTC to BJD-TDB, and
@@ -90,7 +91,6 @@ from rich.progress import track
 
 from prose import FITSImage, Fluxes, Image, Sequence, blocks, datacube
 from prose import __version__ as _PROSE_VERSION
-from prose.blocks import catalogs
 from prose.core.block import Block
 from prose.core.image import banzai_wcs_solved
 from prose.core.source import PointSource, Sources
@@ -107,6 +107,12 @@ from prose.precision import (
     precision_diff,
 )
 from prose.scripts.plot_labels import LabelPoint, place_labels
+from prose.scripts.psf_extent import (
+    MIN_CUTOUT_SIZE,
+    PsfExtent,
+    enclosed_energy_radii,
+    required_cutout_size,
+)
 from prose.reference_wcs import WcsVerdict, has_celestial_wcs, verify_reference_wcs
 from prose.scripts.solve_wcs_astrometry import logger as _wcs_logger
 from prose.scripts.solve_wcs_astrometry import inject_wcs_into_file, load_wcs_fits
@@ -122,19 +128,17 @@ from prose.utils import (
     LCO_SITES,
     PIXSCALES,
     _FILTER_ALIASES,
-    coord_cache_path,
     easy_median,
     frames_from_obslog,
     gaia_query,
     get_frame_saturation,
     get_simbad_data,
     header_jd,
-    load_cached_df,
     pixel_unit,
     read_filename_per_band,
-    save_cached_df,
     z_scale,
 )
+from prose.gaia_cache import cached_gaia_cone, gaia_cone
 
 # --------------------------- constants / defaults ---------------------------
 # ignore if using BANZAI-reduced fits files
@@ -195,7 +199,10 @@ EXIT_PARTIAL_FAILURE = 3
 # shows as the job's error (clipped at 200 characters).
 TARGET_NOT_LOCATED_REASON = "target not located, set --tID"
 DETECT_NUM_STARS_FACTOR = 1.5  # detect more stars initially to capture faint targets
-CUTOUT_SIZE = 35  # cutout size of detected stars [pix]
+# starting cutout size of detected stars [pix]; grown with the reference FWHM
+# unless --cutout_size is given (see adapt_cutout_size)
+CUTOUT_SIZE = MIN_CUTOUT_SIZE
+MAX_CUTOUT_ITERATIONS = 4  # re-cut/re-fit rounds while the stamp grows
 
 # Number of a non-reference band's own frames to align onto the shared
 # reference grid and median-combine into its display reference (the
@@ -334,6 +341,15 @@ def get_plot_colors(cmap: str = "Greys") -> dict:
 
 # Gaia aperture-radii / sky-annulus heuristic
 APER_STEP_PIX = 2  # spacing of aperture radii [pix]
+# Automatic apertures run from r90 to APER_MAX_R99 x r99, the radii enclosing
+# 90% / 99% of the reference ePSF light (psf_extent.enclosed_energy_radii).
+APER_MAX_R99 = 2.0
+# separation between the largest automatic aperture and the inner sky annulus:
+# ANNULUS_GAP_R99 x r99, never below ANNULUS_GAP_PIX [pix]
+ANNULUS_GAP_PIX = 10.0
+ANNULUS_GAP_R99 = 0.5
+SKY_AREA_RATIO = 5.0  # automatic sky-annulus area / largest-aperture area
+MIN_ANNULUS_WIDTH_PIX = 10.0  # narrowest automatic sky annulus [pix]
 CONTAM_DMAG = 2.5  # neighbour contaminates if Gmag - target < this (>=10% target flux)
 CONTAM_MARGIN_PIX = 2  # keep annulus/aperture this far inside a contaminant [pix]
 GAIA_CUTOUT = (200, 200)  # cutout around target for the Gaia query [pix]
@@ -764,6 +780,21 @@ def parse_pair(s: str) -> tuple[float, float]:
             f"--annulus ROUT ({rout}) must be > RIN ({rin})"
         )
     return rin, rout
+
+
+def parse_gap(s: str) -> float:
+    """Parse a finite, non-negative aperture-to-annulus separation in pixels."""
+    try:
+        gap = float(s)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"--annulus_gap expects a number, got {s!r}"
+        ) from exc
+    if not np.isfinite(gap) or gap < 0:
+        raise argparse.ArgumentTypeError(
+            f"--annulus_gap must be finite and >= 0, got {s!r}"
+        )
+    return gap
 
 
 def parse_trim(s: str) -> tuple[int, int]:
@@ -1949,16 +1980,17 @@ def _contaminant_seps(
 def _sky_annulus_pix(
     fwhm: float,
     contam_seps: np.ndarray,
-    annulus_pix: tuple[float, float] | None = None,
+    annulus_pix: tuple[float, float],
+    gap: float = 0.0,
 ) -> tuple[float, float]:
-    """Inner/outer sky-annulus radii [pix] that avoid enclosing a contaminant.
+    """Inner/outer radii [pix] of a nominal sky annulus, moved off contaminants.
 
-    The annulus is nominally defined by ``annulus_pix`` (defaulting to ``(20.0, 30.0)``).
-    If a contaminant falls within the nominal ring, the ring is
-    shifted inward to sit just inside the nearest such source.
+    The annulus is nominally ``annulus_pix``. If a contaminant falls within the
+    nominal ring, the ring is shifted inward to sit just inside the nearest such
+    source. ``gap`` is the room kept between the minimum aperture (``fwhm``) and
+    the inner radius; it is reduced, down to ``APER_STEP_PIX``, when a
+    contaminant leaves too little space.
     """
-    if annulus_pix is None:
-        annulus_pix = (20.0, 30.0)
     rin_nom, rout_nom = map(float, annulus_pix)
     width = rout_nom - rin_nom
     rout = rout_nom
@@ -1967,7 +1999,11 @@ def _sky_annulus_pix(
         rout = float(intruding.min()) - CONTAM_MARGIN_PIX
     rin = rout - width
     # keep the ring physical: positive inner radius above the minimum aperture
-    rin = max(rin, fwhm + APER_STEP_PIX)
+    clearance = max(gap, APER_STEP_PIX)
+    if len(intruding):
+        room = float(intruding.min()) - CONTAM_MARGIN_PIX - 2 * fwhm
+        clearance = max(min(clearance, room), APER_STEP_PIX)
+    rin = max(rin, fwhm + clearance)
     rout = max(rout, rin + fwhm)
     if len(intruding) and rout > float(intruding.min()) - CONTAM_MARGIN_PIX:
         raise ValueError(
@@ -1978,16 +2014,91 @@ def _sky_annulus_pix(
     return rin, rout
 
 
-def _aperture_radii_pix(fwhm: float, rin: float) -> np.ndarray:
-    """Aperture-radii grid [pix] from the target FWHM up to the inner annulus.
+def _aperture_radii_pix(fwhm: float, rin: float, gap: float = 0.0) -> np.ndarray:
+    """Aperture-radii grid [pix] from the target FWHM up to ``rin - gap``.
 
     Spaced by ``APER_STEP_PIX`` and always non-empty (a single ``[fwhm]`` radius
     when ``rin`` leaves no room).
     """
-    radii = np.arange(fwhm, rin, APER_STEP_PIX)
+    radii = np.arange(fwhm, rin - gap, APER_STEP_PIX)
     if len(radii) == 0:
         radii = np.array([fwhm])
     return radii
+
+
+def _auto_gap_pix(r99: float, gap: float | None = None) -> float:
+    """Aperture-to-annulus separation [pix]: ``gap`` if given, else
+    ``ANNULUS_GAP_R99`` x r99 with an ``ANNULUS_GAP_PIX`` floor."""
+    if gap is not None:
+        return float(gap)
+    return max(ANNULUS_GAP_PIX, ANNULUS_GAP_R99 * float(r99))
+
+
+def _auto_ring_pix(
+    rap_max: float, gap: float, *, full_area: bool
+) -> tuple[float, float]:
+    """Sky annulus starting ``gap`` outside the largest aperture ``rap_max``.
+
+    With ``full_area`` the ring covers at least ``SKY_AREA_RATIO`` times the
+    aperture area; otherwise it is only ``MIN_ANNULUS_WIDTH_PIX`` wide.
+    """
+    rin = rap_max + gap
+    rout = rin + MIN_ANNULUS_WIDTH_PIX
+    if full_area:
+        rout = max(rout, float(np.sqrt(rin**2 + SKY_AREA_RATIO * rap_max**2)))
+    return rin, rout
+
+
+def _auto_geometry_pix(
+    extent: PsfExtent, contam_seps: np.ndarray, gap: float | None = None
+) -> tuple[np.ndarray, float, float]:
+    """Automatic aperture radii and sky annulus [pix] sized from the PSF light.
+
+    Apertures run from ``extent.r90`` to ``APER_MAX_R99`` x ``extent.r99`` in
+    ``APER_STEP_PIX`` steps; the annulus starts ``_auto_gap_pix`` outside the
+    largest one and is sized by ``_auto_ring_pix``. The whole ring must stay
+    ``CONTAM_MARGIN_PIX`` inside the nearest contaminant. When it does not fit,
+    the largest apertures are dropped first, then the sky-area requirement is
+    relaxed to the minimum width, and finally a single r90 aperture is used
+    with the gap reduced (``_sky_annulus_pix``), which raises when even that is
+    contaminated.
+
+    Returns ``(aper_radii, rin, rout)``.
+    """
+    r_min = float(extent.r90)
+    gap = _auto_gap_pix(extent.r99, gap)
+    r_max = max(APER_MAX_R99 * float(extent.r99), r_min)
+    grid = np.arange(r_min, r_max + 1e-9, APER_STEP_PIX)
+    seps = np.asarray(contam_seps, dtype=float)
+    limit = float(seps.min()) - CONTAM_MARGIN_PIX if seps.size else np.inf
+    for full_area in (True, False):
+        for rap_max in grid[::-1]:
+            rin, rout = _auto_ring_pix(rap_max, gap, full_area=full_area)
+            if rout <= limit:
+                return grid[grid <= rap_max], rin, rout
+    nominal = _auto_ring_pix(r_min, gap, full_area=False)
+    rin, rout = _sky_annulus_pix(r_min, seps, annulus_pix=nominal, gap=gap)
+    return np.array([r_min]), rin, rout
+
+
+def _warn_if_edge_aperture(band: str, diff) -> bool:
+    """Warn when the selected aperture is the largest of a multi-aperture grid.
+
+    The light-curve optimum then probably lies outside the grid, so the sky
+    annulus or aperture limit should be inspected. Returns whether it warned.
+    """
+    apertures = getattr(diff, "apertures", None)
+    if apertures is None or np.ndim(apertures) == 0:
+        return False
+    n_apertures = np.shape(apertures)[-1]
+    if n_apertures < 2 or int(diff.aperture) != n_apertures - 1:
+        return False
+    logger.warning(
+        f"[{band}] selected the largest aperture ({_chosen_radius_pix(diff):.1f} "
+        "px); the optimum may lie outside the grid. Inspect the sky annulus or "
+        "pass a wider --aper_radii/--annulus grid."
+    )
+    return True
 
 
 #: Gaia field query radius for reference-WCS checks, in frame diagonals
@@ -1995,45 +2106,44 @@ def _aperture_radii_pix(fwhm: float, rin: float) -> np.ndarray:
 #: diagonal of its centre.
 REFERENCE_WCS_QUERY_RADIUS_DIAGONALS = 0.75
 REFERENCE_WCS_GAIA_LIMIT = 3000
-_gaia_field_cache: dict = {}
+#: Gaia cone requested for a frame, in frame diagonals around the target:
+#: covers the whole frame wherever the target lies on it. Both the WCS check
+#: and the frame catalog request this cone, so they share one cached file.
+GAIA_CONE_RADIUS_DIAGONALS = 1.0
+#: a frame catalog without a Gaia source this close to the target is suspect
+GAIA_TARGET_PRESENT_ARCSEC = 15.0
+
+
+def _frame_diagonal_arcmin(ref, pixel_scale: float) -> float:
+    height, width = ref.data.shape
+    return math.hypot(height, width) * float(pixel_scale) / 60.0
+
+
+def _frame_gaia_rows(ref, center: SkyCoord, pixel_scale: float):
+    """Raw (J2015.5) Gaia rows of the cached cone covering the frame (#105)."""
+    radius = GAIA_CONE_RADIUS_DIAGONALS * _frame_diagonal_arcmin(ref, pixel_scale)
+    return gaia_cone(center, radius, gaia_query)
+
+
+def _rows_within(df: pd.DataFrame, center: SkyCoord, radius_arcmin: float):
+    coords = SkyCoord(df.ra.to_numpy(), df.dec.to_numpy(), unit="deg")
+    return df[coords.separation(center).arcmin <= radius_arcmin]
 
 
 def _gaia_field_coords(ref, target_coord: SkyCoord, pixel_scale: float):
     """Gaia stars covering the frame around the target, brightest first, at
-    the observation epoch. Cached in memory and on disk; ``None`` when neither
-    Gaia nor a cache is available."""
-    height, width = ref.data.shape
-    fov_deg = (
-        2
-        * REFERENCE_WCS_QUERY_RADIUS_DIAGONALS
-        * math.hypot(height, width)
-        * float(pixel_scale)
-        / 3600.0
+    the observation epoch, from the shared cone cache; ``None`` when neither
+    Gaia nor a cached cone is available."""
+    rows = _frame_gaia_rows(ref, target_coord, pixel_scale)
+    if rows is None:
+        logger.warning("no Gaia field for the reference WCS check")
+        return None
+    radius = REFERENCE_WCS_QUERY_RADIUS_DIAGONALS * _frame_diagonal_arcmin(
+        ref, pixel_scale
     )
-    obs_time = _observation_time(ref)
-    epoch_key = f"ep{obs_time.jyear:.1f}" if obs_time is not None else "epNA"
-    cache_path = coord_cache_path(
-        "gaia_field", target_coord, f"fov{fov_deg * 60:.1f}", epoch_key
-    )
-    if cache_path in _gaia_field_cache:
-        return _gaia_field_cache[cache_path]
-    df = load_cached_df(cache_path)
-    if df is None:
-        try:
-            table = gaia_query(
-                target_coord, fov_deg, "*", limit=REFERENCE_WCS_GAIA_LIMIT
-            )
-            df = _gaia_df_at_epoch(table.to_pandas(), obs_time)
-        except Exception as exc:  # noqa: BLE001 - the check degrades to unverified
-            logger.warning(
-                f"Gaia field query for the reference WCS check failed ({exc})"
-            )
-            _gaia_field_cache[cache_path] = None
-            return None
-        save_cached_df(cache_path, df)
-    coords = SkyCoord(df.ra.to_numpy(), df.dec.to_numpy(), unit="deg")
-    _gaia_field_cache[cache_path] = coords
-    return coords
+    rows = _rows_within(rows, target_coord, radius).head(REFERENCE_WCS_GAIA_LIMIT)
+    df = _gaia_df_at_epoch(rows, _observation_time(ref))
+    return SkyCoord(df.ra.to_numpy(), df.dec.to_numpy(), unit="deg")
 
 
 def check_reference_wcs(ref, target_coord: SkyCoord, pixel_scale: float, label: str):
@@ -2066,65 +2176,99 @@ def check_reference_wcs(ref, target_coord: SkyCoord, pixel_scale: float, label: 
     return verdict
 
 
-# in-memory Gaia cache: query once per run, reuse across the run's bands
-_gaia_cache: dict = {}
+def _frame_center(ref) -> SkyCoord:
+    height, width = ref.data.shape
+    return ref.wcs.pixel_to_world((width - 1) / 2, (height - 1) / 2)
+
+
+def _trim_to_frame(df: pd.DataFrame, ref) -> pd.DataFrame:
+    """Rows on the frame, with their pixel ``x``/``y`` from ``ref.wcs``.
+
+    Without a usable WCS the rows are returned untrimmed and without pixels.
+    """
+    try:
+        coords = SkyCoord(df.ra.to_numpy(), df.dec.to_numpy(), unit="deg")
+        x, y = (np.asarray(v, float) for v in ref.wcs.world_to_pixel(coords))
+    except Exception as exc:  # noqa: BLE001 - consumers re-project with the WCS
+        logger.warning(f"Gaia catalog not trimmed to the frame ({exc})")
+        return df.reset_index(drop=True)
+    height, width = ref.data.shape
+    inside = np.isfinite(x) & np.isfinite(y)
+    inside &= (x > 0) & (x < width) & (y > 0) & (y < height)
+    return df.assign(x=x, y=y)[inside].reset_index(drop=True)
+
+
+def _warn_if_target_missing(df: pd.DataFrame, target_coord: SkyCoord | None):
+    if target_coord is None or not len(df):
+        return
+    coords = SkyCoord(df.ra.to_numpy(), df.dec.to_numpy(), unit="deg")
+    nearest = float(np.min(target_coord.separation(coords).arcsec))
+    if nearest > GAIA_TARGET_PRESENT_ARCSEC:
+        logger.warning(
+            f"no Gaia source within {GAIA_TARGET_PRESENT_ARCSEC:g} arcsec of the "
+            f"target (nearest {nearest:.1f} arcsec); check the target coordinate"
+        )
 
 
 def _gaia_catalog_df(ref, target_index, target_coord, pixscale):
-    """Gaia catalog DataFrame around the target, querying live and refreshing the
-    on-disk cache (``CACHE_DIR/gaia``); if the live query fails, fall back to a
-    previous run's cached result. Returns ``None`` when neither is available.
-    Queried once per process and reused across the run's bands.
+    """Gaia catalog of the frame at its observation date (#105).
+
+    Rows come from the shared raw cone cache (:mod:`prose.gaia_cache`), which
+    queries Gaia only when no cached cone covers the frame and falls back to
+    the widest cached cone when Gaia is unreachable. They are propagated to
+    the observation date with :func:`_gaia_df_at_epoch`, then trimmed to the
+    frame with ``x``/``y`` pixel positions. Returns ``None`` when neither Gaia
+    nor a cached cone is available.
     """
-    # GaiaCatalog propagates rows to the image date, so a cache from another
-    # epoch holds moved positions; key it to 0.1 yr (a 1 arcsec/yr star moves
-    # 0.1 arcsec within one key) (#55 A1).
-    obs_time = _observation_time(ref)
-    epoch_key = f"ep{obs_time.jyear:.1f}" if obs_time is not None else "epNA"
-    cache_path = coord_cache_path("gaia", target_coord, GAIA_CUTOUT[0], epoch_key)
-    if cache_path in _gaia_cache:  # same target, another band of this run
-        return _gaia_cache[cache_path]
-
-    df = load_cached_df(cache_path)
-    if df is not None:
-        _gaia_cache[cache_path] = df
-        return df
-
-    try:
-        c = ref.copy()
-        c.metadata["pixel_scale"] = float(pixscale)  # required before Gaia query
-        c = catalogs.GaiaCatalog(mode="replace")(c)
-        df = c.catalogs["gaia"]
-        is_valid = False
-        if df is not None and len(df) and target_coord is not None:
-            from astropy.coordinates import SkyCoord
-
-            gaia_coords = SkyCoord(df.ra.values, df.dec.values, unit="deg")
-            min_sep = float(np.min(target_coord.separation(gaia_coords).arcsec))
-            if min_sep <= 15.0:
-                is_valid = True
-            else:
-                logger.warning(
-                    f"Queried Gaia catalog center is far from target coordinates "
-                    f"(min separation {min_sep:.1f} arcsec); skipping caching to prevent contamination."
-                )
-        if is_valid and save_cached_df(cache_path, df):  # refresh cache whenever online
-            logger.info(f"cached Gaia result -> {cache_path}")
-    except Exception as exc:  # noqa: BLE001 - degrade to cache then FWHM-only
-        is_timeout = "timeout" in str(exc).lower() or "time out" in str(exc).lower()
-        if is_timeout:
-            logger.warning(f"Gaia query timed out: {exc}")
-        df = load_cached_df(cache_path)
-        if df is not None:
-            logger.warning(
-                f"Gaia query unavailable ({exc}); using cached result {cache_path}"
-            )
-        else:
-            logger.warning(
-                f"Gaia query unavailable ({exc}) and no cache; using FWHM-only geometry"
-            )
-    _gaia_cache[cache_path] = df  # store even None to avoid re-querying per band
+    center = target_coord if target_coord is not None else _frame_center(ref)
+    rows = _frame_gaia_rows(ref, center, pixscale)
+    if rows is None:
+        return None
+    df = _gaia_df_at_epoch(rows, _observation_time(ref))
+    if "DESIGNATION" in df:
+        df = df.rename(columns={"DESIGNATION": "id"})
+    df = _trim_to_frame(df, ref)
+    _warn_if_target_missing(df, target_coord)
     return df
+
+
+def _warn_reduced_geometry(
+    extent: PsfExtent,
+    aper_radii: np.ndarray,
+    rin: float,
+    rout: float,
+    gap: float | None,
+) -> None:
+    """Warn when a neighbour forced a smaller gap or sky area than requested."""
+    rap_max = float(aper_radii.max())
+    requested_gap = _auto_gap_pix(extent.r99, gap)
+    separation = rin - rap_max
+    if separation < requested_gap - 1e-9:
+        logger.warning(
+            f"aperture-to-annulus separation reduced to {separation:.1f} px "
+            f"(requested {requested_gap:g} px): not enough room outside "
+            f"r90={extent.r90:.1f} px"
+        )
+    area_ratio = (rout**2 - rin**2) / rap_max**2
+    if area_ratio < SKY_AREA_RATIO - 1e-9:
+        logger.warning(
+            f"sky annulus area is {area_ratio:.1f}x the largest aperture "
+            f"(target {SKY_AREA_RATIO:g}x): a neighbour limits the ring, so sky "
+            "noise is higher; consider masking it or a custom --annulus grid"
+        )
+
+
+def _reference_psf_extent(ref) -> PsfExtent:
+    """Enclosed-energy radii of the reference ePSF, logged with their source."""
+    fwhm = float(ref.fwhm)
+    epsf = getattr(ref, "epsf", None)
+    extent = enclosed_energy_radii(getattr(epsf, "data", None), fwhm)
+    note = "" if extent.source == "epsf" else " (Gaussian estimate from FWHM)"
+    logger.info(
+        f"PSF light: r90={extent.r90:.1f} px, r99={extent.r99:.1f} px, "
+        f"FWHM={fwhm:.1f} px{note}"
+    )
+    return extent
 
 
 def gaia_aperture_radii(
@@ -2132,11 +2276,18 @@ def gaia_aperture_radii(
     target_index: int,
     target_coord: SkyCoord,
     annulus_pix: tuple[float, float] | None = None,
+    annulus_gap: float | None = None,
 ):
     """Size the sky annulus and aperture radii from Gaia contamination.
 
-    The minimum aperture is the target FWHM and the maximum is the inner
-    sky-annulus radius; the annulus is placed to exclude any Gaia source
+    With automatic annulus radii the geometry follows where the reference
+    ePSF's light lies (``_reference_psf_extent``, ``_auto_geometry_pix``):
+    apertures from r90 to ``APER_MAX_R99`` x r99, an inner sky radius
+    ``annulus_gap`` pixels outside them (``None``: ``ANNULUS_GAP_R99`` x r99,
+    at least ``ANNULUS_GAP_PIX``) so that stellar wings do not bias the sky
+    estimate, and a ring with ``SKY_AREA_RATIO`` times the aperture area. With
+    ``annulus_pix`` that ring is used instead (no gap) and the apertures reach
+    its inner edge. Either ring excludes any Gaia source
     contributing >=10% of the target flux (``CONTAM_DMAG``). The Gaia catalog is
     fetched via ``_gaia_catalog_df`` (live query, cached to disk, with an offline
     cache fallback); when no catalog is available the helpers run with no
@@ -2149,7 +2300,10 @@ def gaia_aperture_radii(
     df = _gaia_catalog_df(ref, target_index, target_coord, pixscale)
 
     contam = np.array([])
-    if df is not None and len(df):
+    if df is None:
+        # muscatdb #505 recognizes this single-line aperture fallback warning.
+        logger.warning("Gaia query unavailable and no cache; using FWHM-only geometry")
+    elif len(df):
         try:
             gaia_coords = SkyCoord(df.ra.values, df.dec.values, unit="deg")
             target_row = gaia_target_row(target_coord, gaia_coords)
@@ -2171,10 +2325,16 @@ def gaia_aperture_radii(
             )
             contam = np.array([])
 
-    rin, rout = _sky_annulus_pix(fwhm, contam, annulus_pix=annulus_pix)
-    aper_radii = _aperture_radii_pix(fwhm, rin)
+    if annulus_pix is not None:
+        rin, rout = _sky_annulus_pix(fwhm, contam, annulus_pix=annulus_pix)
+        aper_radii = _aperture_radii_pix(fwhm, rin)
+    else:
+        extent = _reference_psf_extent(ref)
+        aper_radii, rin, rout = _auto_geometry_pix(extent, contam, gap=annulus_gap)
+        _warn_reduced_geometry(extent, aper_radii, rin, rout, annulus_gap)
     logger.info(
-        f"apertures: {len(aper_radii)} radii in [{fwhm:.0f}, {rin:.0f}] px, "
+        f"apertures: {len(aper_radii)} radii in "
+        f"[{aper_radii.min():.0f}, {aper_radii.max():.0f}] px, "
         f"annulus ({rin:.0f}, {rout:.0f}) px, {len(contam)} contaminants (>=10% flux)"
     )
     return aper_radii, rin, rout
@@ -2328,6 +2488,51 @@ def _target_pixel_or_center(
             "forcing target at image center"
         )
     return _image_center_xy(ref)
+
+
+def _refit_reference_psf(ref, cutout_size: int, centroid_method: str | None):
+    """Re-cut the reference stars at ``cutout_size`` and refit the median ePSF."""
+    ref = blocks.Cutouts(shape=cutout_size, wcs=True)(ref)
+    ref = blocks.MedianEPSF()(ref)
+    ref = blocks.psf.Gaussian2D()(ref)
+    if centroid_method is not None:
+        ref = _centroid_block(centroid_method)(ref)
+    return ref
+
+
+def adapt_cutout_size(
+    ref, cutout_size: int | None, centroid_method: str | None = None
+) -> tuple[object, int]:
+    """Resize the star cutout to span ``CUTOUT_HALF_FWHM`` FWHM each way.
+
+    A defocused star wider than the cutout is clipped before the ePSF fit, which
+    mis-measures its FWHM. With ``cutout_size=None`` the reference stars are
+    re-cut at ``required_cutout_size(ref.fwhm)`` and refit until the size stops
+    changing (at most ``MAX_CUTOUT_ITERATIONS`` rounds, within
+    ``[MIN_CUTOUT_SIZE, MAX_CUTOUT_SIZE]``). An explicit size is kept, with a warning when it is
+    too small. Returns ``(ref, cutout_size)``.
+    """
+    if cutout_size is not None:
+        needed = required_cutout_size(float(ref.fwhm))
+        if needed > cutout_size:
+            logger.warning(
+                f"--cutout_size {cutout_size} px may clip stars with FWHM "
+                f"{float(ref.fwhm):.1f} px (automatic size would be {needed} px)"
+            )
+        return ref, int(cutout_size)
+    size = CUTOUT_SIZE
+    for _ in range(MAX_CUTOUT_ITERATIONS):
+        needed = required_cutout_size(float(ref.fwhm))
+        if needed == size:
+            break
+        # may also shrink: a clipped ring makes the Gaussian fit too broad
+        size = needed
+        ref = _refit_reference_psf(ref, size, centroid_method)
+    if size != CUTOUT_SIZE:
+        logger.info(
+            f"star cutout resized to {size} px for FWHM {float(ref.fwhm):.1f} px"
+        )
+    return ref, size
 
 
 def _append_target_source(
@@ -2538,7 +2743,7 @@ def build_reference(
     ccd_trim_size_yx: tuple[int, int] = CCD_TRIM_SIZE_YX,
     max_num_stars: int = MAX_NUM_STARS,
     min_star_separation: float = MIN_STAR_SEPARATION,
-    cutout_size: int = CUTOUT_SIZE,
+    cutout_size: int | None = None,
     target_index_override: int | Literal["append"] | None = None,
     target_pixel_override: np.ndarray | tuple[float, float] | None = None,
     target_pixel_fallback: np.ndarray | tuple[float, float] | None = None,
@@ -2547,6 +2752,7 @@ def build_reference(
     edge_margin: int | None = EDGE_MARGIN_PIX,
     avoid_nearby_star: float | str | None = None,
     annulus_pix: tuple[float, float] | None = None,
+    annulus_gap: float | None = None,
     bad_pixel_map: np.ndarray | None = None,
     centroid_method: str = CENTROID_METHOD,
     source_indices: list[int] | None = None,
@@ -2617,13 +2823,14 @@ def build_reference(
         ccd_trim_size_yx=ccd_trim_size_yx,
         max_num_stars=max_num_stars,
         min_star_separation=min_star_separation,
-        cutout_size=cutout_size,
+        cutout_size=CUTOUT_SIZE if cutout_size is None else cutout_size,
         min_area=min_area,
         bad_pixel_map=bad_pixel_map,
         centroid_method=centroid_method,
         source_indices=source_indices,
         require_alignment=require_alignment,
     ).run(ref, show_progress=False)
+    ref, cutout_size = adapt_cutout_size(ref, cutout_size, centroid_method)
 
     rejected_wcs = None
     verdict = None
@@ -2728,7 +2935,11 @@ def build_reference(
         )
     else:
         aper_radii, rin, rout = gaia_aperture_radii(
-            ref, target_index, target_coord, annulus_pix=annulus_pix
+            ref,
+            target_index,
+            target_coord,
+            annulus_pix=annulus_pix,
+            annulus_gap=annulus_gap,
         )
     # The default path above already queried (and cached) Gaia; for an explicit
     # aperture grid we only query when the overlay was requested. Reusing the
@@ -2809,6 +3020,7 @@ def build_reference(
         nearby_cids=nearby_cids,
         nearby_sep_arcsec=nearby_sep_arcsec,
         nearby_sep_pix=nearby_sep_pix,
+        cutout_size=cutout_size,
     )
 
 
@@ -3282,7 +3494,7 @@ def run_band(
     ccd_trim_size_yx: tuple[int, int] = CCD_TRIM_SIZE_YX,
     max_num_stars: int = MAX_NUM_STARS,
     min_star_separation: float = MIN_STAR_SEPARATION,
-    cutout_size: int = CUTOUT_SIZE,
+    cutout_size: int | None = None,
     n_stars_align: int | None = None,
     target_index_override: int | Literal["append"] | None = None,
     target_pixel_override: np.ndarray | tuple[float, float] | None = None,
@@ -3295,6 +3507,7 @@ def run_band(
     edge_margin: int | None = EDGE_MARGIN_PIX,
     avoid_nearby_star: float | str | None = None,
     annulus_pix: tuple[float, float] | None = None,
+    annulus_gap: float | None = None,
     nan_imputation_method: str = "linear",
     bad_pixel_map: np.ndarray | None = None,
     centroid_method: str = CENTROID_METHOD,
@@ -3344,6 +3557,7 @@ def run_band(
         edge_margin=edge_margin,
         avoid_nearby_star=avoid_nearby_star,
         annulus_pix=annulus_pix,
+        annulus_gap=annulus_gap,
         bad_pixel_map=bad_pixel_map,
         centroid_method=centroid_method,
         source_indices=reference_source_indices,
@@ -3351,6 +3565,7 @@ def run_band(
     )
     ref = reference["ref"]
     target_index = reference["target_index"]
+    cutout_size = reference.get("cutout_size") or cutout_size or CUTOUT_SIZE
 
     ref_band_star_ids: list[int] | None = None
     if ref_source_positions is not None:
@@ -3606,6 +3821,7 @@ def run_band(
         if outcome is not None:
             outcome["failure_reason"] = "no valid frames after cleaning"
         return None
+    _warn_if_edge_aperture(band, diff)
     if outcome is not None:
         comparisons = diff.comparisons
         radius = _chosen_radius_pix(diff)
@@ -5986,20 +6202,26 @@ def resolve_target_at_epoch(target_coord: SkyCoord, obs_time: Time | None) -> Sk
         )
         return target_coord
     try:
-        table = gaia_query(
-            target_coord,
-            2 * TARGET_GAIA_SEARCH_ARCSEC / 3600.0,
-            "*",
-            limit=TARGET_GAIA_QUERY_LIMIT,
-        )
-        gaia = normalize_gaia_columns(table.to_pandas())
+        radius = TARGET_GAIA_SEARCH_ARCSEC / 60.0
+        rows = cached_gaia_cone(target_coord, radius)
+        live_query = rows is None
+        if live_query:
+            rows = gaia_query(
+                target_coord,
+                2 * TARGET_GAIA_SEARCH_ARCSEC / 3600.0,
+                "*",
+                limit=TARGET_GAIA_QUERY_LIMIT,
+            ).to_pandas()
+        else:
+            rows = _rows_within(rows, target_coord, radius)
+        gaia = normalize_gaia_columns(rows)
     except Exception as exc:  # noqa: BLE001 - network/catalog errors degrade
         logger.warning(
             f"Gaia query for target identification failed ({exc}); using the "
             "input coordinate without proper-motion propagation"
         )
         return target_coord
-    if len(gaia) >= TARGET_GAIA_QUERY_LIMIT:
+    if live_query and len(gaia) >= TARGET_GAIA_QUERY_LIMIT:
         logger.warning(
             f"Gaia target search hit its {TARGET_GAIA_QUERY_LIMIT}-row limit "
             "(brightest first); a faint target may be missing from it"
@@ -6414,9 +6636,22 @@ def parse_args(argv=None) -> argparse.Namespace:
         dest="annulus_pix",
         type=parse_pair,
         default=None,
-        help="Custom fixed sky annulus 'RIN,ROUT' in pixels (default: 20,30). "
-        "Bypasses the default FWHM-based nominal ring but still shifts "
-        "inward to exclude contaminants.",
+        help="Custom fixed sky annulus 'RIN,ROUT' in pixels (default: "
+        "sized from the PSF light, starting --annulus_gap outside apertures up "
+        f"to {APER_MAX_R99:g} x r99, with >= {SKY_AREA_RATIO:g}x their area). "
+        "Still shifts inward to exclude contaminants.",
+    )
+    ap.add_argument(
+        "--annulus_gap",
+        "--annulus-gap",
+        dest="annulus_gap",
+        type=parse_gap,
+        default=None,
+        help="Minimum separation in pixels between the largest automatic "
+        "aperture radius and the inner sky annulus, reduced with a warning when "
+        f"a neighbour leaves no room (default: {ANNULUS_GAP_R99:g} x r99, at "
+        f"least {ANNULUS_GAP_PIX:g} px). Not allowed with --aper_radii or "
+        "--annulus_pix.",
     )
     ap.add_argument("--glob", default="*.fits", help="FITS glob pattern.")
     ap.add_argument(
@@ -6524,9 +6759,11 @@ def parse_args(argv=None) -> argparse.Namespace:
         "--cutout_size",
         "--cutout-size",
         type=int,
-        default=CUTOUT_SIZE,
+        default=None,
         dest="cutout_size",
-        help="Side length in pixels of star cutouts (default: %(default)s).",
+        help="Side length in pixels of star cutouts (default: automatic, "
+        f"starting at {CUTOUT_SIZE} px and grown to span "
+        "+/-2.5 FWHM of the reference stars).",
     )
     ap.add_argument(
         "--display_stack_nframes",
@@ -6787,6 +7024,10 @@ def parse_args(argv=None) -> argparse.Namespace:
             f"max aperture radius ({args.aper_radii.max():g}) must be <= "
             f"inner sky annulus radius ({args.annulus[0]:g})"
         )
+    if args.aper_radii is not None or args.annulus_pix is not None:
+        if args.annulus_gap is not None:
+            ap.error("--annulus_gap requires automatic aperture and sky annulus radii")
+        args.annulus_gap = 0.0
     if args.ref_time is not None and args.ref_select != "time":
         ap.error("--ref_time requires --ref_select time")
     if args.ref_select == "time":
@@ -7529,7 +7770,7 @@ def _reduce(args, records, t0, explicit_bands):
                             ccd_trim_size_yx=args.ccd_trim_size_yx,
                             max_num_stars=args.max_num_stars,
                             min_star_separation=args.min_star_separation,
-                            cutout_size=args.cutout_size,
+                            cutout_size=args.cutout_size or CUTOUT_SIZE,
                             min_area=args.min_star_area,
                             bad_pixel_map=bad_pixel_map,
                             centroid_method=args.centroid_method,
@@ -7721,6 +7962,7 @@ def _reduce(args, records, t0, explicit_bands):
                 edge_margin=args.edge_margin,
                 avoid_nearby_star=args.avoid_nearby_star,
                 annulus_pix=args.annulus_pix,
+                annulus_gap=args.annulus_gap,
                 nan_imputation_method=args.nan_imputation_method,
                 bad_pixel_map=bad_pixel_map,
                 centroid_method=args.centroid_method,
