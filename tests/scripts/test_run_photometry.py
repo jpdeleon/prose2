@@ -3633,6 +3633,10 @@ def test_build_display_reference_single_frame_real_construction(monkeypatch):
     from astropy.io.fits import Header
 
     shared = _example_shared_reference()
+    rp.blocks.Cutouts(shape=35).run(shared)
+    shared = rp._refit_reference_psf(shared, 71, None)
+    assert shared.computed["cutouts"] is shared.cutouts
+    assert shared.cutouts[0].data.shape == (71, 71)
     own_header = Header()
     own_header["OBJECT"] = "TOI-1"
     warped = np.full(shared.data.shape, 7.0)
@@ -3667,6 +3671,8 @@ def test_build_display_reference_single_frame_real_construction(monkeypatch):
     # Per-source cutouts were recomputed on the display data.
     assert "cutouts" in disp.computed
     assert len(disp.computed["cutouts"]) == len(shared.sources.coords)
+    assert disp.cutouts[0].data.shape == (21, 21)
+    np.testing.assert_allclose(disp.cutouts[0].data, 7.0)
 
 
 def test_build_display_reference_median_stacks_aligned_frames(monkeypatch):

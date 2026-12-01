@@ -358,9 +358,10 @@ light actually lies, not from its Gaussian FWHM alone. A defocused star is a
 ring, and a Gaussian fit to a ring overstates its size: 99% of a ring's light
 falls within about 0.6–0.9 FWHM, against 1.29 FWHM for a Gaussian. The pipeline
 therefore measures **r90** and **r99**, the radii enclosing 90% and 99% of the
-light, from the azimuthal-median profile of the stacked reference star (the
-ePSF). It falls back to the Gaussian values (0.91 and 1.29 FWHM) when the stamp
-cannot be measured, and logs which one it used (`PSF light: r90=…, r99=…`).
+light, by summing sky-subtracted pixels in circular rings around the stacked
+reference star (the ePSF). This includes light along the major axis of elongated
+stars. When the stamp cannot be measured, the pipeline uses the Gaussian values
+(0.91 and 1.29 FWHM) and logs the fallback (`PSF light: r90=…, r99=…`).
 
 | Quantity | Default |
 |---|---|
@@ -386,7 +387,8 @@ when it is likely to clip the stars.
 The whole ring must stay 2 px inside the nearest Gaia source contributing ≥10%
 of the target flux (Δmag < 2.5). When a neighbour is in the way, the pipeline
 first drops the largest apertures, then shrinks the ring to its 10 px minimum
-width, and finally falls back to a single r90 aperture with a reduced gap.
+width, and finally falls back to a single r90 aperture with a reduced gap
+while keeping the ring 10 px wide.
 Each step that lowers the requested gap or sky area logs a warning; if even the
 last step would enclose the neighbour, the run stops and asks for a custom grid.
 With `--annulus_pix RIN,ROUT`, the supplied radii set the nominal ring (still
