@@ -137,6 +137,10 @@ def _growth_curve(
     ring = np.floor(r).astype(int)
     counts = np.bincount(ring)
     flux = np.bincount(ring, weights=values)
+    # Mean, not median: a ring's summed flux must include the major-axis wings
+    # of elongated stars. The cost is that residual neighbours inside the
+    # stellar profile count in full; the ePSF stack already suppresses them,
+    # and sources beyond the profile edge are cut off below.
     profile = np.divide(flux, counts, out=np.zeros_like(flux), where=counts > 0)
     k_peak = int(np.argmax(profile))
     if not profile[k_peak] > 0:
