@@ -106,6 +106,11 @@ from prose.precision import (
     noise_budget,
     precision_diff,
 )
+from prose.scintillation import (
+    DEFAULT_SCINTILLATION_COEFF,
+    add_scintillation,
+    scintillation_sigma,
+)
 from prose.scripts.plot_labels import LabelPoint, place_labels
 from prose.scripts.psf_extent import (
     MIN_CUTOUT_SIZE,
@@ -2536,7 +2541,10 @@ def adapt_cutout_size(
 
 
 def _append_target_source(
-    ref: FITSImage, target_coord: SkyCoord, cutout_size: int, centroid_method: str | None
+    ref: FITSImage,
+    target_coord: SkyCoord,
+    cutout_size: int,
+    centroid_method: str | None,
 ) -> tuple[FITSImage, int]:
     """Append the coordinate-selected target and return its source index."""
     tx, ty = _target_pixel_or_center(ref, target_coord)
@@ -2880,9 +2888,8 @@ def build_reference(
             f"nearest source distance {target_pixel_distance:.1f} px"
         )
     elif (
-        (pixel := trusted_target_pixel(ref, target_coord, verdict)) is not None
-        and not _target_wcs_match_found(ref, target_coord)
-    ):
+        pixel := trusted_target_pixel(ref, target_coord, verdict)
+    ) is not None and not _target_wcs_match_found(ref, target_coord):
         method = "added_at_trusted_wcs"
         logger.info(
             f"undetected target added at trusted WCS pixel "
@@ -3102,6 +3109,10 @@ def photometry_sequence(
         getattr(getattr(ref, "telescope", None), "keyword_airmass", "AIRMASS")
         or "AIRMASS"
     )
+    exposure_keyword = (
+        getattr(getattr(ref, "telescope", None), "keyword_exposure_time", "EXPTIME")
+        or "EXPTIME"
+    )
 
     return SequenceParallel(
         processes=workers,
@@ -3134,6 +3145,9 @@ def photometry_sequence(
                 # every source's peak, for per-frame saturation screening
                 # (#55 A10); "_" keeps it out of the CSV columns.
                 _peaks=_frame_peaks,
+                # exposure time per frame, for the optional scintillation
+                # term in the per-star errors (#116)
+                _exptime=lambda im: _header_float(im.header, exposure_keyword),
             ),
         ],
     )
@@ -3807,6 +3821,12 @@ def run_band(
     )
     saturated_cids = sorted(set(saturated_cids) | set(saturated_over_time))
 
+    scintillation = 0.0
+    if precision is not None and precision.scintillation is not None:
+        fluxes, scintillation = _apply_scintillation(
+            band, fluxes, phot, ref.telescope, precision.scintillation
+        )
+
     diff = differential_photometry(
         fluxes,
         target_index,
@@ -3838,7 +3858,7 @@ def run_band(
                 "no finite differential flux with positive uncertainty"
             )
             return None
-    budget = _band_noise_budget(band, diff, ref, reference)
+    budget = _band_noise_budget(band, diff, ref, reference, scintillation)
 
     # Map the selected comparison star IDs back to the chosen band's index space for consistent logging
     comps = getattr(diff, "comparisons", None)
@@ -3913,10 +3933,13 @@ def _chosen_radius_pix(diff: Fluxes) -> float:
     return float(radii[diff.aperture])
 
 
-def _band_noise_budget(band: str, diff: Fluxes, ref, reference: dict) -> dict | None:
+def _band_noise_budget(
+    band: str, diff: Fluxes, ref, reference: dict, scintillation: float = 0.0
+) -> dict | None:
     """Log expected noise by term next to the achieved scatter (muscatdb#445).
 
-    Returns the budget (values in ppt, see :func:`prose.precision.noise_budget`)
+    ``scintillation`` is the median relative scintillation scatter added to
+    the per-star errors (0 when ``--scintillation`` is off). Returns the budget (values in ppt, see :func:`prose.precision.noise_budget`)
     or ``None`` when an input is missing; the light curve is never affected.
     """
     try:
@@ -3934,6 +3957,7 @@ def _band_noise_budget(band: str, diff: Fluxes, ref, reference: dict) -> dict | 
             read_noise=float(ref.read_noise),
             diff_flux=diff.flux,
             diff_error=diff.error,
+            scintillation=scintillation,
         )
     except (AttributeError, KeyError, TypeError, ValueError, IndexError) as exc:
         logger.warning(f"[{band}] noise budget unavailable ({exc})")
@@ -3941,12 +3965,75 @@ def _band_noise_budget(band: str, diff: Fluxes, ref, reference: dict) -> dict | 
     logger.info(
         f"[{band}] noise per point (ppt): photon {budget['photon_ppt']:.2f}, "
         f"sky {budget['sky_ppt']:.2f}, read {budget['read_ppt']:.2f}, "
-        f"comparisons {budget['comparison_ppt']:.2f} -> expected "
+        f"scintillation {budget['scintillation_ppt']:.2f}, comparisons {budget['comparison_ppt']:.2f} -> expected "
         f"{budget['expected_ppt']:.2f}; achieved {budget['achieved_ptp_ppt']:.2f} "
         f"point-to-point, {budget['achieved_std_ppt']:.2f} std "
         f"(ratio {budget['ratio']:.2f})"
     )
     return budget
+
+
+def _apply_scintillation(
+    band: str, fluxes: Fluxes, phot, telescope, coeff: float
+) -> tuple[Fluxes, float]:
+    """Add the scintillation term to every star's errors (#116).
+
+    Uses each frame's airmass and exposure time and the telescope's diameter
+    and site altitude. A frame without a valid airmass or exposure time takes
+    the night's median. Returns the new fluxes and the median relative
+    scatter; the fluxes are returned unchanged (and 0) when the inputs are
+    unavailable.
+    """
+    n_time = np.shape(fluxes.fluxes)[-1]
+    values = getattr(phot.data[0], "values", None) or {}
+    airmass = _filled_with_median(fluxes.data.get("airmass"), n_time, lambda a: a >= 1)
+    exposure = _filled_with_median(values.get("_exptime"), n_time, lambda t: t > 0)
+    diameter_cm = float(getattr(telescope, "diameter", np.nan))
+    altitude = float(getattr(telescope, "altitude", np.nan))
+    missing = [
+        name
+        for name, ok in (
+            ("airmass", airmass is not None),
+            ("exposure time", exposure is not None),
+            ("telescope diameter", np.isfinite(diameter_cm) and diameter_cm > 0),
+            ("site altitude", np.isfinite(altitude)),
+        )
+        if not ok
+    ]
+    if missing:
+        logger.warning(
+            f"[{band}] scintillation term not applied: no valid {', '.join(missing)}"
+        )
+        return fluxes, 0.0
+    sigma = scintillation_sigma(diameter_cm / 100, exposure, airmass, altitude, coeff)
+    median = float(np.median(sigma))
+    message = (
+        f"[{band}] scintillation added to per-star errors: median "
+        f"{1e3 * median:.2f} ppt per frame (C_Y={coeff:g}, D={diameter_cm:g} cm, "
+        f"altitude={altitude:g} m, median airmass {np.median(airmass):.2f}, "
+        f"exposure {np.median(exposure):g} s)"
+    )
+    if getattr(telescope, "_default", False):
+        logger.warning(f"{message}; diameter and altitude are generic defaults")
+    else:
+        logger.info(message)
+    return add_scintillation(fluxes, sigma), median
+
+
+def _filled_with_median(values, n_time: int, is_valid) -> np.ndarray | None:
+    """``values`` as a length-``n_time`` array with entries failing
+    ``is_valid`` (or non-finite) set to the median of the rest; ``None`` when
+    the length is wrong or no entry is valid."""
+    if values is None:
+        return None
+    array = np.asarray(values, dtype=float).reshape(-1)
+    if array.size != n_time:
+        return None
+    with np.errstate(invalid="ignore"):
+        valid = np.isfinite(array) & is_valid(array)
+    if not valid.any():
+        return None
+    return np.where(valid, array, np.median(array[valid]))
 
 
 def _too_sparse_comparisons(fluxes: Fluxes, target_index: int) -> np.ndarray:
@@ -6486,6 +6573,20 @@ def _add_precision_args(ap: argparse.ArgumentParser) -> None:
         help="Running-median window, in frames, for --clip_star_sigma "
         "(default: %(default)s).",
     )
+    ap.add_argument(
+        "--scintillation",
+        nargs="?",
+        type=float,
+        const=DEFAULT_SCINTILLATION_COEFF,
+        default=None,
+        metavar="C_Y",
+        help="Add atmospheric scintillation (Osborn et al. 2015) to every "
+        "star's flux errors, from each frame's airmass and exposure time and "
+        "the telescope's diameter and altitude. The optional value is the "
+        f"empirical coefficient C_Y (default {DEFAULT_SCINTILLATION_COEFF:g}, "
+        "the median site; about 1.3-1.8). Off by default. Affects the error "
+        "column, --clip_star_sigma and --comp_criterion check.",
+    )
 
 
 def precision_options_from_args(args: argparse.Namespace) -> PrecisionOptions:
@@ -6496,6 +6597,7 @@ def precision_options_from_args(args: argparse.Namespace) -> PrecisionOptions:
         min_flux_fraction=args.comp_min_flux_frac,
         clip_sigma=args.clip_star_sigma,
         clip_window=args.clip_star_window,
+        scintillation=args.scintillation,
     )
 
 
