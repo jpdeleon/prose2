@@ -797,13 +797,22 @@ default, and `prose.precision` holds the algorithms.
 |---|---|
 | `--comp_ensemble bright` | Use every comparison at least `--comp_min_flux_frac` (default 0.3) × the target's mean flux. Repeatedly drop stars whose check light curve (the star against the others) has a robust standard deviation, relative to its error model, above 2× the ensemble median. This catches noisy stars and variables. Weights are proportional to flux, so this is the same as summing the stars. |
 | `--comp_criterion check` | Choose the greedy ensemble size (Broeg ranking of the comparisons only) and the aperture from a *predicted* target scatter: the target's error model plus the comparison stars' empirical noise, measured on their check light curves. The target series is never used. With `--cID` it chooses the aperture only. |
-| `--clip_star_sigma N` | Before differencing, find comparison-star samples more than N sigma from a running median (`--clip_star_window`, default 11 frames) of their check light curve, in any aperture, and replace them by interpolation in time. This removes single-star spikes such as cosmic rays, which `--sig_flux` (target only) misses. The target is never modified. |
+| `--clip_star_sigma N` | Find comparison-star samples more than N sigma from a running median (`--clip_star_window`, default 11 frames) of their check light curve, in any aperture, and leave each one out of that frame's comparison ensemble (#107). The other frames still use the star, and no flux value is invented. This removes single-star spikes such as cosmic rays, which `--sig_flux` (target only) misses. The target is never modified. Off by default. On a cloudy night with only a few comparison stars it can increase the light-curve scatter, because leaving one star out changes that frame's ensemble a lot (2 to 3 stars in the V1298 Tau test in #108); compare with a run without it. |
+
+The clipping threshold widens on exposures with larger flux uncertainties or
+excess scatter across the comparison stars, including low-transparency frames.
+Each comparison is normalized over every frame, with its clipped samples
+filled at that frame's ensemble level, so leaving a sample out does not shift
+the ensemble level. The filled values are also used to choose the ensemble and
+aperture, so that a spike does not skew the weights, but never enter the light
+curve.
 
 The options combine, e.g.
 `--comp_ensemble bright --comp_criterion check --clip_star_sigma 5`. With
-`--save_flux_datacube` the cube holds the star-clipped fluxes and the weights
-actually used, so `rediff_lightcurves --info` and the rebuilt default curve
-still match the pipeline CSV.
+`--save_flux_datacube` the cube holds the measured fluxes, a per-band
+`clipped` (star, frame) mask, and the weights actually used.
+`rediff_lightcurves` leaves clipped samples out of their frames the same way,
+so `--info` and the rebuilt default curve still match the pipeline CSV.
 
 ### Photometry worker controls
 

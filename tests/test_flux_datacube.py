@@ -190,6 +190,47 @@ def test_save_load_roundtrip_is_float32_and_pickle_free(tmp_path):
     np.testing.assert_allclose(flux, diff.flux, rtol=2e-6)
 
 
+def test_clipped_mask_roundtrips(tmp_path):
+    diff = rp.differential_photometry(_fluxes(), TARGET, keep_datacube=True)
+    clipped = np.zeros(diff.metadata["flux_datacube"]["fluxes"].shape[1:], bool)
+    clipped[3, 10] = True
+    diff.metadata["flux_datacube"]["clipped"] = clipped
+    path = tmp_path / "x_flux_datacube.npz"
+    dc.save_datacube(path, [_cube(diff)])
+    np.testing.assert_array_equal(dc.load_datacube(path).bands["g"].clipped, clipped)
+
+
+def test_cube_without_clipped_mask_still_loads(tmp_path):
+    diff = rp.differential_photometry(_fluxes(), TARGET, keep_datacube=True)
+    path = tmp_path / "x_flux_datacube.npz"
+    dc.save_datacube(path, [_cube(diff)])
+    with np.load(path) as z:
+        old = {k: z[k] for k in z.files if not k.endswith("__clipped")}
+    np.savez(path, **old)  # a cube written before the mask existed
+    back = dc.load_datacube(path).bands["g"]
+    assert back.clipped.shape == back.fluxes.shape[1:] and not back.clipped.any()
+
+
+def test_rediff_leaves_clipped_samples_out_of_their_frame():
+    from prose.fluxes import diff as prose_diff
+
+    fluxes = _fluxes()
+    fluxes.fluxes[:, 4, 120] *= 1.05
+    diff = rp.differential_photometry(fluxes, TARGET, cids=[2, 4], keep_datacube=True)
+    clipped = np.zeros(diff.metadata["flux_datacube"]["fluxes"].shape[1:], bool)
+    clipped[4, 120] = True
+    diff.metadata["flux_datacube"]["clipped"] = clipped
+    cube = _cube(diff)
+
+    flux, _ = dc.rediff(cube, [2, 4], diff.aperture)
+
+    # frame 120 is differenced against star 2 alone
+    only_2 = np.zeros(N_STARS)
+    only_2[2] = 1.0
+    ref, _ = prose_diff(cube.fluxes[diff.aperture].astype(float), only_2)
+    assert flux[120] == pytest.approx(ref[0, TARGET, 120], rel=1e-6)
+
+
 def test_load_rejects_unknown_schema(tmp_path):
     path = tmp_path / "bad.npz"
     np.savez(path, __schema__=np.array(999), __bands__=np.array(["g"]))
