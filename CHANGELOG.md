@@ -1,5 +1,21 @@
 # Changelog
 
+## [3.11.0](https://github.com/jpdeleon/prose2/compare/v3.10.0...v3.11.0) (2026-12-02)
+
+
+### Features
+
+* **run_photometry:** add --annulus_gap between apertures and sky annulus ([74bfc3d](https://github.com/jpdeleon/prose2/commit/74bfc3d107a38e112059c4f73ec20885ef9e23d2))
+* **run_photometry:** add --annulus_gap between apertures and sky annulus ([245d9a0](https://github.com/jpdeleon/prose2/commit/245d9a0938518aa7962c253f21403102995b8195))
+* **run_photometry:** size aperture/sky geometry from PSF light radii and adapt cutout size ([#112](https://github.com/jpdeleon/prose2/issues/112)) ([03be8a4](https://github.com/jpdeleon/prose2/commit/03be8a427c335e1f865baa8dd5b2f6415f68daa9))
+
+
+### Bug Fixes
+
+* **centroids:** use COM for ring-shaped stars and fix each source's method across the night ([#109](https://github.com/jpdeleon/prose2/issues/109)) ([34b767c](https://github.com/jpdeleon/prose2/commit/34b767c08fab09fe737988fa041dd3ed8432c470)), closes [#106](https://github.com/jpdeleon/prose2/issues/106)
+* **gaia:** cache one raw Gaia cone per target and propagate at run time ([#110](https://github.com/jpdeleon/prose2/issues/110)) ([1f76425](https://github.com/jpdeleon/prose2/commit/1f7642516afba91e5f14ac5e20140216cc51af7e))
+* **precision:** follow ensemble transparency when clipping comparison outliers ([#108](https://github.com/jpdeleon/prose2/issues/108)) ([04e803b](https://github.com/jpdeleon/prose2/commit/04e803b215b41de02883b90b70714617acd6587e))
+
 ## [3.10.0](https://github.com/jpdeleon/prose2/compare/v3.9.0...v3.10.0) (2026-11-26)
 
 
