@@ -6532,8 +6532,9 @@ def _add_precision_args(ap: argparse.ArgumentParser) -> None:
         help="Leave comparison-star samples more than this many sigma from a "
         "running median of their check light curve (e.g. cosmic rays) out of "
         "that frame's comparison ensemble. Off by default; 5 is a sensible "
-        "value. On a cloudy night it can increase the light-curve scatter; "
-        "compare with a run without it.",
+        "value. On a cloudy night with only a few comparison stars it can "
+        "increase the light-curve scatter, because leaving one star out "
+        "changes that frame's ensemble a lot; compare with a run without it.",
     )
     ap.add_argument(
         "--clip_star_window",
