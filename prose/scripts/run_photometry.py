@@ -371,6 +371,9 @@ SIGMA_FLUX = None
 # A comparison candidate missing in more than this fraction of frames is
 # excluded instead of imputed (#55 A3).
 MAX_COMPARISON_MISSING_FRACTION = 0.10
+# Warn when the target's position check fails on more than this fraction of
+# exposures; it usually means the field could not be registered (#87).
+POSITION_FAILURE_WARN_FRACTION = 0.20
 # A comparison reaching the saturation limit in more than this fraction of
 # frames (and in more than one frame) is excluded from the ensemble (#55 A10).
 MAX_SATURATED_FRAME_FRACTION = 0.02
@@ -3054,6 +3057,7 @@ def photometry_sequence(
     chunksize: int = 1,
     centroid_sample_files=(),
     position_matcher=None,
+    position_check: bool = True,
 ) -> SequenceParallel:
     """Parallel per-image photometry sequence (mirrors the notebook).
 
@@ -3062,6 +3066,10 @@ def photometry_sequence(
     bad_pixel_map : np.ndarray, optional
         Boolean array marking bad pixels (True = bad). Applied to all frames
         to mask detector defects before photometry.
+    position_check : bool, optional
+        Match each exposure's detections to the reference catalog and record
+        per-source position checks (default). ``False`` skips the matcher
+        and the ``_position_checks`` column.
     """
     requested = len(ref.sources) if n_stars_align is None else n_stars_align
     n_stars_align = min(requested, len(ref.sources), max_num_stars)
@@ -3096,7 +3104,10 @@ def photometry_sequence(
     centroid = _photometry_centroid_block(
         centroid_method, ref, centroid_sample_files, alignment_blocks
     )
-    blocks_list = alignment_blocks(position_matcher or MatchExposureSources(ref))
+    matcher = (
+        (position_matcher or MatchExposureSources(ref)) if position_check else None
+    )
+    blocks_list = alignment_blocks(matcher)
     blocks_list += [
         centroid,
         blocks.AperturePhotometry(aper_radii, scale=scale),
@@ -3144,7 +3155,7 @@ def photometry_sequence(
                 # every source's peak, for per-frame saturation screening
                 # (#55 A10); "_" keeps it out of the CSV columns.
                 _peaks=_frame_peaks,
-                _position_checks=position_checks,
+                **({"_position_checks": position_checks} if position_check else {}),
             ),
         ],
     )
@@ -3514,7 +3525,13 @@ def _native_position_matcher(files, ref, required, **detection):
 
 def _write_position_checks(
     path, files, discards, checks, target, comparisons, shared_ids
-):
+) -> bool:
+    """Write the per-exposure position diagnostics CSV.
+
+    The CSV is diagnostic only: when its frame bookkeeping cannot be matched
+    to the measured exposures, log a warning and skip it rather than fail
+    the band. Returns whether the file was written.
+    """
     # Preserve diagnostics for discarded measurements, including all-failed bands.
     ids = list(dict.fromkeys([target, *comparisons]))
     selected = checks[:, ids]
@@ -3523,7 +3540,12 @@ def _write_position_checks(
     discarded = {int(i) for indices in discards.values() for i in indices}
     frame_names = [Path(f).name for i, f in enumerate(files) if i not in discarded]
     if len(frame_names) != len(checks):
-        raise ValueError("position diagnostics do not match the measured frame count")
+        logger.warning(
+            f"position diagnostics not written to {Path(path).name}: "
+            f"{len(checks)} measured exposures but {len(frame_names)} frame names "
+            "after discards; the light curve is unaffected"
+        )
+        return False
     table = pd.DataFrame(
         {
             "frame": np.repeat(frame_names, len(ids)),
@@ -3548,6 +3570,33 @@ def _write_position_checks(
     ):
         table[label] = selected[:, :, col].ravel()
     table.to_csv(path, index=False)
+    return True
+
+
+def _warn_position_failures(band: str, checks: np.ndarray, target: int) -> bool:
+    """Warn when many exposures fail the target's position check.
+
+    A large share of ``unregistered_field`` usually means the field could not
+    be registered independently (sparse field, or a rotation such as a
+    meridian flip without a usable WCS) rather than that the target moved.
+    Returns whether a warning was emitted.
+    """
+    if checks is None or not len(checks) or not 0 <= target < checks.shape[1]:
+        return False
+    reasons = checks[:, target, 0].astype(int)
+    failed = reasons != 0
+    n_failed = int(failed.sum())
+    if n_failed <= POSITION_FAILURE_WARN_FRACTION * len(reasons):
+        return False
+    counts = np.bincount(reasons[failed], minlength=len(POSITION_REASONS))
+    summary = ", ".join(f"{POSITION_REASONS[k]}={n}" for k, n in enumerate(counts) if n)
+    logger.warning(
+        f"[{band}] target position unverified on {n_failed}/{len(reasons)} "
+        f"exposures ({n_failed / len(reasons):.0%}): {summary}. If the field "
+        "is sparse or rotates without a usable WCS, inspect the positions CSV "
+        "or rerun with --no_position_check"
+    )
+    return True
 
 
 def run_band(
@@ -3588,6 +3637,7 @@ def run_band(
     precision: PrecisionOptions | None = None,
     outcome: dict | None = None,
     position_report_path: Path | None = None,
+    position_check: bool = True,
 ):
     """Full reduction for a single band. Returns a result dict or ``None``.
     PIXSCALE and saturation are read from the reference image header
@@ -3605,6 +3655,10 @@ def run_band(
     bad_pixel_map : np.ndarray, optional
         Boolean array marking bad pixels (True = bad pixel). Applied during
         photometry to mask detector defects (hot pixels, dead pixels).
+    position_check : bool, optional
+        Verify the target and comparison positions on every exposure (#87,
+        default). ``False`` publishes measurements without that check and
+        writes no positions CSV.
     """
     logger.info(f"[{band}] {len(files)} frames; building reference")
     reference = build_reference(
@@ -3800,7 +3854,12 @@ def run_band(
                     cids = None
 
     position_matcher = None
-    if shared_reference and Path(ref_file) not in {Path(f) for f in files}:
+    if not position_check:
+        logger.warning(
+            f"[{band}] exposure position checks disabled (--no_position_check); "
+            "apertures are not verified against independent detections"
+        )
+    elif shared_reference and Path(ref_file) not in {Path(f) for f in files}:
         required = [
             target_index,
             *(i for i in (cids or []) if 0 <= i < len(ref.sources)),
@@ -3821,6 +3880,7 @@ def run_band(
         reference["rin"],
         reference["rout"],
         position_matcher=position_matcher,
+        position_check=position_check,
         workers=workers,
         chunksize=chunksize,
         centroid_sample_files=files,
@@ -3897,6 +3957,7 @@ def run_band(
     checks = measurements.get("_position_checks")
     if checks is not None:
         checks = np.asarray(checks)
+        _warn_position_failures(band, checks, target_index)
     diff = differential_photometry(
         fluxes,
         target_index,
@@ -4366,7 +4427,11 @@ def differential_photometry(
     )
     if keep_datacube:
         cube = datacube.capture(
-            measured, fluxes, pool, clipped=clip_mask, frames=fluxes.data["_capture_frame"]
+            measured,
+            fluxes,
+            pool,
+            clipped=clip_mask,
+            frames=fluxes.data["_capture_frame"],
         )
         if position_valid is not None:
             invalid = ~fluxes.data["_position_valid"].T
@@ -7236,6 +7301,16 @@ def parse_args(argv=None) -> argparse.Namespace:
         "(prose.scripts.rediff_lightcurves) without re-running photometry. "
         "Off by default; skipped under --test_run.",
     )
+    ap.add_argument(
+        "--no_position_check",
+        "--no-position-check",
+        dest="position_check",
+        action="store_false",
+        help="Skip the per-exposure check that the target and comparison "
+        "apertures sit on independently matched detections (on by default). "
+        "Use only when a sparse or rotating field without a usable WCS makes "
+        "the check discard good exposures; inspect the light curve afterwards.",
+    )
     _add_precision_args(ap)
     ap.add_argument(
         "--workers",
@@ -8223,6 +8298,7 @@ def _reduce(args, records, t0, explicit_bands):
                 shared_reference=not self_reference,
                 position_report_path=args.results_dir
                 / f"{band_stems[band]}_positions.csv",
+                position_check=args.position_check,
                 keep_datacube=args.save_flux_datacube and not args.test_run,
                 precision=precision_options_from_args(args),
                 outcome=records[band],

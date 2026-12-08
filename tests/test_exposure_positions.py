@@ -236,3 +236,68 @@ def test_position_cuts_preserve_duplicate_time_frame_identity(method):
     np.testing.assert_allclose(
         datacube.default_lightcurve(cube)[0], result.flux, rtol=1e-6
     )
+
+
+def test_report_mismatch_warns_and_skips_instead_of_failing_the_band(tmp_path, caplog):
+    checks = np.zeros((3, 2, 5))
+    path = tmp_path / "positions.csv"
+    written = rp._write_position_checks(
+        path, ["a.fits", "b.fits"], {}, checks, 0, [1], None
+    )
+    assert written is False
+    assert not path.exists()
+    assert "position diagnostics not written" in caplog.text
+    assert "light curve is unaffected" in caplog.text
+
+
+def _checks_with_target_reasons(reasons):
+    checks = np.zeros((len(reasons), 2, 5))
+    checks[:, 0, 0] = reasons
+    return checks
+
+
+def test_many_unverified_target_exposures_warn_with_reasons(caplog):
+    # 3 of 10 exposures fail (30% > 20%): two unregistered, one missing.
+    checks = _checks_with_target_reasons([0] * 7 + [1, 1, 2])
+    assert rp._warn_position_failures("gp", checks, 0) is True
+    message = caplog.records[-1].getMessage()
+    for detail in [
+        "[gp]",
+        "3/10",
+        "unregistered_field=2",
+        "missing_detection=1",
+        "--no_position_check",
+    ]:
+        assert detail in message
+
+
+@pytest.mark.parametrize(
+    "reasons, target",
+    [([0] * 8 + [1, 1], 0), ([1] * 10, 5), ([], 0)],
+    ids=["at-threshold", "target-out-of-range", "no-exposures"],
+)
+def test_position_failure_warning_stays_quiet(reasons, target, caplog):
+    checks = _checks_with_target_reasons(reasons)
+    assert rp._warn_position_failures("gp", checks, target) is False
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_photometry_sequence_position_check_switch(monkeypatch, enabled):
+    # Gaussian2D needs a fitted reference ePSF; replace it, keep the rest real.
+    monkeypatch.setattr(rp.blocks, "Gaussian2D", lambda ref: rp.blocks.Trim(0))
+    from prose.core.source import Sources
+    from types import SimpleNamespace
+
+    ref = SimpleNamespace(sources=Sources(np.array([[2, 2], [4, 9], [10, 3]])))
+    seq = rp.photometry_sequence(ref, np.array([3.0]), 5.0, 8.0, position_check=enabled)
+    matchers = [b for b in seq.blocks if isinstance(b, MatchExposureSources)]
+    assert len(matchers) == int(enabled)
+    assert ("_position_checks" in seq.data[0].getters) is enabled
+
+
+def test_no_position_check_flag_parses():
+    base = ["--target_name", "x", "--data_dir", ".", "--results_dir", "."]
+    assert rp.parse_args(base).position_check is True
+    for flag in ("--no_position_check", "--no-position-check"):
+        assert rp.parse_args([*base, flag]).position_check is False

@@ -337,6 +337,15 @@ the target and selected comparisons. Each row gives the input filename, shared
 and local source IDs, the check result, and the prediction and aperture-center
 distances to the candidate detection with their respective pixel tolerances.
 An empty distance means the check could not identify a candidate or center.
+If those diagnostics cannot be matched to the measured exposures, the CSV is
+skipped with a warning; the light curve is unaffected.
+
+The log warns when the target fails the check on more than 20% of a band's
+exposures and lists the reasons. Many `unregistered_field` results usually mean
+the field could not be registered independently, for example a sparse field or
+a rotation such as a meridian flip without a usable WCS. `--no_position_check`
+turns the check off for such data: apertures are then published without
+verification and no positions CSV is written, so inspect the light curve.
 Frames discarded before photometry have no aperture measurement or row.
 
 `--gif` is off by default because GIF rendering is the slowest stage; throttle
