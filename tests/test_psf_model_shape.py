@@ -5,7 +5,7 @@ import pytest
 from astropy.stats import gaussian_sigma_to_fwhm
 
 from prose import Image
-from prose.blocks.psf import Gaussian2D
+from prose.blocks.psf import Gaussian2D, JAXGaussian2D, JAXMoffat2D, Moffat2D
 
 SIGMA = 2.0
 
@@ -47,3 +47,22 @@ def test_reused_block_matches_a_fresh_block_after_a_size_change():
     fwhm_fresh, _ = _fwhm(Gaussian2D(), (41, 41))
 
     assert fwhm_reused == pytest.approx(fwhm_fresh, rel=1e-3)
+
+
+@pytest.mark.parametrize(
+    "model_class", [Gaussian2D, Moffat2D, JAXGaussian2D, JAXMoffat2D]
+)
+def test_saved_model_keeps_its_stamp_grid(model_class):
+    if model_class in (JAXGaussian2D, JAXMoffat2D):
+        pytest.importorskip("jaxopt")
+
+    block = model_class()
+    first = _star((21, 21))
+    block.run(first)
+    expected = block.model(first.epsf.params)
+
+    second = _star((21, 41))
+    block.run(second)
+
+    np.testing.assert_array_equal(first.epsf.model(first.epsf.params), expected)
+    assert second.epsf.model(second.epsf.params).shape == second.epsf.data.shape

@@ -248,10 +248,12 @@ class JAXGaussian2D(_JAXPSFModel):
         super().__init__(reference_image, name, verbose)
 
     def model_function(self):
+        x, y = self.x, self.y
+
         @jax.jit
         def model(params):
-            dx = self.x - params["x"]
-            dy = self.y - params["y"]
+            dx = x - params["x"]
+            dy = y - params["y"]
             sx2 = jnp.square(params["sigma_x"])
             sy2 = jnp.square(params["sigma_y"])
             theta = params["theta"]
@@ -293,11 +295,13 @@ class JAXMoffat2D(_JAXPSFModel):
         super().__init__(reference_image, name, verbose)
 
     def model_function(self):
+        x, y = self.x, self.y
+
         @jax.jit
         def model(params):
             # https://pixinsight.com/doc/tools/DynamicPSF/DynamicPSF.html
-            dx_ = self.x - params["x"]
-            dy_ = self.y - params["y"]
+            dx_ = x - params["x"]
+            dy_ = y - params["y"]
             sx = params["sigma_x"]
             sy = params["sigma_y"]
             theta = params["theta"]
@@ -395,9 +399,11 @@ class Gaussian2D(_PSFModelBase):
             model evaluated at the coordinates of the image
         """
 
+        x, y = self.x, self.y
+
         def model(height, xo, yo, sx, sy, theta, m):
-            dx = self.x - xo
-            dy = self.y - yo
+            dx = x - xo
+            dy = y - yo
             a = (np.cos(theta) ** 2) / (2 * sx**2) + (np.sin(theta) ** 2) / (
                 2 * sy**2
             )
@@ -414,6 +420,8 @@ class Gaussian2D(_PSFModelBase):
 
     @property
     def model(self):
+        model = self.model_function()
+
         def _model(params):
             height = params["amplitude"]
             xo = params["x"]
@@ -422,7 +430,7 @@ class Gaussian2D(_PSFModelBase):
             sy = params["sigma_y"]
             theta = params["theta"]
             m = params["background"]
-            return self.model_function()(height, xo, yo, sx, sy, theta, m)
+            return model(height, xo, yo, sx, sy, theta, m)
 
         return _model
 
@@ -497,10 +505,12 @@ class Moffat2D(_PSFModelBase):
         return dict(zip(keys, opt))
 
     def model_function(self):
+        x, y = self.x, self.y
+
         def model(height, xo, yo, sx, sy, theta, m, beta):
             # https://pixinsight.com/doc/tools/DynamicPSF/DynamicPSF.html
-            dx_ = self.x - xo
-            dy_ = self.y - yo
+            dx_ = x - xo
+            dy_ = y - yo
             dx = dx_ * np.cos(theta) + dy_ * np.sin(theta)
             dy = -dx_ * np.sin(theta) + dy_ * np.cos(theta)
 
@@ -510,6 +520,8 @@ class Moffat2D(_PSFModelBase):
 
     @property
     def model(self):
+        model = self.model_function()
+
         def _model(params):
             height = params["amplitude"]
             xo = params["x"]
@@ -519,7 +531,7 @@ class Moffat2D(_PSFModelBase):
             theta = params["theta"]
             m = params["background"]
             beta = params["beta"]
-            return self.model_function()(height, xo, yo, sx, sy, theta, m, beta)
+            return model(height, xo, yo, sx, sy, theta, m, beta)
 
         return _model
 
