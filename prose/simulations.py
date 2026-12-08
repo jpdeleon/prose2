@@ -108,7 +108,9 @@ class ObservationSimulation:
             self.shape = (shape, shape)
         self.telescope = telescope
         self.n = n
-        self.x, self.y = np.indices((n, n))
+        # np.indices gives (row, column) = (y, x); the PSF models compare these
+        # grids with photutils' (x, y) cutout centres.
+        self.y, self.x = np.indices((n, n))
 
     def set_psf(self, fwhm, theta, beta, model="moffat"):
         self.beta = beta

@@ -923,3 +923,44 @@ that band's reference catalog, identification method, zero-based aperture
 index, median aperture radius in pixels, and failure reason. Unknown values
 are JSON null. An explicitly requested band with no matching frames counts as
 failed. A partial reduction exits with code 3 and keeps its usable products.
+
+## Testing
+
+`uv run pytest` runs the unit tests and the end-to-end tests on simulated
+nights. Two suites exercise the whole pipeline:
+
+- **Simulated nights** (`tests/test_simulated_night.py`, marker
+  `simulation`, about a minute, runs in CI). Seeded nights written by
+  `tests/simulated_night.py`, after the prose photometry tutorial: Moffat PSF,
+  photon, sky and read noise, a target with a known box transit, comparison
+  and field stars, transparency changes, field drift with pointing jitter,
+  rising airmass, exposure-start timestamps (`TIMEPIXR = 0`) and a TAN WCS.
+  Each scenario goes through `run_band` offline (no Gaia) and checks the kept
+  frames, the midpoint timestamps, the target identification, the airmass and
+  drift covariates against the injected values, the aperture geometry, the
+  recovered transit depth and the error model. Other scenarios cover a passing
+  cloud, a variable comparison star (it must get no weight), and the
+  tutorial's block sequence with bias, dark and vignetted flat frames.
+- **Real nights** (`tests/test_realdata_muscat_db.py`, markers `realdata`
+  and `slow`, host only). Runs `run_photometry` on the BANZAI-reduced `auto`
+  datasets of `benchmarks/datasets.yaml` and checks each band's CSV against
+  the per-frame records in muscat.db: every science exposure is accounted
+  for, the airmass equals the logged value, covariates are finite and the
+  point-to-point scatter agrees with the error column. BJD_TDB must match an
+  independent astropy computation of `DATE-OBS + EXPTIME / 2` to 50 ms; the
+  database is not used for timestamps because LCO's `MJD-OBS`, which it
+  stores, can differ from `DATE-OBS` by ~0.4 s (MuSCAT) to ~11 s (Sinistro).
+  Skipped unless `PROSE_REALDATA=1`:
+
+  ```bash
+  PROSE_REALDATA=1 TMPDIR=~/temp uv run pytest -m realdata tests/test_realdata_muscat_db.py
+  ```
+
+  `PROSE_REALDATA_FRAMES=40` reduces 40 consecutive exposures per band from
+  the middle of the night instead of the whole night (about 15 minutes for
+  all datasets), `PROSE_REALDATA_ONLY` selects datasets by name,
+  `PROSE_REALDATA_WORKERS` sets `--workers` (default 4) and `PROSE_MUSCAT_DB`
+  points to another copy of the database.
+
+The release benchmark (`benchmarks/README.md`) compares two installs on real
+data and is separate from these tests.
