@@ -91,7 +91,6 @@ from rich.progress import track
 
 from prose import FITSImage, Fluxes, Image, Sequence, blocks, datacube
 from prose import __version__ as _PROSE_VERSION
-from prose.blocks import catalogs
 from prose.core.block import Block
 from prose.core.image import banzai_wcs_solved
 from prose.core.source import PointSource, Sources
@@ -104,6 +103,7 @@ from prose.precision import (
     PrecisionOptions,
     check_aperture_index,
     clip_star_outliers,
+    ensemble_diff,
     noise_budget,
     precision_diff,
 )
@@ -129,19 +129,17 @@ from prose.utils import (
     LCO_SITES,
     PIXSCALES,
     _FILTER_ALIASES,
-    coord_cache_path,
     easy_median,
     frames_from_obslog,
     gaia_query,
     get_frame_saturation,
     get_simbad_data,
     header_jd,
-    load_cached_df,
     pixel_unit,
     read_filename_per_band,
-    save_cached_df,
     z_scale,
 )
+from prose.gaia_cache import cached_gaia_cone, gaia_cone
 
 # --------------------------- constants / defaults ---------------------------
 # ignore if using BANZAI-reduced fits files
@@ -1033,6 +1031,54 @@ class SelectSourceIndices(Block):
 
 
 # --------------------------- reference building ---------------------------
+
+
+def _photometry_centroid_block(
+    method: str, ref, sample_files=(), alignment_blocks=None
+):
+    """Centroid block for the per-frame photometry sequence.
+
+    Fix each source's method before workers start, using the reference and
+    aligned samples spanning the band (#106).
+    """
+    if method != "auto":
+        return _centroid_block(method)
+    classifier = blocks.AdaptiveCentroid()
+    chosen = classifier.choose_methods(ref)
+    if chosen is None:
+        logger.warning(
+            "centroid methods could not be chosen on the reference frame; "
+            "deciding per frame"
+        )
+        return blocks.AdaptiveCentroid()
+    if len(sample_files):
+        align = Sequence(alignment_blocks())
+        com_votes = np.zeros(len(chosen), dtype=int)
+        seen = np.zeros_like(com_votes)
+        for sample in _select_stack_frames(sample_files, 5):
+            try:
+                align.run(sample, show_progress=False)
+                image = align.last_image
+                if image.discard or len(image.sources) != len(chosen):
+                    continue
+                methods = classifier.choose_methods(image)
+                if methods is None:
+                    continue
+                seen += methods != "unseen"
+                com_votes += methods == "com"
+            except Exception as exc:  # noqa: BLE001 - a rejected sample cannot vote
+                logger.warning(f"centroid sample {sample} skipped ({exc})")
+        # Preserve a ring seen on the reference. Else require corroboration
+        # from two sampled frames when at least two observations are usable.
+        rings = (seen > 0) & (com_votes >= np.minimum(2, seen))
+        chosen = np.where(rings, "com", chosen)
+    chosen = np.where(chosen == "unseen", "quadratic", chosen)
+    n_com = int(np.sum(chosen == "com"))
+    logger.info(
+        f"centroid method fixed per source from the reference and sampled frames: "
+        f"{n_com} COM, {len(chosen) - n_com} quadratic"
+    )
+    return blocks.AdaptiveCentroid(source_methods=chosen)
 
 
 def _centroid_block(method: str):
@@ -2065,45 +2111,44 @@ def _warn_if_edge_aperture(band: str, diff) -> bool:
 #: diagonal of its centre.
 REFERENCE_WCS_QUERY_RADIUS_DIAGONALS = 0.75
 REFERENCE_WCS_GAIA_LIMIT = 3000
-_gaia_field_cache: dict = {}
+#: Gaia cone requested for a frame, in frame diagonals around the target:
+#: covers the whole frame wherever the target lies on it. Both the WCS check
+#: and the frame catalog request this cone, so they share one cached file.
+GAIA_CONE_RADIUS_DIAGONALS = 1.0
+#: a frame catalog without a Gaia source this close to the target is suspect
+GAIA_TARGET_PRESENT_ARCSEC = 15.0
+
+
+def _frame_diagonal_arcmin(ref, pixel_scale: float) -> float:
+    height, width = ref.data.shape
+    return math.hypot(height, width) * float(pixel_scale) / 60.0
+
+
+def _frame_gaia_rows(ref, center: SkyCoord, pixel_scale: float):
+    """Raw (J2015.5) Gaia rows of the cached cone covering the frame (#105)."""
+    radius = GAIA_CONE_RADIUS_DIAGONALS * _frame_diagonal_arcmin(ref, pixel_scale)
+    return gaia_cone(center, radius, gaia_query)
+
+
+def _rows_within(df: pd.DataFrame, center: SkyCoord, radius_arcmin: float):
+    coords = SkyCoord(df.ra.to_numpy(), df.dec.to_numpy(), unit="deg")
+    return df[coords.separation(center).arcmin <= radius_arcmin]
 
 
 def _gaia_field_coords(ref, target_coord: SkyCoord, pixel_scale: float):
     """Gaia stars covering the frame around the target, brightest first, at
-    the observation epoch. Cached in memory and on disk; ``None`` when neither
-    Gaia nor a cache is available."""
-    height, width = ref.data.shape
-    fov_deg = (
-        2
-        * REFERENCE_WCS_QUERY_RADIUS_DIAGONALS
-        * math.hypot(height, width)
-        * float(pixel_scale)
-        / 3600.0
+    the observation epoch, from the shared cone cache; ``None`` when neither
+    Gaia nor a cached cone is available."""
+    rows = _frame_gaia_rows(ref, target_coord, pixel_scale)
+    if rows is None:
+        logger.warning("no Gaia field for the reference WCS check")
+        return None
+    radius = REFERENCE_WCS_QUERY_RADIUS_DIAGONALS * _frame_diagonal_arcmin(
+        ref, pixel_scale
     )
-    obs_time = _observation_time(ref)
-    epoch_key = f"ep{obs_time.jyear:.1f}" if obs_time is not None else "epNA"
-    cache_path = coord_cache_path(
-        "gaia_field", target_coord, f"fov{fov_deg * 60:.1f}", epoch_key
-    )
-    if cache_path in _gaia_field_cache:
-        return _gaia_field_cache[cache_path]
-    df = load_cached_df(cache_path)
-    if df is None:
-        try:
-            table = gaia_query(
-                target_coord, fov_deg, "*", limit=REFERENCE_WCS_GAIA_LIMIT
-            )
-            df = _gaia_df_at_epoch(table.to_pandas(), obs_time)
-        except Exception as exc:  # noqa: BLE001 - the check degrades to unverified
-            logger.warning(
-                f"Gaia field query for the reference WCS check failed ({exc})"
-            )
-            _gaia_field_cache[cache_path] = None
-            return None
-        save_cached_df(cache_path, df)
-    coords = SkyCoord(df.ra.to_numpy(), df.dec.to_numpy(), unit="deg")
-    _gaia_field_cache[cache_path] = coords
-    return coords
+    rows = _rows_within(rows, target_coord, radius).head(REFERENCE_WCS_GAIA_LIMIT)
+    df = _gaia_df_at_epoch(rows, _observation_time(ref))
+    return SkyCoord(df.ra.to_numpy(), df.dec.to_numpy(), unit="deg")
 
 
 def check_reference_wcs(ref, target_coord: SkyCoord, pixel_scale: float, label: str):
@@ -2136,64 +2181,59 @@ def check_reference_wcs(ref, target_coord: SkyCoord, pixel_scale: float, label: 
     return verdict
 
 
-# in-memory Gaia cache: query once per run, reuse across the run's bands
-_gaia_cache: dict = {}
+def _frame_center(ref) -> SkyCoord:
+    height, width = ref.data.shape
+    return ref.wcs.pixel_to_world((width - 1) / 2, (height - 1) / 2)
+
+
+def _trim_to_frame(df: pd.DataFrame, ref) -> pd.DataFrame:
+    """Rows on the frame, with their pixel ``x``/``y`` from ``ref.wcs``.
+
+    Without a usable WCS the rows are returned untrimmed and without pixels.
+    """
+    try:
+        coords = SkyCoord(df.ra.to_numpy(), df.dec.to_numpy(), unit="deg")
+        x, y = (np.asarray(v, float) for v in ref.wcs.world_to_pixel(coords))
+    except Exception as exc:  # noqa: BLE001 - consumers re-project with the WCS
+        logger.warning(f"Gaia catalog not trimmed to the frame ({exc})")
+        return df.reset_index(drop=True)
+    height, width = ref.data.shape
+    inside = np.isfinite(x) & np.isfinite(y)
+    inside &= (x > 0) & (x < width) & (y > 0) & (y < height)
+    return df.assign(x=x, y=y)[inside].reset_index(drop=True)
+
+
+def _warn_if_target_missing(df: pd.DataFrame, target_coord: SkyCoord | None):
+    if target_coord is None or not len(df):
+        return
+    coords = SkyCoord(df.ra.to_numpy(), df.dec.to_numpy(), unit="deg")
+    nearest = float(np.min(target_coord.separation(coords).arcsec))
+    if nearest > GAIA_TARGET_PRESENT_ARCSEC:
+        logger.warning(
+            f"no Gaia source within {GAIA_TARGET_PRESENT_ARCSEC:g} arcsec of the "
+            f"target (nearest {nearest:.1f} arcsec); check the target coordinate"
+        )
 
 
 def _gaia_catalog_df(ref, target_index, target_coord, pixscale):
-    """Gaia catalog DataFrame around the target, querying live and refreshing the
-    on-disk cache (``CACHE_DIR/gaia``); if the live query fails, fall back to a
-    previous run's cached result. Returns ``None`` when neither is available.
-    Queried once per process and reused across the run's bands.
+    """Gaia catalog of the frame at its observation date (#105).
+
+    Rows come from the shared raw cone cache (:mod:`prose.gaia_cache`), which
+    queries Gaia only when no cached cone covers the frame and falls back to
+    the widest cached cone when Gaia is unreachable. They are propagated to
+    the observation date with :func:`_gaia_df_at_epoch`, then trimmed to the
+    frame with ``x``/``y`` pixel positions. Returns ``None`` when neither Gaia
+    nor a cached cone is available.
     """
-    # GaiaCatalog propagates rows to the image date, so a cache from another
-    # epoch holds moved positions; key it to 0.1 yr (a 1 arcsec/yr star moves
-    # 0.1 arcsec within one key) (#55 A1).
-    obs_time = _observation_time(ref)
-    epoch_key = f"ep{obs_time.jyear:.1f}" if obs_time is not None else "epNA"
-    cache_path = coord_cache_path("gaia", target_coord, GAIA_CUTOUT[0], epoch_key)
-    if cache_path in _gaia_cache:  # same target, another band of this run
-        return _gaia_cache[cache_path]
-
-    df = load_cached_df(cache_path)
-    if df is not None:
-        _gaia_cache[cache_path] = df
-        return df
-
-    try:
-        c = ref.copy()
-        c.metadata["pixel_scale"] = float(pixscale)  # required before Gaia query
-        c = catalogs.GaiaCatalog(mode="replace")(c)
-        df = c.catalogs["gaia"]
-        is_valid = False
-        if df is not None and len(df) and target_coord is not None:
-            from astropy.coordinates import SkyCoord
-
-            gaia_coords = SkyCoord(df.ra.values, df.dec.values, unit="deg")
-            min_sep = float(np.min(target_coord.separation(gaia_coords).arcsec))
-            if min_sep <= 15.0:
-                is_valid = True
-            else:
-                logger.warning(
-                    f"Queried Gaia catalog center is far from target coordinates "
-                    f"(min separation {min_sep:.1f} arcsec); skipping caching to prevent contamination."
-                )
-        if is_valid and save_cached_df(cache_path, df):  # refresh cache whenever online
-            logger.info(f"cached Gaia result -> {cache_path}")
-    except Exception as exc:  # noqa: BLE001 - degrade to cache then FWHM-only
-        is_timeout = "timeout" in str(exc).lower() or "time out" in str(exc).lower()
-        if is_timeout:
-            logger.warning(f"Gaia query timed out: {exc}")
-        df = load_cached_df(cache_path)
-        if df is not None:
-            logger.warning(
-                f"Gaia query unavailable ({exc}); using cached result {cache_path}"
-            )
-        else:
-            logger.warning(
-                f"Gaia query unavailable ({exc}) and no cache; using FWHM-only geometry"
-            )
-    _gaia_cache[cache_path] = df  # store even None to avoid re-querying per band
+    center = target_coord if target_coord is not None else _frame_center(ref)
+    rows = _frame_gaia_rows(ref, center, pixscale)
+    if rows is None:
+        return None
+    df = _gaia_df_at_epoch(rows, _observation_time(ref))
+    if "DESIGNATION" in df:
+        df = df.rename(columns={"DESIGNATION": "id"})
+    df = _trim_to_frame(df, ref)
+    _warn_if_target_missing(df, target_coord)
     return df
 
 
@@ -2265,7 +2305,10 @@ def gaia_aperture_radii(
     df = _gaia_catalog_df(ref, target_index, target_coord, pixscale)
 
     contam = np.array([])
-    if df is not None and len(df):
+    if df is None:
+        # muscatdb #505 recognizes this single-line aperture fallback warning.
+        logger.warning("Gaia query unavailable and no cache; using FWHM-only geometry")
+    elif len(df):
         try:
             gaia_coords = SkyCoord(df.ra.values, df.dec.values, unit="deg")
             target_row = gaia_target_row(target_coord, gaia_coords)
@@ -2498,7 +2541,10 @@ def adapt_cutout_size(
 
 
 def _append_target_source(
-    ref: FITSImage, target_coord: SkyCoord, cutout_size: int, centroid_method: str | None
+    ref: FITSImage,
+    target_coord: SkyCoord,
+    cutout_size: int,
+    centroid_method: str | None,
 ) -> tuple[FITSImage, int]:
     """Append the coordinate-selected target and return its source index."""
     tx, ty = _target_pixel_or_center(ref, target_coord)
@@ -2842,9 +2888,8 @@ def build_reference(
             f"nearest source distance {target_pixel_distance:.1f} px"
         )
     elif (
-        (pixel := trusted_target_pixel(ref, target_coord, verdict)) is not None
-        and not _target_wcs_match_found(ref, target_coord)
-    ):
+        pixel := trusted_target_pixel(ref, target_coord, verdict)
+    ) is not None and not _target_wcs_match_found(ref, target_coord):
         method = "added_at_trusted_wcs"
         logger.info(
             f"undetected target added at trusted WCS pixel "
@@ -3006,6 +3051,7 @@ def photometry_sequence(
     centroid_method: str = CENTROID_METHOD,
     workers: int | None = None,
     chunksize: int = 1,
+    centroid_sample_files=(),
 ) -> SequenceParallel:
     """Parallel per-image photometry sequence (mirrors the notebook).
 
@@ -3024,23 +3070,32 @@ def photometry_sequence(
         )
     if n_stars_align < requested:
         logger.info(f"capping alignment stars from {requested} to {n_stars_align}")
-    blocks_list = [
-        blocks.Trim(ccd_trim_size_yx),
-        MaskBadPixels(bad_pixel_map),
-        # blocks.AutoSourceDetection(
-        blocks.PointSourceDetection(
-            n=max_num_stars,
-            min_area=min_area,
-            min_separation=min_star_separation,
-            min_sources=2,
-        ),
-        # FilterPointSources(),
-        blocks.Cutouts(shape=cutout_size),
-        blocks.MedianEPSF(),
-        blocks.Gaussian2D(ref),
-        blocks.ComputeTransformTwirl(ref, n=n_stars_align),
-        blocks.AlignReferenceSources(ref, discard_tolerance=ALIGN_DISCARD_TOLERANCE),
-        _centroid_block(centroid_method),
+
+    def alignment_blocks():
+        return [
+            blocks.Trim(ccd_trim_size_yx),
+            MaskBadPixels(bad_pixel_map),
+            blocks.PointSourceDetection(
+                n=max_num_stars,
+                min_area=min_area,
+                min_separation=min_star_separation,
+                min_sources=2,
+            ),
+            blocks.Cutouts(shape=cutout_size),
+            blocks.MedianEPSF(),
+            blocks.Gaussian2D(ref),
+            blocks.ComputeTransformTwirl(ref, n=n_stars_align),
+            blocks.AlignReferenceSources(
+                ref, discard_tolerance=ALIGN_DISCARD_TOLERANCE
+            ),
+        ]
+
+    centroid = _photometry_centroid_block(
+        centroid_method, ref, centroid_sample_files, alignment_blocks
+    )
+    blocks_list = alignment_blocks()
+    blocks_list += [
+        centroid,
         blocks.AperturePhotometry(aper_radii, scale=scale),
         blocks.AnnulusBackground(rin=rin, rout=rout, scale=scale),
         MeasurePeaks(radius=float(np.max(aper_radii)), scale=scale),
@@ -3689,6 +3744,7 @@ def run_band(
         reference["rout"],
         workers=workers,
         chunksize=chunksize,
+        centroid_sample_files=files,
         scale=reference["scale"],
         ccd_trim_size_yx=ccd_trim_size_yx,
         max_num_stars=max_num_stars,
@@ -3984,8 +4040,10 @@ def differential_photometry(
     nan_imputation_method : str, optional
         Method to impute NaN values in flux matrix. Default: "linear".
     keep_datacube : bool, optional
-        Attach the flux cube differencing ran on, with every star intact, as
+        Attach the flux cube differencing ran on, with every star kept, as
         ``diff.metadata["flux_datacube"]`` (see :mod:`prose.datacube`).
+        Samples flagged by per-star clipping keep their measured values and
+        are marked in its ``clipped`` mask.
     precision : PrecisionOptions, optional
         Comparison ensemble, aperture criterion and per-star clipping (see
         :mod:`prose.precision`). ``None`` keeps prose's own behaviour.
@@ -4020,9 +4078,12 @@ def differential_photometry(
     pool = np.all(np.isfinite(fluxes.fluxes), axis=(0, 2)) & ~too_sparse
     pool[[a for a in (avoid_cids or []) if 0 <= a < n_sources]] = False
     pool[target_index] = False
+    measured = fluxes
+    clip_mask = np.zeros(fluxes.fluxes.shape[1:], dtype=bool)
     if precision.clip_sigma is not None:
-        fluxes = _clip_comparison_outliers(fluxes, pool, precision)
-    imputed = fluxes
+        # The filled-in fluxes only steer ensemble and aperture selection;
+        # the light curve itself is differenced from the measured fluxes.
+        fluxes, clip_mask = _clip_comparison_outliers(fluxes, pool, precision)
     if cids is not None:
         valid_cids = [c for c in cids if 0 <= c < n_sources]
         dropped = [c for c in cids if c not in valid_cids]
@@ -4114,31 +4175,79 @@ def differential_photometry(
     else:
         diff = _precision_autodiff(fluxes, target_index, precision)
         _log_auto_comparisons(diff, keep, target_index)
+    if clip_mask.any():
+        diff = _difference_without_clipped(
+            diff,
+            fluxes,
+            measured,
+            clip_mask,
+            refit_aperture=precision.criterion != "check",
+        )
     diff.metadata["target_raw_flux"] = np.nanmedian(
         fluxes.fluxes[:, target_index], axis=-1
     )
     if keep_datacube:
-        diff.metadata["flux_datacube"] = datacube.capture(imputed, fluxes, pool)
+        diff.metadata["flux_datacube"] = datacube.capture(
+            measured, fluxes, pool, clipped=clip_mask
+        )
     return diff
+
+
+def _difference_without_clipped(
+    diff: Fluxes,
+    selected: Fluxes,
+    measured: Fluxes,
+    clipped: np.ndarray,
+    refit_aperture: bool,
+) -> Fluxes:
+    """Re-difference with each clipped comparison sample left out of its frame.
+
+    ``selected`` holds the fluxes the ensemble and aperture were chosen on
+    (clipped samples filled in, frames cut, unused stars masked);
+    ``measured`` is the same night before clipping and frame cuts. Clipped
+    samples of weighted comparisons get their measured values back and zero
+    weight in their own frame (#107). Under the ``target`` criterion the
+    aperture is re-chosen on the final light curves.
+    """
+    frames = np.isin(measured.time, selected.time)
+    weighted = np.any(np.asarray(diff.weights) > 0, axis=0)
+    excluded = clipped[:, frames] & weighted[:, None]
+    values = np.where(excluded[None], measured.fluxes[..., frames], selected.fluxes)
+    out = diff.copy()
+    out.fluxes, out.errors = ensemble_diff(
+        values, diff.weights, selected.errors, excluded
+    )
+    if refit_aperture:
+        out.aperture = out.best_aperture_index()
+    return out
 
 
 def _clip_comparison_outliers(
     fluxes: Fluxes, stars: np.ndarray, precision: PrecisionOptions
-) -> Fluxes:
-    """Replace single-star spikes in comparison check light curves (muscatdb#445)."""
+) -> tuple[Fluxes, np.ndarray]:
+    """Flag single-star spikes in comparison check light curves (muscatdb#445).
+
+    Returns fluxes with flagged samples filled in, used only to choose the
+    ensemble and aperture, and the ``(star, time)`` mask of flagged samples.
+    """
     clipped, flagged = clip_star_outliers(
-        fluxes.fluxes, stars, precision.clip_sigma, precision.clip_window
+        fluxes.fluxes,
+        stars,
+        precision.clip_sigma,
+        precision.clip_window,
+        errors=fluxes.errors,
     )
     per_star = flagged.sum(axis=-1)
     detail = ", ".join(f"{j}: {int(per_star[j])}" for j in np.flatnonzero(per_star))
     logger.info(
         f"per-star clipping (sigma={precision.clip_sigma:g}, "
         f"window={precision.clip_window}): {int(flagged.sum())} comparison "
-        f"sample(s) interpolated; per star: {detail or 'none'}"
+        f"sample(s) left out of their frame's ensemble; per star: "
+        f"{detail or 'none'}"
     )
     out = fluxes.copy()
     out.fluxes = clipped
-    return out
+    return out, flagged
 
 
 def _precision_autodiff(
@@ -6153,20 +6262,26 @@ def resolve_target_at_epoch(target_coord: SkyCoord, obs_time: Time | None) -> Sk
         )
         return target_coord
     try:
-        table = gaia_query(
-            target_coord,
-            2 * TARGET_GAIA_SEARCH_ARCSEC / 3600.0,
-            "*",
-            limit=TARGET_GAIA_QUERY_LIMIT,
-        )
-        gaia = normalize_gaia_columns(table.to_pandas())
+        radius = TARGET_GAIA_SEARCH_ARCSEC / 60.0
+        rows = cached_gaia_cone(target_coord, radius)
+        live_query = rows is None
+        if live_query:
+            rows = gaia_query(
+                target_coord,
+                2 * TARGET_GAIA_SEARCH_ARCSEC / 3600.0,
+                "*",
+                limit=TARGET_GAIA_QUERY_LIMIT,
+            ).to_pandas()
+        else:
+            rows = _rows_within(rows, target_coord, radius)
+        gaia = normalize_gaia_columns(rows)
     except Exception as exc:  # noqa: BLE001 - network/catalog errors degrade
         logger.warning(
             f"Gaia query for target identification failed ({exc}); using the "
             "input coordinate without proper-motion propagation"
         )
         return target_coord
-    if len(gaia) >= TARGET_GAIA_QUERY_LIMIT:
+    if live_query and len(gaia) >= TARGET_GAIA_QUERY_LIMIT:
         logger.warning(
             f"Gaia target search hit its {TARGET_GAIA_QUERY_LIMIT}-row limit "
             "(brightest first); a faint target may be missing from it"
@@ -6418,9 +6533,12 @@ def _add_precision_args(ap: argparse.ArgumentParser) -> None:
         dest="clip_star_sigma",
         type=float,
         default=None,
-        help="Replace comparison-star samples more than this many sigma from a "
-        "running median of their check light curve (e.g. cosmic rays) by "
-        "interpolation, before differencing. Off by default; 5 is a sensible value.",
+        help="Leave comparison-star samples more than this many sigma from a "
+        "running median of their check light curve (e.g. cosmic rays) out of "
+        "that frame's comparison ensemble. Off by default; 5 is a sensible "
+        "value. On a cloudy night with only a few comparison stars it can "
+        "increase the light-curve scatter, because leaving one star out "
+        "changes that frame's ensemble a lot; compare with a run without it.",
     )
     ap.add_argument(
         "--clip_star_window",

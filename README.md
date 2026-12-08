@@ -97,7 +97,22 @@ flowchart LR
 ```
 
 Centroid refinement uses a quadratic peak fit for compact PSFs and switches to
-center-of-mass for broad or defocused PSFs. Its cutout and displacement limit
+center-of-mass for broad or defocused PSFs. A source also uses center-of-mass
+when its quadratic and center-of-mass positions disagree by more than
+max(1 px, 0.15 FWHM) and the rim around the center of mass is brighter than
+its center by more than three times the local background noise (MAD of the
+centroid box border). This distinguishes a ring from a compact star with a nearby
+companion. A quadratic fit can lock onto the brightest part of a
+ring-shaped defocused star, whose per-frame FWHM can be far below its size
+(#106). The center of mass is taken above the median of the box border, so the
+sky does not pull it toward the starting position. Under `auto`, each source's
+method is chosen from the reference and up to five aligned exposures spread
+over that band's run. A reference COM choice is retained, and two sampled
+COM votes promote a quadratic choice (one if only one sample is usable).
+The resulting method is shared by all workers, so the
+aperture center does not alternate between the two estimators. A quadratic
+fit that is invalid or moves too far still falls back to center-of-mass in
+that frame. Its cutout and displacement limit
 scale with measured FWHM; invalid or excessive corrections fall back to the
 original connected-region centroid. Per-source method, shift, and validity
 diagnostics are retained on each image.
@@ -347,7 +362,7 @@ into each cutout's WCS) on the target zoom panels of the `*_apertures.png` and
 `*_stacks.png` figures. Neighbouring sources are labelled with their delta G
 magnitude in the aperture plot; the stack plot shows markers without magnitude
 text. This lets you see which Gaia stars the sky annulus was sized to exclude.
-It reuses the per-run Gaia cache, so the only extra query happens when you
+It reuses the cached Gaia cone, so the only extra query happens when you
 combine it with an explicit `--aper_radii` grid (which otherwise skips Gaia
 entirely).
 
@@ -398,10 +413,27 @@ inner edge without a gap.
 
 If the selected aperture is the largest in the grid, the log warns that the
 optimum probably lies outside the grid; inspect the field or pass a wider
-`--aper_radii`/`--annulus` grid. The Gaia result is cached
-under `~/.cache/prose_photometry/gaia/` (keyed by target coordinates); if Gaia
-is unreachable on a later run the cached result is reused, and if no cache
-exists no contaminants are excluded. To set an explicit grid (and skip the Gaia
+`--aper_radii`/`--annulus` grid.
+
+Gaia rows are cached as raw J2015.5 cones under
+`~/.cache/prose_photometry/gaia_cone/v2/`, named by center and radius (e.g.
+`ra243.94088_dec+17.02390_gaiadr2_r23.9am.csv`; the radius is rounded down, so
+a name never claims more sky than was queried). A frame needs a cone of one
+frame diagonal around the target, and any cached cone containing it is reused,
+whatever the instrument or observing date. The rows are then propagated to the
+frame date and trimmed to the frame with its WCS. Gaia is queried only when no
+cached cone covers the frame (for example, a wider-field instrument), and a new
+cone is 10% plus 1 arcmin wider than needed. Cones are downloaded completely,
+in synchronous TAP pages of 2,000 rows keyed on Gaia `source_id` (30 s per
+service attempt; later pages start with the service that answered the previous
+one, so a stalled archive costs one timeout per cone, not one per page),
+keeping only the designation, `source_id`, position, proper motion and G
+magnitude; a cone is cached only after its last page arrives. The
+reference-WCS check and target proper-motion lookup reuse covering cones. If
+Gaia is unreachable, the widest overlapping cached cone is used with a warning,
+and if none exists an FWHM-only annulus is used (#105). Automatic sizing logs
+this fallback so muscatdb can display the completed job as “Done with
+warnings.” To set an explicit grid (and skip the Gaia
 query entirely), use `--aper_radii MIN,MAX,DR` together with
 `--annulus RIN,ROUT`. The grid is **inclusive of MAX** (`10,20,2` →
 `[10, 12, 14, 16, 18, 20]`). `--aper_unit` selects the unit for both flags:
@@ -505,9 +537,9 @@ only when both the aperture radii and sky annulus radii are automatic.
   matching, Gaia aperture sizing, nearby-star screening, plots and BJD. The log
   names the Gaia source, its proper motion, and how far it moved. When several
   sources pass, the one closest to the coordinate at J2000, J2015.5 or the
-  observing date wins, and a warning asks you to check the target. The Gaia
-  field cache is keyed to the observation epoch (0.1 yr), because its rows
-  are propagated to the frame date. If Gaia is
+  observing date wins, and a warning asks you to check the target. Cached
+  Gaia cones hold J2015.5 rows and are propagated to each frame's date at run
+  time, so one cone serves every epoch. If Gaia is
   unreachable, the frame has no date, or no source matches, the input
   coordinate is used unchanged with a warning. Where a step needs the target's
   Gaia row (annulus contamination, the nearby-stars table, the cutout
@@ -768,13 +800,22 @@ default, and `prose.precision` holds the algorithms.
 |---|---|
 | `--comp_ensemble bright` | Use every comparison at least `--comp_min_flux_frac` (default 0.3) × the target's mean flux. Repeatedly drop stars whose check light curve (the star against the others) has a robust standard deviation, relative to its error model, above 2× the ensemble median. This catches noisy stars and variables. Weights are proportional to flux, so this is the same as summing the stars. |
 | `--comp_criterion check` | Choose the greedy ensemble size (Broeg ranking of the comparisons only) and the aperture from a *predicted* target scatter: the target's error model plus the comparison stars' empirical noise, measured on their check light curves. The target series is never used. With `--cID` it chooses the aperture only. |
-| `--clip_star_sigma N` | Before differencing, find comparison-star samples more than N sigma from a running median (`--clip_star_window`, default 11 frames) of their check light curve, in any aperture, and replace them by interpolation in time. This removes single-star spikes such as cosmic rays, which `--sig_flux` (target only) misses. The target is never modified. |
+| `--clip_star_sigma N` | Find comparison-star samples more than N sigma from a running median (`--clip_star_window`, default 11 frames) of their check light curve, in any aperture, and leave each one out of that frame's comparison ensemble (#107). The other frames still use the star, and no flux value is invented. This removes single-star spikes such as cosmic rays, which `--sig_flux` (target only) misses. The target is never modified. Off by default. On a cloudy night with only a few comparison stars it can increase the light-curve scatter, because leaving one star out changes that frame's ensemble a lot (2 to 3 stars in the V1298 Tau test in #108); compare with a run without it. |
+
+The clipping threshold widens on exposures with larger flux uncertainties or
+excess scatter across the comparison stars, including low-transparency frames.
+Each comparison is normalized over every frame, with its clipped samples
+filled at that frame's ensemble level, so leaving a sample out does not shift
+the ensemble level. The filled values are also used to choose the ensemble and
+aperture, so that a spike does not skew the weights, but never enter the light
+curve.
 
 The options combine, e.g.
 `--comp_ensemble bright --comp_criterion check --clip_star_sigma 5`. With
-`--save_flux_datacube` the cube holds the star-clipped fluxes and the weights
-actually used, so `rediff_lightcurves --info` and the rebuilt default curve
-still match the pipeline CSV.
+`--save_flux_datacube` the cube holds the measured fluxes, a per-band
+`clipped` (star, frame) mask, and the weights actually used.
+`rediff_lightcurves` leaves clipped samples out of their frames the same way,
+so `--info` and the rebuilt default curve still match the pipeline CSV.
 
 ### Photometry worker controls
 
