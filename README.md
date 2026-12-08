@@ -389,6 +389,12 @@ For example, an in-focus star with FWHM 4 px gives apertures 4–12 px and a
 apertures that 1–3 FWHM would give. The gap keeps stellar wings out of the sky
 estimate, and the area ratio keeps sky noise small next to the aperture's.
 
+After photometry, the run checks the automatic pixel annulus against the science
+frames. If the 90th-percentile FWHM exceeds the reference FWHM by a factor
+greater than `rin / r99`, the log reports the band and fraction of measured
+frames above that margin. This estimates when stellar wings could enter the
+sky annulus, assuming r99 grows in proportion to FWHM. The check only warns.
+
 **Star cutouts.** The ePSF is a median of square cutouts around the detected
 stars. A fixed 35 px cutout clips any star wider than about 17 px in radius,
 and the PSF fit is then wrong. By default (`--cutout_size` not given) the

@@ -2272,12 +2272,34 @@ def _reference_psf_extent(ref) -> PsfExtent:
     return extent
 
 
+def _warn_if_science_psf_reaches_annulus(band, fwhm, ref_fwhm, r99, rin):
+    """Warn if the upper decile of measured FWHMs puts scaled r99 in the sky ring."""
+    widths = np.asarray(fwhm, dtype=float)
+    widths = widths[np.isfinite(widths) & (widths > 0)]
+    geometry = np.asarray([ref_fwhm, r99, rin], dtype=float)
+    if not widths.size or not np.all(np.isfinite(geometry) & (geometry > 0)):
+        return
+    limit = rin / r99
+    p90_ratio = np.percentile(widths, 90) / ref_fwhm
+    if p90_ratio > limit:
+        affected = np.count_nonzero(widths / ref_fwhm > limit)
+        logger.warning(
+            f"[{band}] science PSF may reach the sky annulus: 90th-percentile FWHM "
+            f"is {p90_ratio:.2f}x the reference, above rin/r99 = {limit:.2f}. "
+            f"{affected}/{widths.size} ({affected / widths.size:.1%}) of frames "
+            "with valid FWHM exceed this margin. Inspect the light curve and "
+            "consider an explicit --aper_radii/--annulus grid or a different --refid."
+        )
+
+
 def gaia_aperture_radii(
     ref: FITSImage,
     target_index: int,
     target_coord: SkyCoord,
     annulus_pix: tuple[float, float] | None = None,
     annulus_gap: float | None = None,
+    *,
+    extent: PsfExtent | None = None,
 ):
     """Size the sky annulus and aperture radii from Gaia contamination.
 
@@ -2330,7 +2352,8 @@ def gaia_aperture_radii(
         rin, rout = _sky_annulus_pix(fwhm, contam, annulus_pix=annulus_pix)
         aper_radii = _aperture_radii_pix(fwhm, rin)
     else:
-        extent = _reference_psf_extent(ref)
+        if extent is None:
+            extent = _reference_psf_extent(ref)
         aper_radii, rin, rout = _auto_geometry_pix(extent, contam, gap=annulus_gap)
         _warn_reduced_geometry(extent, aper_radii, rin, rout, annulus_gap)
     logger.info(
@@ -2928,6 +2951,7 @@ def build_reference(
             f"(valid 0..{n_sources - 1}, or {n_sources} with --target_coord to "
             f"force-add the target); increase --max_num_stars or pick a lower --tID"
         )
+    extent = None
     aper_radii_was_custom = aper_radii is not None
     if aper_radii_was_custom:
         unit = "fwhm" if scale else "pix"
@@ -2937,12 +2961,15 @@ def build_reference(
             f"annulus ({rin:g}, {rout:g}) {unit}"
         )
     else:
+        if annulus_pix is None:
+            extent = _reference_psf_extent(ref)
         aper_radii, rin, rout = gaia_aperture_radii(
             ref,
             target_index,
             target_coord,
             annulus_pix=annulus_pix,
             annulus_gap=annulus_gap,
+            extent=extent,
         )
     # The default path above already queried (and cached) Gaia; for an explicit
     # aperture grid we only query when the overlay was requested. Reusing the
@@ -3013,6 +3040,7 @@ def build_reference(
         ref=ref,
         target_index=target_index,
         identification_method=method,
+        psf_extent=extent,
         aper_radii=aper_radii,
         rin=rin,
         rout=rout,
@@ -3802,6 +3830,11 @@ def run_band(
             outcome["failure_reason"] = "all frames discarded"
         return None
     fluxes.target = target_index
+    extent = reference.get("psf_extent")
+    if extent is not None and not reference["scale"]:
+        _warn_if_science_psf_reaches_annulus(
+            band, fluxes.data.get("fwhm"), ref.fwhm, extent.r99, reference["rin"]
+        )
 
     mapped_avoid, cids, saturated_over_time, target_saturated_fraction = (
         _screen_saturation_over_time(
