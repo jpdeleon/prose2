@@ -139,3 +139,70 @@ def test_align_reference_sources_tolerance_boundary():
 
     assert strict.discard is True
     assert relaxed.discard is False
+
+
+def test_weak_twirl_candidate_defers_to_valid_wcs():
+    from astropy.wcs import WCS
+
+    stars, extra = np.random.default_rng(0).uniform(5, 507, (2, 15, 2))
+    wcs = WCS(naxis=2)
+    wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    wcs.wcs.crpix = [256, 256]
+    wcs.wcs.cdelt = [-0.001, 0.001]
+    ref = Image(np.zeros((512, 512)), _sources=Sources(stars))
+    frame = Image(np.zeros((512, 512)), _sources=Sources(np.vstack([extra, stars])))
+    ref.wcs = wcs
+    frame.wcs = wcs.deepcopy()
+    solver = blocks.ComputeTransformTwirl(ref, n=15)
+    assert solver.solve(extra) is None
+    assert solver.solve(frame.sources.coords) is None
+    solver.run(frame)
+    blocks.AlignReferenceSources(ref, discard_tolerance=0.4).run(frame)
+    assert not frame.discard
+    np.testing.assert_allclose(frame.sources.coords, stars, atol=1e-8)
+
+
+def test_quad_cap_keeps_full_catalog_for_partial_overlap(monkeypatch):
+    from prose.blocks import geometry
+
+    stars, extra = np.random.default_rng(21).uniform(5, 507, (2, 40, 2))
+    # Only six of the seeded stars correspond. Sixteen more matches outside
+    # the seed support the transform in the full catalogs.
+    shift = np.array([12.0, -8.0])
+    science = extra.copy()
+    science[:6] = stars[:6][::-1] + shift
+    science[15:31] = stars[15:31][::-1] + shift
+    sizes = []
+    hashes = geometry.quads.hashes
+
+    def record(coords):
+        sizes.append(len(coords))
+        return hashes(coords)
+
+    monkeypatch.setattr(geometry.quads, "hashes", record)
+    ref = Image(_sources=Sources(stars))
+    solver = blocks.ComputeTransformTwirl(ref, n=40)
+    matrix = solver.solve(science)
+    assert sizes == [15, 15, 15]  # reference, science, reversed science
+    assert matrix is not None
+    np.testing.assert_allclose(
+        transform.AffineTransform(matrix)(stars), stars + shift, atol=1e-8
+    )
+
+
+def test_twirl_rechecks_support_after_refinement(monkeypatch):
+    from prose.blocks import geometry
+
+    stars = np.random.default_rng(42).uniform(5, 507, (9, 2))
+    solver = blocks.ComputeTransformTwirl(Image(_sources=Sources(stars)))
+    fit = geometry.get_transform_matrix
+
+    def failed_refinement(source, destination):
+        matrix = fit(source, destination)
+        if len(source) > 4:
+            matrix[:2, 2] += 1000
+        return matrix
+
+    monkeypatch.setattr(geometry, "get_transform_matrix", failed_refinement)
+    assert solver.solve(stars, refine=False) is not None
+    assert solver.solve(stars) is None

@@ -8,10 +8,8 @@ from scipy.spatial import cKDTree
 from skimage.transform import AffineTransform
 from twirl import quads
 from twirl.geometry import get_transform_matrix, pad
-from twirl.match import count_cross_match
 
 from prose.core import Block, Image
-from prose.utils import cross_match
 
 __all__ = [
     "Trim",
@@ -32,6 +30,8 @@ TRANSLATION_TOLERANCE = 2.0
 # Brightest frame detections tried as offset candidates; bounds the cost on
 # rich frames, where this fallback only runs after twirl has failed.
 MAX_TRANSLATION_CANDIDATES = 50
+# Quad enumeration grows as C(n, 4). Only seed generation uses this cap.
+MAX_QUAD_STARS = 15
 
 
 def _matched_pairs(points: np.ndarray, tree: cKDTree, tolerance: float) -> frozenset:
@@ -297,8 +297,7 @@ class ComputeTransformTwirl(Block):
         self.reference_image = SimpleNamespace(
             data=None, wcs=deepcopy(getattr(reference_image, "wcs", None))
         )
-        ref_coords = reference_image.sources.coords
-        self.ref = ref_coords[0:n].copy()
+        self.ref = reference_image.sources.coords.copy()
         self.n = n
         self._parallel_friendly = True
 
@@ -306,13 +305,14 @@ class ComputeTransformTwirl(Block):
         self.rtol = rtol
         self.tree_ref = None
         self.worker_shared_arrays = (self.ref,)
-        if len(self.ref) >= 4:
-            self.quads_ref, self.asterisms_ref = quads.hashes(self.ref)
+        seed = self.ref[:n][:MAX_QUAD_STARS]
+        if len(seed) >= 4:
+            self.quads_ref, self.asterisms_ref = quads.hashes(seed)
             self.tree_ref = cKDTree(self.quads_ref)
             self.worker_shared_arrays += (self.quads_ref, self.asterisms_ref)
         elif not getattr(self.reference_image.wcs, "has_celestial", False):
             logger.info(
-                f"{len(self.ref)} alignment stars cannot form twirl quads and the "
+                f"{len(seed)} alignment stars cannot form twirl quads and the "
                 "reference has no celestial WCS; frames without one are aligned "
                 "by translation only"
             )
@@ -367,60 +367,57 @@ class ComputeTransformTwirl(Block):
             return None
         # MuSCAT/MuSCAT2 calibration writes one WCS into every frame of a band,
         # so a WCS can be stale for a drifted frame. Use it only if the stars agree.
-        if not transform_agrees_with_stars(t, self.ref, image.sources.coords):
+        if not transform_agrees_with_stars(t, self.ref[: self.n], image.sources.coords):
             logger.debug("WCS transform contradicts the detected stars; ignoring it")
             return None
         return t
 
     def _translation_transform(self, image) -> Optional[AffineTransform]:
-        shift = match_translation(self.ref, image.sources.coords)
+        shift = match_translation(self.ref[: self.n], image.sources.coords)
         if shift is None:
             return None
         logger.debug(f"aligned by translation only: shift {shift}")
         return AffineTransform(translation=shift)
 
+    def _quad_candidates(self, seed):
+        # Twirl's hash depends on which end of a quad's longest side comes
+        # first. Reversing the seed tries the other orientation when the
+        # reference and science brightness orders differ.
+        for ordered in (seed, seed[::-1]):
+            hashes, science_quads = quads.hashes(ordered)
+            candidates = cKDTree(hashes).query_ball_tree(self.tree_ref, r=self.rtol)
+            for i, neighbours in enumerate(candidates):
+                for j in neighbours:
+                    yield get_transform_matrix(self.asterisms_ref[j], science_quads[i])
+
     def solve(self, coords, tolerance=2, refine=True):
-        n_stars = min(len(coords), self.n if self.n is not None else 12, 15)
-        if self.tree_ref is None or n_stars < 4:
+        seed = coords[: self.n][:MAX_QUAD_STARS]
+        if self.tree_ref is None or len(seed) < 4:
             return None
-        quads_image, asterisms_image = quads.hashes(coords[0:n_stars])
-        tree_image = cKDTree(quads_image)
-        min_match = 0.7
-
-        ball_query = tree_image.query_ball_tree(self.tree_ref, r=self.rtol)
-        pairs = []
-        for i, j in enumerate(ball_query):
-            if len(j) > 0:
-                pairs += [[i, k] for k in j]
-
-        matches = []
-
-        for i, j in pairs:
-            M = get_transform_matrix(self.asterisms_ref[j], asterisms_image[i])
-            test = (M @ pad(self.ref).T)[0:2].T
-            match = count_cross_match(coords, test, tolerance)
-            matches.append(match)
-
-            if min_match is not None:
-                if isinstance(min_match, float):
-                    if match >= min_match * len(coords):
-                        break
-
-        if len(matches) == 0:
-            return None
-        else:
-            i, j = pairs[np.argmax(matches)]
+        detections = cKDTree(coords)
+        ref_pixels = pad(self.ref).T
+        overlap = min(len(self.ref), len(coords))
+        # Allow partial fields. When possible, require a fifth matched star
+        # beyond the four that generated the hypothesis.
+        required = max(min(5, overlap), int(np.ceil(0.4 * overlap)))
+        early_stop = max(required, int(np.ceil(0.7 * overlap)))
+        best = None
+        best_count = required - 1
+        for matrix in self._quad_candidates(seed):
+            predicted = (matrix @ ref_pixels)[:2].T
+            pairs = _matched_pairs(predicted, detections, tolerance)
+            if len(pairs) < required:
+                continue
             if refine:
-                M = get_transform_matrix(self.asterisms_ref[j], asterisms_image[i])
-                test = (M @ pad(self.ref).T)[0:2].T
-                s1, s2 = cross_match(
-                    coords, test, tolerance=tolerance, return_idxs=True
-                ).T
-                M = get_transform_matrix(self.ref[s2], coords[s1])
-            else:
-                M = get_transform_matrix(self.asterisms_ref[j], asterisms_image[i])
-
-            return M
+                ref_idx, det_idx = np.array(sorted(pairs)).T
+                matrix = get_transform_matrix(self.ref[ref_idx], coords[det_idx])
+                predicted = (matrix @ ref_pixels)[:2].T
+                pairs = _matched_pairs(predicted, detections, tolerance)
+            if len(pairs) > best_count and np.linalg.matrix_rank(matrix[:2, :2]) == 2:
+                best, best_count = matrix, len(pairs)
+                if best_count >= early_stop:
+                    return best
+        return best
 
 
 # backward compatibility
