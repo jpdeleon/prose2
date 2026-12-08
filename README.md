@@ -396,7 +396,9 @@ cutout starts at 35 px and is resized to span ±2.5 FWHM (odd, 35–201 px). The
 reference stars are re-cut and refit until the size settles (at most 4 rounds),
 and the final size is used for all frames, the plots and the default
 `--edge_margin`. An explicit `--cutout_size` is kept as given, with a warning
-when it is likely to clip the stars.
+when it is likely to clip the stars. Each image's fitted ePSF model keeps its
+original pixel grid, so its profile can be plotted after the fitter is reused
+on a different cutout size.
 
 The whole ring must stay 2 px inside the nearest Gaia source contributing ≥10%
 of the target flux (Δmag < 2.5). When a neighbour is in the way, the pipeline
