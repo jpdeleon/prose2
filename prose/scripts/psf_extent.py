@@ -129,8 +129,12 @@ def _growth_curve(
     Accumulates sky-subtracted pixel flux in 1 px rings, including the faint
     wings after the profile falls below ``PROFILE_EDGE_LEVEL`` of its peak.
     A subsequent rise above that level cuts off the integration.
+    When asymmetric light (a residual neighbour, a spike, a strong wing) keeps
+    the mean above that level out to the light radius, the azimuthal-median
+    profile locates the edge instead, as before #113, and the summed flux is
+    integrated up to it.
     Returns ``(outer_radii, cumulative_light)`` or ``None`` when the star has
-    no positive light or never reaches that level (truncated).
+    no positive light or neither profile reaches that level (truncated).
     """
     if not r.size:
         return None
@@ -145,18 +149,27 @@ def _growth_curve(
     # Locate the target peak with the ring medians. A bright resolved
     # neighbour can dominate the mean of a distant ring. Keep using the
     # summed flux for the energy so elongated target wings still count.
+    median_profile = np.array(
+        [np.median(values[ring == k]) if counts[k] else 0.0 for k in range(len(counts))]
+    )
     occupied = np.flatnonzero(counts)
-    median_profile = [np.median(values[ring == k]) for k in occupied]
-    k_peak = int(occupied[np.argmax(median_profile)])
+    k_peak = int(occupied[np.argmax(median_profile[occupied])])
     if not profile[k_peak] > 0:
         return None
     threshold = PROFILE_EDGE_LEVEL * profile[k_peak]
     below = np.flatnonzero(profile[k_peak:] <= threshold)
-    if below.size == 0:
-        return None
-    k_edge = k_peak + int(below[0])
-    outer_rise = np.flatnonzero(profile[k_edge:] > threshold)
-    stop = k_edge + int(outer_rise[0]) if outer_rise.size else len(flux)
+    if below.size:
+        k_edge = k_peak + int(below[0])
+        outer_rise = np.flatnonzero(profile[k_edge:] > threshold)
+        stop = k_edge + int(outer_rise[0]) if outer_rise.size else len(flux)
+    else:
+        # The mean never reaches the outskirts inside the light radius. A
+        # Gaussian fallback would shrink the radii of a star whose light is
+        # demonstrably wider, so fall back to the robust median edge.
+        below = np.flatnonzero(median_profile[k_peak:] <= threshold)
+        if below.size == 0:
+            return None
+        stop = k_peak + int(below[0]) + 1
     cum = np.cumsum(flux[:stop])
     if not np.isfinite(cum[-1]) or cum[-1] <= 0:
         return None

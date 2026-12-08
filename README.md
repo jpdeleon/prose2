@@ -376,7 +376,10 @@ therefore measures **r90** and **r99**, the radii enclosing 90% and 99% of the
 light, by summing sky-subtracted pixels in circular rings around the stacked
 reference star (the ePSF). This includes light along the major axis of elongated
 stars. Ring medians locate the target peak even when a brighter neighbour
-lies beyond its profile. When the stamp cannot be measured, the pipeline uses the Gaussian values
+lies beyond its profile. When asymmetric light (a residual neighbour, a strong
+wing) keeps the ring mean above the edge level out to the measurement radius,
+the ring medians locate the star's edge instead, so the star is not mistaken
+for a truncated one. When the stamp cannot be measured, the pipeline uses the Gaussian values
 (0.91 and 1.29 FWHM) and logs the fallback (`PSF light: r90=…, r99=…`).
 
 | Quantity | Default |

@@ -146,3 +146,24 @@ def test_bright_resolved_neighbour_does_not_define_the_profile_peak():
     extent = pe.enclosed_energy_radii(target, 17.0)
     assert extent.source == "epsf"
     assert pe.enclosed_energy_radii(target + neighbour, 17.0) == extent
+
+
+def test_asymmetric_light_out_to_light_radius_uses_median_edge():
+    # Real MuSCAT3 ePSFs (TOI-3884, 2023-06-05) keep the ring *mean* above the
+    # edge level out to the light radius because of asymmetric light, while
+    # the ring median reaches it. That must not be mistaken for truncation and
+    # replaced by a smaller Gaussian estimate.
+    fwhm, size = 7.6, 41
+    stamp = _gaussian_stamp(fwhm, size)
+    r_light, _ = pe._measurement_radii(stamp.shape, fwhm)
+    y, x = np.indices(stamp.shape)
+    c = (size - 1) / 2
+    # A faint wing over one quadrant inside the light radius: it lifts each
+    # ring's mean above the edge level but leaves the ring median alone.
+    wing = (x > c) & (y > c) & (_radius(size) < r_light)
+    stamp[wing] += 0.012
+
+    extent = pe.enclosed_energy_radii(stamp, fwhm)
+
+    assert extent.source == "epsf"
+    assert extent.r99 >= pe.gaussian_extent(fwhm).r99
