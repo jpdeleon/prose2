@@ -82,8 +82,10 @@ class PrecisionOptions:
             raise ValueError("clip_sigma must be positive")
         if self.clip_window < 3:
             raise ValueError("clip_window must be at least 3 frames")
-        if self.scintillation is not None and not self.scintillation > 0:
-            raise ValueError("scintillation coefficient must be positive")
+        if self.scintillation is not None and (
+            not np.isfinite(self.scintillation) or self.scintillation <= 0
+        ):
+            raise ValueError("scintillation coefficient must be positive and finite")
 
     @property
     def is_default(self) -> bool:

@@ -893,12 +893,15 @@ def aperture_geometry_title(radii_pix, rin_pix: float, rout_pix: float) -> str:
     )
 
 
-def _header_float(header, key: str) -> float:
-    value = header.get(key)
+def _float_or_nan(value) -> float:
     try:
         return float(value) if value is not None else float("nan")
     except (ValueError, TypeError):
         return float("nan")
+
+
+def _header_float(header, key: str) -> float:
+    return _float_or_nan(header.get(key))
 
 
 def _header_airmass(header, keyword: str) -> float:
@@ -3821,9 +3824,8 @@ def run_band(
     )
     saturated_cids = sorted(set(saturated_cids) | set(saturated_over_time))
 
-    scintillation = 0.0
     if precision is not None and precision.scintillation is not None:
-        fluxes, scintillation = _apply_scintillation(
+        fluxes = _apply_scintillation(
             band, fluxes, phot, ref.telescope, precision.scintillation
         )
 
@@ -3858,7 +3860,7 @@ def run_band(
                 "no finite differential flux with positive uncertainty"
             )
             return None
-    budget = _band_noise_budget(band, diff, ref, reference, scintillation)
+    budget = _band_noise_budget(band, diff, ref, reference)
 
     # Map the selected comparison star IDs back to the chosen band's index space for consistent logging
     comps = getattr(diff, "comparisons", None)
@@ -3933,13 +3935,10 @@ def _chosen_radius_pix(diff: Fluxes) -> float:
     return float(radii[diff.aperture])
 
 
-def _band_noise_budget(
-    band: str, diff: Fluxes, ref, reference: dict, scintillation: float = 0.0
-) -> dict | None:
+def _band_noise_budget(band: str, diff: Fluxes, ref, reference: dict) -> dict | None:
     """Log expected noise by term next to the achieved scatter (muscatdb#445).
 
-    ``scintillation`` is the median relative scintillation scatter added to
-    the per-star errors (0 when ``--scintillation`` is off). Returns the budget (values in ppt, see :func:`prose.precision.noise_budget`)
+    Returns the budget in ppt for the retained exposures
     or ``None`` when an input is missing; the light curve is never affected.
     """
     try:
@@ -3957,7 +3956,7 @@ def _band_noise_budget(
             read_noise=float(ref.read_noise),
             diff_flux=diff.flux,
             diff_error=diff.error,
-            scintillation=scintillation,
+            scintillation=diff.metadata.get("scintillation_sigma", 0.0),
         )
     except (AttributeError, KeyError, TypeError, ValueError, IndexError) as exc:
         logger.warning(f"[{band}] noise budget unavailable ({exc})")
@@ -3975,21 +3974,20 @@ def _band_noise_budget(
 
 def _apply_scintillation(
     band: str, fluxes: Fluxes, phot, telescope, coeff: float
-) -> tuple[Fluxes, float]:
+) -> Fluxes:
     """Add the scintillation term to every star's errors (#116).
 
     Uses each frame's airmass and exposure time and the telescope's diameter
     and site altitude. A frame without a valid airmass or exposure time takes
-    the night's median. Returns the new fluxes and the median relative
-    scatter; the fluxes are returned unchanged (and 0) when the inputs are
-    unavailable.
+    the night's median. Store the per-exposure scatter alongside the corrected
+    errors so both follow the same frame cuts.
     """
     n_time = np.shape(fluxes.fluxes)[-1]
     values = getattr(phot.data[0], "values", None) or {}
     airmass = _filled_with_median(fluxes.data.get("airmass"), n_time, lambda a: a >= 1)
     exposure = _filled_with_median(values.get("_exptime"), n_time, lambda t: t > 0)
-    diameter_cm = float(getattr(telescope, "diameter", np.nan))
-    altitude = float(getattr(telescope, "altitude", np.nan))
+    diameter_cm = _float_or_nan(getattr(telescope, "diameter", None))
+    altitude = _float_or_nan(getattr(telescope, "altitude", None))
     missing = [
         name
         for name, ok in (
@@ -4004,7 +4002,7 @@ def _apply_scintillation(
         logger.warning(
             f"[{band}] scintillation term not applied: no valid {', '.join(missing)}"
         )
-        return fluxes, 0.0
+        return fluxes
     sigma = scintillation_sigma(diameter_cm / 100, exposure, airmass, altitude, coeff)
     median = float(np.median(sigma))
     message = (
@@ -4017,7 +4015,9 @@ def _apply_scintillation(
         logger.warning(f"{message}; diameter and altitude are generic defaults")
     else:
         logger.info(message)
-    return add_scintillation(fluxes, sigma), median
+    out = add_scintillation(fluxes, sigma)
+    out.data["_scintillation_sigma"] = sigma
+    return out
 
 
 def _filled_with_median(values, n_time: int, is_valid) -> np.ndarray | None:
@@ -4250,6 +4250,10 @@ def differential_photometry(
     else:
         diff = _precision_autodiff(fluxes, target_index, precision)
         _log_auto_comparisons(diff, keep, target_index)
+    if "_scintillation_sigma" in getattr(diff, "data", {}):
+        diff.metadata["scintillation_sigma"] = float(
+            np.median(diff.data.pop("_scintillation_sigma"))
+        )
     diff.metadata["target_raw_flux"] = np.nanmedian(
         fluxes.fluxes[:, target_index], axis=-1
     )

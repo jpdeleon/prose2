@@ -47,6 +47,11 @@ def test_default_coefficient_is_the_osborn_median():
         dict(diameter_m=0),
         dict(exposure_s=-1),
         dict(coeff=0),
+        dict(diameter_m=np.nan),
+        dict(exposure_s=np.inf),
+        dict(coeff=np.inf),
+        dict(airmass=0.5),
+        dict(altitude_m=np.nan),
     ],
 )
 def test_sigma_rejects_unphysical_inputs(kwargs):
@@ -127,7 +132,7 @@ def test_scintillation_flag_takes_a_site_coefficient():
     assert options.scintillation == 1.3
 
 
-@pytest.mark.parametrize("value", ["0", "-1"])
+@pytest.mark.parametrize("value", ["0", "-1", "inf", "nan"])
 def test_cli_rejects_a_nonpositive_coefficient(value):
     with pytest.raises(SystemExit):
         _parse(f"--scintillation={value}")
@@ -164,17 +169,17 @@ def test_apply_scintillation_uses_each_frame_airmass_and_exposure(caplog):
     airmass = [1.0, 1.5, 2.0]
     exptime = [30.0, 30.0, 60.0]
     with caplog.at_level(logging.INFO):
-        out, median = rp._apply_scintillation(
+        out = rp._apply_scintillation(
             "g", _night(airmass), _Phot(exptime), _Telescope(), 1.5
         )
     sigma = scintillation_sigma(1.52, np.array(exptime), np.array(airmass), 2387, 1.5)
     np.testing.assert_allclose(out.errors[0, 0], np.sqrt(1e3**2 + (1e6 * sigma) ** 2))
-    assert median == pytest.approx(np.median(sigma))
+    np.testing.assert_allclose(out.data["_scintillation_sigma"], sigma)
     assert "scintillation added" in caplog.text
 
 
 def test_apply_scintillation_fills_a_missing_airmass_with_the_median():
-    out, _ = rp._apply_scintillation(
+    out = rp._apply_scintillation(
         "g", _night([1.2, np.nan, 1.4]), _Phot([30.0] * 3), _Telescope(), 1.5
     )
     sigma = scintillation_sigma(1.52, 30.0, np.array([1.2, 1.3, 1.4]), 2387, 1.5)
@@ -183,10 +188,10 @@ def test_apply_scintillation_fills_a_missing_airmass_with_the_median():
 
 def test_apply_scintillation_is_skipped_without_exposure_times(caplog):
     night = _night([1.2, 1.3])
-    out, median = rp._apply_scintillation(
+    out = rp._apply_scintillation(
         "g", night, _Phot([np.nan, np.nan]), _Telescope(), 1.5
     )
-    assert out is night and median == 0.0
+    assert out is night
     assert "not applied: no valid exposure time" in caplog.text
 
 
@@ -213,3 +218,23 @@ def test_noise_budget_reports_the_scintillation_term():
     assert b["scintillation_ppt"] == pytest.approx(1.0)
     # photon 1 ppt and scintillation 1 ppt leave 1.5^2 - 2 for the comparisons
     assert b["comparison_ppt"] == pytest.approx(np.sqrt(1.5**2 - 2.0))
+
+
+@pytest.mark.parametrize("field, value", [("diameter", None), ("altitude", "unknown")])
+def test_missing_telescope_geometry_skips_term(field, value, caplog):
+    telescope = _Telescope()
+    setattr(telescope, field, value)
+    night = _night([1.2, 1.3])
+    assert rp._apply_scintillation("g", night, _Phot([30, 30]), telescope, 1.5) is night
+    assert "not applied" in caplog.text
+
+
+def test_budget_uses_only_exposures_retained_in_light_curve():
+    night = _night([1.0] * 10 + [2.0] * 10)
+    night.fluxes[:, 0, 10:] = np.nan
+    corrected = rp._apply_scintillation("g", night, _Phot([30] * 20), _Telescope(), 1.5)
+    result = rp.differential_photometry(corrected, 0, cids=[1])
+    np.testing.assert_array_equal(result.time, night.time[:10])
+    expected = scintillation_sigma(1.52, 30, 1.0, 2387)
+    assert result.metadata["scintillation_sigma"] == pytest.approx(expected)
+    assert "_scintillation_sigma" not in result.df.columns

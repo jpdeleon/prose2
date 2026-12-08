@@ -42,19 +42,25 @@ def scintillation_sigma(
     """
     diameter_m = np.asarray(diameter_m, dtype=float)
     exposure_s = np.asarray(exposure_s, dtype=float)
-    if np.any(diameter_m <= 0):
+    airmass = np.asarray(airmass, dtype=float)
+    altitude_m = np.asarray(altitude_m, dtype=float)
+    if np.any(~np.isfinite(diameter_m) | (diameter_m <= 0)):
         raise ValueError("telescope diameter must be positive")
-    if np.any(exposure_s <= 0):
+    if np.any(~np.isfinite(exposure_s) | (exposure_s <= 0)):
         raise ValueError("exposure time must be positive")
-    if not coeff > 0:
+    if np.any(~np.isfinite(airmass) | (airmass < 1)):
+        raise ValueError("airmass must be finite and at least one")
+    if not np.all(np.isfinite(altitude_m)):
+        raise ValueError("site altitude must be finite")
+    if not np.isfinite(coeff) or coeff <= 0:
         raise ValueError("scintillation coefficient must be positive")
     variance = (
         YOUNG_VARIANCE_CONSTANT
         * coeff**2
         * diameter_m ** (-4 / 3)
         / exposure_s
-        * np.asarray(airmass, dtype=float) ** 3
-        * np.exp(-2 * np.asarray(altitude_m, dtype=float) / ATMOSPHERE_SCALE_HEIGHT_M)
+        * airmass**3
+        * np.exp(-2 * altitude_m / ATMOSPHERE_SCALE_HEIGHT_M)
     )
     return np.sqrt(variance)
 

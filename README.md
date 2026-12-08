@@ -862,7 +862,7 @@ For bright stars in clear frames, atmospheric scintillation dominates the noise,
 
 with telescope diameter D [m] and site altitude h [m] from the telescope file, each frame's exposure time t [s] (`keyword_exposure_time`, normally `EXPTIME`) and airmass X (`keyword_airmass`). A frame without a valid airmass or exposure time takes the night's median. `C_Y` is the empirical correction: `--scintillation` alone uses 1.5, the median of the observatories Osborn et al. studied; site values range from about 1.3 to 1.8, e.g. `--scintillation 1.3`. Scintillation is largely uncorrelated between stars more than about an arcminute apart, so the term is per star and does not cancel in the comparison ensemble.
 
-The larger errors feed the light-curve error column, `--clip_star_sigma`, and `--comp_criterion check` (the target's predicted scatter). The run log reports the median term, and the noise budget lists it as `scintillation` next to photon, sky and read noise. The term is off by default while it is compared with real nights; the log warns when the telescope's diameter and altitude are generic defaults.
+The larger errors feed the light-curve error column, `--clip_star_sigma`, and `--comp_criterion check` (the target's predicted scatter). The run log reports the median term, and the noise budget uses the median over the exposures retained in the light curve and lists it as `scintillation` next to photon, sky and read noise. The term is off by default while it is compared with real nights; the log warns when the telescope's diameter and altitude are generic defaults.
 
 ### Differential flux uncertainties
 
