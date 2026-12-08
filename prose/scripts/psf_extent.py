@@ -142,7 +142,12 @@ def _growth_curve(
     # stellar profile count in full; the ePSF stack already suppresses them,
     # and sources beyond the profile edge are cut off below.
     profile = np.divide(flux, counts, out=np.zeros_like(flux), where=counts > 0)
-    k_peak = int(np.argmax(profile))
+    # Locate the target peak with the ring medians. A bright resolved
+    # neighbour can dominate the mean of a distant ring. Keep using the
+    # summed flux for the energy so elongated target wings still count.
+    occupied = np.flatnonzero(counts)
+    median_profile = [np.median(values[ring == k]) for k in occupied]
+    k_peak = int(occupied[np.argmax(median_profile)])
     if not profile[k_peak] > 0:
         return None
     threshold = PROFILE_EDGE_LEVEL * profile[k_peak]

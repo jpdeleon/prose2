@@ -360,7 +360,8 @@ falls within about 0.6–0.9 FWHM, against 1.29 FWHM for a Gaussian. The pipelin
 therefore measures **r90** and **r99**, the radii enclosing 90% and 99% of the
 light, by summing sky-subtracted pixels in circular rings around the stacked
 reference star (the ePSF). This includes light along the major axis of elongated
-stars. When the stamp cannot be measured, the pipeline uses the Gaussian values
+stars. Ring medians locate the target peak even when a brighter neighbour
+lies beyond its profile. When the stamp cannot be measured, the pipeline uses the Gaussian values
 (0.91 and 1.29 FWHM) and logs the fallback (`PSF light: r90=…, r99=…`).
 
 | Quantity | Default |

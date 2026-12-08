@@ -208,6 +208,8 @@ class Cutouts(Block):
             image.cutout(coords, self.shape, wcs=self.wcs, sources=self.sources)
             for coords in image.sources.coords
         ]
+        # Older images can carry an instance attribute shadowing the computed map.
+        image.__dict__.pop("cutouts", None)
         image.set("cutouts", cutouts)
 
 

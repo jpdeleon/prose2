@@ -137,3 +137,12 @@ def test_invalid_fwhm_with_stamp_falls_back(fwhm):
     ext = pe.enclosed_energy_radii(_gaussian_stamp(5.0), fwhm=fwhm)
 
     assert ext.source == "gaussian"
+
+
+def test_bright_resolved_neighbour_does_not_define_the_profile_peak():
+    target = _donut_stamp(10.0, 101)
+    y, x = np.indices(target.shape)
+    neighbour = 50 * np.exp(-0.5 * ((x - 78) ** 2 + (y - 50) ** 2) / 1.5**2)
+    extent = pe.enclosed_energy_radii(target, 17.0)
+    assert extent.source == "epsf"
+    assert pe.enclosed_energy_radii(target + neighbour, 17.0) == extent

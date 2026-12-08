@@ -338,3 +338,19 @@ def test_single_aperture_grid_does_not_warn():
 )
 def test_missing_aperture_grid_does_not_warn(diff):
     assert rp._warn_if_edge_aperture("rp", diff) is False
+
+
+def test_resizing_cutouts_replaces_legacy_attribute_without_copying_old_stamps():
+    from prose import Image, blocks
+
+    class OldStamp:
+        def __deepcopy__(self, memo):
+            raise AssertionError("old cutouts were copied into a new stamp")
+
+    ref = Image(np.ones((64, 64)))
+    ref.sources = np.array([[24.0, 32.0], [40.0, 32.0]])
+    ref.set("cutouts", [OldStamp()])
+    ref.cutouts = []  # Earlier versions wrote an attribute over the computed map.
+    blocks.Cutouts(shape=13).run(ref)
+    assert ref.cutouts is ref.computed["cutouts"]
+    assert [stamp.data.shape for stamp in ref.cutouts] == [(13, 13), (13, 13)]
