@@ -4,7 +4,11 @@
 holding, per band, the flux cube (aperture, star, frame) that differential
 photometry actually ran on: after the frame cuts (missing target, sigma
 clipping) and NaN imputation, but before stars were masked out of the
-comparison pool. Every detected star is kept, so a light curve can later be
+comparison pool. Samples flagged by ``--clip_star_sigma`` keep their measured
+values and are marked in each band's ``clipped`` (star, frame) mask;
+re-differencing leaves them out of their frame's ensemble, as the pipeline
+does.
+Every detected star is kept, so a light curve can later be
 re-differenced against any star the automatic selection could have chosen,
 at any aperture, without re-running photometry.
 
@@ -28,7 +32,8 @@ from typing import Iterable
 import numpy as np
 
 from prose import __version__ as _PROSE_VERSION
-from prose.fluxes import Fluxes, diff
+from prose.fluxes import Fluxes
+from prose.precision import ensemble_diff
 
 SCHEMA_VERSION = 1
 STORE_DTYPE = np.float32
@@ -51,6 +56,14 @@ class BandCube:
     selectable: np.ndarray
     weights: np.ndarray
     aperture: int
+    #: (star, frame) samples flagged by per-star clipping; ``None`` -> none
+    clipped: np.ndarray | None = None
+
+    def __post_init__(self):
+        if self.clipped is None:
+            object.__setattr__(
+                self, "clipped", np.zeros(self.fluxes.shape[1:], dtype=bool)
+            )
 
     @property
     def target_id(self) -> int:
@@ -115,22 +128,32 @@ class Datacube:
     prose_version: str = ""
 
 
-def capture(full: Fluxes, final: Fluxes, selectable: np.ndarray) -> dict:
+def capture(
+    full: Fluxes,
+    final: Fluxes,
+    selectable: np.ndarray,
+    clipped: np.ndarray | None = None,
+) -> dict:
     """Arrays for the datacube from differential photometry's inputs.
 
     ``full`` is the cube after imputation with every star intact; ``final``
     is what differencing ran on, whose frames are a subset of ``full``'s.
     Frame cuts never depend on the comparison stars, so applying ``final``'s
     frames to ``full`` gives exactly the frames of the pipeline light curve.
+    ``clipped`` is the ``(star, frame)`` mask of samples per-star clipping
+    flagged in ``full`` (all False when omitted).
     """
     frames = np.isin(full.time, final.time)
     if int(frames.sum()) != len(final.time):
         raise ValueError("frame times are not unique; cannot align datacube frames")
+    if clipped is None:
+        clipped = np.zeros(full.fluxes.shape[1:], dtype=bool)
     return {
         "fluxes": full.fluxes[..., frames],
         "errors": None if full.errors is None else full.errors[..., frames],
         "time": np.asarray(full.time)[frames],
         "selectable": np.asarray(selectable, dtype=bool),
+        "clipped": np.asarray(clipped, dtype=bool)[..., frames],
     }
 
 
@@ -177,6 +200,7 @@ def band_cube_from_reduction(
         selectable=np.asarray(raw["selectable"], dtype=bool),
         weights=np.array(weights),
         aperture=int(diff.aperture),
+        clipped=raw.get("clipped"),
     )
 
 
@@ -188,7 +212,8 @@ def _difference(cube: BandCube, local: np.ndarray, aperture: int, weights: np.nd
         if cube.errors is None
         else cube.errors[[aperture]][:, stars, :].astype(float)
     )
-    flux, err = diff(sub, weights[None, :], sub_err)
+    excluded = np.asarray(cube.clipped, dtype=bool)[stars]
+    flux, err = ensemble_diff(sub, weights[None, :], sub_err, excluded)
     return flux[0, 0], (None if err is None else err[0, 0])
 
 
@@ -253,6 +278,7 @@ def save_datacube(
             out[p + "errors"] = c.errors.astype(STORE_DTYPE)
         for name in _ARRAY_FIELDS:
             out[p + name] = np.asarray(getattr(c, name))
+        out[p + "clipped"] = np.asarray(c.clipped, dtype=bool)
         out[p + "aper_unit"] = np.array(c.aper_unit)
         out[p + "target_index"] = np.array(c.target_index)
         out[p + "aperture"] = np.array(c.aperture)
@@ -276,6 +302,8 @@ def load_datacube(path: Path) -> Datacube:
                 aper_unit=str(z[p + "aper_unit"]),
                 target_index=int(z[p + "target_index"]),
                 aperture=int(z[p + "aperture"]),
+                # absent from cubes written before #107: nothing marked
+                clipped=z[p + "clipped"] if p + "clipped" in z else None,
                 **{name: z[p + name] for name in _ARRAY_FIELDS},
             )
         return Datacube(

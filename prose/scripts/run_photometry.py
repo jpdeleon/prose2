@@ -103,6 +103,7 @@ from prose.precision import (
     PrecisionOptions,
     check_aperture_index,
     clip_star_outliers,
+    ensemble_diff,
     noise_budget,
     precision_diff,
 )
@@ -4120,8 +4121,10 @@ def differential_photometry(
     nan_imputation_method : str, optional
         Method to impute NaN values in flux matrix. Default: "linear".
     keep_datacube : bool, optional
-        Attach the flux cube differencing ran on, with every star intact, as
+        Attach the flux cube differencing ran on, with every star kept, as
         ``diff.metadata["flux_datacube"]`` (see :mod:`prose.datacube`).
+        Samples flagged by per-star clipping keep their measured values and
+        are marked in its ``clipped`` mask.
     precision : PrecisionOptions, optional
         Comparison ensemble, aperture criterion and per-star clipping (see
         :mod:`prose.precision`). ``None`` keeps prose's own behaviour.
@@ -4156,9 +4159,12 @@ def differential_photometry(
     pool = np.all(np.isfinite(fluxes.fluxes), axis=(0, 2)) & ~too_sparse
     pool[[a for a in (avoid_cids or []) if 0 <= a < n_sources]] = False
     pool[target_index] = False
+    measured = fluxes
+    clip_mask = np.zeros(fluxes.fluxes.shape[1:], dtype=bool)
     if precision.clip_sigma is not None:
-        fluxes = _clip_comparison_outliers(fluxes, pool, precision)
-    imputed = fluxes
+        # The filled-in fluxes only steer ensemble and aperture selection;
+        # the light curve itself is differenced from the measured fluxes.
+        fluxes, clip_mask = _clip_comparison_outliers(fluxes, pool, precision)
     if cids is not None:
         valid_cids = [c for c in cids if 0 <= c < n_sources]
         dropped = [c for c in cids if c not in valid_cids]
@@ -4250,6 +4256,14 @@ def differential_photometry(
     else:
         diff = _precision_autodiff(fluxes, target_index, precision)
         _log_auto_comparisons(diff, keep, target_index)
+    if clip_mask.any():
+        diff = _difference_without_clipped(
+            diff,
+            fluxes,
+            measured,
+            clip_mask,
+            refit_aperture=precision.criterion != "check",
+        )
     if "_scintillation_sigma" in getattr(diff, "data", {}):
         diff.metadata["scintillation_sigma"] = float(
             np.median(diff.data.pop("_scintillation_sigma"))
@@ -4258,27 +4272,67 @@ def differential_photometry(
         fluxes.fluxes[:, target_index], axis=-1
     )
     if keep_datacube:
-        diff.metadata["flux_datacube"] = datacube.capture(imputed, fluxes, pool)
+        diff.metadata["flux_datacube"] = datacube.capture(
+            measured, fluxes, pool, clipped=clip_mask
+        )
     return diff
+
+
+def _difference_without_clipped(
+    diff: Fluxes,
+    selected: Fluxes,
+    measured: Fluxes,
+    clipped: np.ndarray,
+    refit_aperture: bool,
+) -> Fluxes:
+    """Re-difference with each clipped comparison sample left out of its frame.
+
+    ``selected`` holds the fluxes the ensemble and aperture were chosen on
+    (clipped samples filled in, frames cut, unused stars masked);
+    ``measured`` is the same night before clipping and frame cuts. Clipped
+    samples of weighted comparisons get their measured values back and zero
+    weight in their own frame (#107). Under the ``target`` criterion the
+    aperture is re-chosen on the final light curves.
+    """
+    frames = np.isin(measured.time, selected.time)
+    weighted = np.any(np.asarray(diff.weights) > 0, axis=0)
+    excluded = clipped[:, frames] & weighted[:, None]
+    values = np.where(excluded[None], measured.fluxes[..., frames], selected.fluxes)
+    out = diff.copy()
+    out.fluxes, out.errors = ensemble_diff(
+        values, diff.weights, selected.errors, excluded
+    )
+    if refit_aperture:
+        out.aperture = out.best_aperture_index()
+    return out
 
 
 def _clip_comparison_outliers(
     fluxes: Fluxes, stars: np.ndarray, precision: PrecisionOptions
-) -> Fluxes:
-    """Replace single-star spikes in comparison check light curves (muscatdb#445)."""
+) -> tuple[Fluxes, np.ndarray]:
+    """Flag single-star spikes in comparison check light curves (muscatdb#445).
+
+    Returns fluxes with flagged samples filled in, used only to choose the
+    ensemble and aperture, and the ``(star, time)`` mask of flagged samples.
+    """
     clipped, flagged = clip_star_outliers(
-        fluxes.fluxes, stars, precision.clip_sigma, precision.clip_window
+        fluxes.fluxes,
+        stars,
+        precision.clip_sigma,
+        precision.clip_window,
+        errors=fluxes.errors,
     )
     per_star = flagged.sum(axis=-1)
     detail = ", ".join(f"{j}: {int(per_star[j])}" for j in np.flatnonzero(per_star))
     logger.info(
         f"per-star clipping (sigma={precision.clip_sigma:g}, "
         f"window={precision.clip_window}): {int(flagged.sum())} comparison "
-        f"sample(s) interpolated; per star: {detail or 'none'}"
+        f"sample(s) left out of their frame's ensemble; per star: "
+        f"{detail or 'none'}"
     )
     out = fluxes.copy()
     out.fluxes = clipped
-    return out
+    return out, flagged
 
 
 def _precision_autodiff(
@@ -6564,9 +6618,12 @@ def _add_precision_args(ap: argparse.ArgumentParser) -> None:
         dest="clip_star_sigma",
         type=float,
         default=None,
-        help="Replace comparison-star samples more than this many sigma from a "
-        "running median of their check light curve (e.g. cosmic rays) by "
-        "interpolation, before differencing. Off by default; 5 is a sensible value.",
+        help="Leave comparison-star samples more than this many sigma from a "
+        "running median of their check light curve (e.g. cosmic rays) out of "
+        "that frame's comparison ensemble. Off by default; 5 is a sensible "
+        "value. On a cloudy night with only a few comparison stars it can "
+        "increase the light-curve scatter, because leaving one star out "
+        "changes that frame's ensemble a lot; compare with a run without it.",
     )
     ap.add_argument(
         "--clip_star_window",
