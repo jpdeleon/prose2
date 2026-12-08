@@ -289,7 +289,10 @@ and `--max_num_stars` must allow at least three. Each frame is registered by the
 first of these that succeeds:
 
 1. Twirl quad matching, which needs at least four alignment stars and five
-   detections in the frame.
+   detections in the frame. Up to 15 stars per catalog seed the search. The
+   fitted transform must match distinct stars within 2 science-frame pixels
+   across at least 40% of the smaller full catalog, with a minimum of five
+   matches (four when the smaller catalog has only four stars).
 2. Celestial WCS, when both the reference and the frame have one and the
    frame's stars agree with it (at least two within 2 px of reference stars).
    MuSCAT and MuSCAT2 calibration solves one WCS per band and writes it into
