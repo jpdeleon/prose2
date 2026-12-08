@@ -1,0 +1,119 @@
+"""Enclosed-energy PSF radii and adaptive star-cutout size."""
+
+import numpy as np
+import pytest
+from scipy.ndimage import gaussian_filter
+
+from prose.scripts import psf_extent as pe
+
+
+def _radius(size):
+    y, x = np.indices((size, size))
+    c = (size - 1) / 2
+    return np.hypot(x - c, y - c)
+
+
+def _gaussian_stamp(fwhm, size=35, sky=0.0):
+    sigma = fwhm / 2.3548
+    return np.exp(-0.5 * (_radius(size) / sigma) ** 2) + sky
+
+
+def _donut_stamp(r_out, size, seeing=4.0):
+    r = _radius(size)
+    ring = ((r <= r_out) & (r >= 0.4 * r_out)).astype(float)
+    return gaussian_filter(ring, seeing / 2.3548)
+
+
+# ------------------------------------------------- gaussian fallback
+
+
+def test_gaussian_extent_matches_analytic_fractions():
+    ext = pe.gaussian_extent(10.0)
+
+    assert ext.r90 == pytest.approx(9.11, abs=0.01)
+    assert ext.r99 == pytest.approx(12.89, abs=0.01)
+    assert ext.source == "gaussian"
+
+
+# ------------------------------------------------- measured radii
+
+
+@pytest.mark.parametrize("sky", [0.0, 0.3])
+def test_gaussian_stamp_radii_match_analytic(sky):
+    ext = pe.enclosed_energy_radii(_gaussian_stamp(5.0, sky=sky), fwhm=5.0)
+
+    assert ext.source == "epsf"
+    assert ext.r90 == pytest.approx(0.911 * 5.0, abs=0.75)
+    assert ext.r99 == pytest.approx(1.289 * 5.0, abs=0.75)
+
+
+def test_donut_r99_tracks_ring_not_gaussian_fwhm():
+    # Gaussian fit to this ring gives FWHM ~17 px (r99 ~22 px if Gaussian).
+    ext = pe.enclosed_energy_radii(_donut_stamp(10.0, 81), fwhm=17.0)
+
+    assert ext.source == "epsf"
+    assert 11.0 <= ext.r99 <= 14.5
+    assert ext.r90 < ext.r99
+
+
+@pytest.mark.parametrize(
+    "stamp",
+    [np.zeros((35, 35)), np.full((35, 35), np.nan), np.ones(10), None],
+)
+def test_unusable_stamp_falls_back_to_gaussian(stamp):
+    ext = pe.enclosed_energy_radii(stamp, fwhm=6.0)
+
+    assert ext == pe.gaussian_extent(6.0)
+
+
+def test_truncated_stamp_falls_back_to_gaussian():
+    # a donut that fills the stamp leaves no sky border to measure against
+    ext = pe.enclosed_energy_radii(_donut_stamp(20.0, 35), fwhm=30.0)
+
+    assert ext == pe.gaussian_extent(30.0)
+
+
+# ------------------------------------------------- cutout size
+
+
+@pytest.mark.parametrize(
+    "fwhm, expected",
+    [
+        (3.0, pe.MIN_CUTOUT_SIZE),
+        (6.0, pe.MIN_CUTOUT_SIZE),
+        (8.0, 41),
+        (17.0, 87),
+        (100.0, 201),
+    ],
+)
+def test_required_cutout_size(fwhm, expected):
+    assert pe.required_cutout_size(fwhm) == expected
+
+
+@pytest.mark.parametrize("fwhm", [3.0, 8.7, 12.2, 17.0, 33.3])
+def test_required_cutout_size_is_odd_and_covers_half_width(fwhm):
+    size = pe.required_cutout_size(fwhm)
+
+    assert size % 2 == 1
+    assert size // 2 >= min(pe.CUTOUT_HALF_FWHM * fwhm, pe.MAX_CUTOUT_SIZE // 2)
+
+
+@pytest.mark.parametrize("fwhm", [0.0, -1.0, np.nan, np.inf])
+def test_required_cutout_size_invalid_fwhm_keeps_default(fwhm):
+    assert pe.required_cutout_size(fwhm) == pe.MIN_CUTOUT_SIZE
+
+
+def test_neighbours_beyond_light_radius_do_not_inflate_r99():
+    stamp = _donut_stamp(20.0, 201)
+    stamp[100, 175:185] += 5.0  # neighbour ~80 px out, well past 2 FWHM
+    ext = pe.enclosed_energy_radii(stamp, fwhm=34.0)
+
+    assert ext.source == "epsf"
+    assert 20.0 <= ext.r99 <= 25.0
+
+
+@pytest.mark.parametrize("fwhm", [0.0, np.nan])
+def test_invalid_fwhm_with_stamp_falls_back(fwhm):
+    ext = pe.enclosed_energy_radii(_gaussian_stamp(5.0), fwhm=fwhm)
+
+    assert ext.source == "gaussian"

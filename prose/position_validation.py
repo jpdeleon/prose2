@@ -15,28 +15,36 @@ def _celestial_wcs(image):
 
 
 def _field_shift(reference, detections, tolerance, *, has_wcs):
-    """Vote on a translation with the brightest sources, independently of Twirl."""
-    # Bound the number of hypotheses for crowded fields. All detections are
-    # still available for the individual aperture checks.
-    ref = reference[:15]
-    det = detections[:15]
+    """Score translations against both full catalogs, independently of Twirl."""
+    ref, det = reference, detections
     if min(len(ref), len(det)) < 2:
         return None
+    ref_tree, det_tree = cKDTree(ref), cKDTree(det)
     offsets = (det[None, :, :] - ref[:, None, :]).reshape(-1, 2)
-    distances, ids = cKDTree(det).query(ref[None, :, :] + offsets[:, None, :])
-    _, reverse_ids = cKDTree(ref).query(det[None, :, :] - offsets[:, None, :])
-    mutual = np.take_along_axis(reverse_ids, ids, axis=1) == np.arange(len(ref))
-    matches = mutual & (distances <= tolerance)
-    support = matches.sum(axis=1)
+    support = np.empty(len(offsets), dtype=int)
+    errors = np.empty(len(offsets))
+    # Bound temporary query arrays while allowing a competing translation to
+    # be proposed by any star, regardless of its brightness rank.
+    batch_size = max(1, 8192 // max(len(ref), len(det)))
+    for start in range(0, len(offsets), batch_size):
+        batch = slice(start, start + batch_size)
+        shifts = offsets[batch, None, :]
+        distances, ids = det_tree.query(ref + shifts)
+        _, reverse_ids = ref_tree.query(det - shifts)
+        mutual = np.take_along_axis(reverse_ids, ids, axis=1) == np.arange(len(ref))
+        matches = mutual & (distances <= tolerance)
+        support[batch] = matches.sum(axis=1)
+        errors[batch] = np.where(matches, distances, 0).sum(axis=1)
     best = np.flatnonzero(support == support.max())
     if support[best[0]] < 2:
         return None
-    errors = np.where(matches, distances, 0).sum(axis=1) / support.clip(min=1)
     winner = best[np.argmin(errors[best])]
     if np.any(np.linalg.norm(offsets[best] - offsets[winner], axis=1) > 2 * tolerance):
         return None  # distinct translations explain the same number of stars
-    ok = matches[winner]
-    shift = np.median(det[ids[winner, ok]] - ref[ok], axis=0)
+    distances, ids = det_tree.query(ref + offsets[winner])
+    _, reverse_ids = ref_tree.query(det - offsets[winner])
+    ok = (reverse_ids[ids] == np.arange(len(ref))) & (distances <= tolerance)
+    shift = np.median(det[ids[ok]] - ref[ok], axis=0)
     # A displaced target/comparison pair can fit two unrelated stars exactly.
     # Require a third field star before moving outside the WCS match radius.
     if has_wcs and support[winner] < 3 and np.linalg.norm(shift) > tolerance:

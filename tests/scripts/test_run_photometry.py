@@ -881,12 +881,14 @@ def test_build_reference_target_index_override_bypasses_gaia(tmp_path, monkeypat
         rout=12.0,
         target_index_override=1,
     )
+    assert result["identification_method"] == "explicit_index"
     assert result["target_index"] == 1
     assert not called, "find_target_index should not have been called"
 
 
+@pytest.mark.parametrize("override", [2, "append"])
 def test_build_reference_target_override_appends_target_at_next_index(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, override
 ):
     """A manual ID immediately after detected sources denotes a forced target."""
     _patch_ref_seq(monkeypatch)
@@ -900,9 +902,10 @@ def test_build_reference_target_override_appends_target_at_next_index(
         aper_radii=np.array([3.0, 4.0, 5.0]),
         rin=8.0,
         rout=12.0,
-        target_index_override=2,
+        target_index_override=override,
     )
 
+    assert result["identification_method"] == "force_added_coordinate"
     assert result["target_index"] == 2
     assert len(result["ref"].sources) == 3
 
@@ -947,6 +950,7 @@ def test_build_reference_target_index_override_None_still_calls_find(
         rout=12.0,
         target_index_override=None,
     )
+    assert result["identification_method"] == "wcs_match"
     assert result["target_index"] == 1
 
 
@@ -1712,6 +1716,7 @@ def test_build_reference_target_pixel_override_uses_nearest_source(
         target_pixel_override=np.array([9.7, 10.2]),
     )
 
+    assert result["identification_method"] == "other_band_pixel"
     assert result["target_index"] == 1
     assert not called
 
@@ -1765,6 +1770,7 @@ def test_build_reference_uses_pixel_fallback_when_own_wcs_match_fails(
         target_pixel_fallback=np.array([9.7, 10.2]),  # near source 1
     )
 
+    assert result["identification_method"] == "other_band_pixel"
     assert result["target_index"] == 1
     assert not called
 
@@ -1906,6 +1912,7 @@ def test_run_band_remaps_target_index_from_reference_band(tmp_path, monkeypatch)
     reference = {
         "ref": FakeImage(),
         "target_index": 0,
+        "identification_method": "wcs_match",
         "aper_radii": np.array([3.0]),
         "rin": 8.0,
         "rout": 12.0,
@@ -1952,13 +1959,20 @@ def test_run_band_remaps_target_index_from_reference_band(tmp_path, monkeypatch)
             def __init__(self):
                 self.time = np.arange(4, dtype=float)
                 self.target = target_index
+                self.comparisons = np.array([0])
+                self.aperture = 0
+                self.apertures = np.array([[2.0], [4.0]])
+                self.flux = np.ones(4)
+                self.error = np.full(4, 0.01)
 
         return FakeDiff()
 
     monkeypatch.setattr(rp, "photometry_sequence", mock_photometry_sequence)
     monkeypatch.setattr(rp, "differential_photometry", mock_diff)
 
+    outcome = {}
     result = rp.run_band(
+        outcome=outcome,
         band="gp",
         files=[str(_write_minimal_fits(tmp_path, "science.fits"))],
         ref_file=str(_write_minimal_fits(tmp_path, "reference.fits")),
@@ -1966,6 +1980,13 @@ def test_run_band_remaps_target_index_from_reference_band(tmp_path, monkeypatch)
         ref_source_positions=ref_band_positions,
     )
 
+    assert outcome == dict(
+        identification_method="shared_reference_wcs_match",
+        target_index=1,
+        comparison_stars=[0],
+        aperture_index=0,
+        aperture_radius_px=3.0,
+    )
     assert result is not None
     assert captured["sequence_target_index"] == 1
     assert captured["diff_target_index"] == 1
@@ -3405,22 +3426,29 @@ def test_persistent_reference_sources_rejects_transient_with_telescope_drift():
     assert diagnostics["kept"] == 5
 
 
-def test_persistent_reference_sources_protects_explicit_target_index():
+def test_quality_selection_restores_and_maps_explicit_target_label(monkeypatch):
     stars = np.array(
         [[10.0, 10.0], [30.0, 12.0], [15.0, 35.0], [42.0, 38.0], [55.0, 20.0]]
     )
     tier2 = [
         rp.FramePixelQuality(
             path=Path("anchor.fits"),
-            source_coords=np.vstack([stars, [100.0, 100.0]]),
+            source_coords=np.vstack([stars, [85.0, 80.0], [100.0, 100.0]]),
         ),
         rp.FramePixelQuality(path=Path("f1.fits"), source_coords=stars + [2.0, 1.0]),
         rp.FramePixelQuality(path=Path("f2.fits"), source_coords=stars + [-1.0, 2.0]),
     ]
 
-    keep, _ = rp.persistent_reference_sources(tier2, 0, protected_source_index=5)
+    monkeypatch.setattr(rp, "pixel_validate_candidates", lambda *args: tier2)
+    files = [candidate.path for candidate in tier2]
+    options = dict(instrument="muscat2", top_k=3, target_coord=None)
+    _, original = rp.select_reference_frame(files, **options)
+    assert original["persistent_source_indices"] == [0, 1, 2, 3, 4]
 
-    assert keep == [0, 1, 2, 3, 4, 5]
+    _, rerun = rp.select_reference_frame(files, protected_source_index=6, **options)
+    kept = rerun["persistent_source_indices"]
+    assert kept == [0, 1, 2, 3, 4, 6]
+    assert rp.map_tid_to_kept(6, kept, rerun["persistence"]["detected"], False) == 5
 
 
 def test_select_source_indices_filters_and_renumbers_sources():

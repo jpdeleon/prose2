@@ -255,6 +255,150 @@ def test_clip_star_outliers_replaces_a_comparison_spike_only():
     )  # input intact
 
 
+def _cloudy_cube(seed=11):
+    """(aperture, star, time) cube with deep transparency dips in alternate
+    frames 150-249 and comparison spikes in two of the dipped frames (#107)."""
+    flux, _ = _cube(seed=seed)
+    transparency = np.ones(N)
+    transparency[150:250:2] = 0.5
+    cloudy = flux * transparency
+    spiked = cloudy.copy()
+    spiked[:, 4, [180, 200]] *= 1.05
+    return cloudy, spiked
+
+
+def test_clip_replacement_follows_transparency_not_neighbouring_frames():
+    cloudy, spiked = _cloudy_cube()
+    stars = np.ones(N_STARS, dtype=bool)
+    stars[TARGET] = False
+    out, flagged = pr.clip_star_outliers(spiked, stars, sigma=5)
+    assert flagged[4, 180] and flagged[4, 200]
+    # the replacement is the star's flux at that frame's transparency (0.5),
+    # not a straight line between its clear-sky neighbours
+    np.testing.assert_allclose(
+        out[:, 4, [180, 200]], cloudy[:, 4, [180, 200]], rtol=0.01
+    )
+
+
+def test_clip_preserves_noisy_cloud_frames_against_unclipped_baseline():
+    flux, errors = _cube(seed=67)
+    # Constant absolute sky noise becomes 20x larger in relative units.
+    cloud = slice(145, 175)
+    flux[:, :, cloud] -= (
+        0.95
+        * np.linspace(20000, 6000, N_STARS)[None, :, None]
+        * (1 + 0.03 * np.sin(np.linspace(0, 4, N))[cloud])
+    )
+    stars = np.arange(N_STARS) != TARGET
+    expected, _ = diff(flux[1], stars.astype(float))
+    damaged = flux.copy()
+    damaged[:, 3, 160] += 50 * errors[:, 3, 160]
+    clipped, replaced = pr.clip_star_outliers(damaged, stars, sigma=5, errors=errors)
+    assert replaced[3, 160]
+    assert replaced[:, cloud].sum() == 1
+    actual, _ = diff(clipped[1], stars.astype(float))
+    keep = np.arange(N)[cloud] != 160
+    np.testing.assert_allclose(
+        actual[0, TARGET, cloud][keep], expected[0, TARGET, cloud][keep], rtol=1e-4
+    )
+
+
+def test_clip_replacement_keeps_cloudy_frames_of_the_light_curve():
+    cloudy, spiked = _cloudy_cube()
+    stars = np.ones(N_STARS, dtype=bool)
+    stars[TARGET] = False
+    out, _ = pr.clip_star_outliers(spiked, stars, sigma=5)
+    weights = stars.astype(float)
+    lc, _ = diff(out[1], weights)  # 2-D input comes back as (1, star, time)
+    reference, _ = diff(cloudy[1], weights)
+    np.testing.assert_allclose(
+        lc[0, TARGET, [180, 200]], reference[0, TARGET, [180, 200]], rtol=5e-3
+    )
+
+
+def test_clip_replacement_falls_back_when_every_star_is_flagged_in_a_frame():
+    flux, _ = _cube(seed=3)
+    stars = np.ones(N_STARS, dtype=bool)
+    stars[TARGET] = False
+    flagged = np.zeros(flux.shape[1:], dtype=bool)
+    flagged[stars, 120] = True
+    out = pr._interpolate_flagged(flux, flagged, stars)
+    assert np.all(np.isfinite(out))
+    expected = 0.5 * (flux[:, stars, 119] + flux[:, stars, 121])
+    np.testing.assert_allclose(out[:, stars, 120], expected)
+
+
+def _weights(seed=5):
+    rng = np.random.default_rng(seed)
+    w = rng.uniform(0.5, 2.0, (N_APER, N_STARS))
+    w[:, TARGET] = 0.0
+    return w
+
+
+def test_ensemble_diff_without_exclusions_is_prose_diff():
+    flux, errors = _cube(seed=2)
+    w = _weights()
+    expected, expected_err = diff(flux, w, errors)
+
+    for excluded in (None, np.zeros(flux.shape[1:], dtype=bool)):
+        actual, actual_err = pr.ensemble_diff(flux, w, errors, excluded)
+        np.testing.assert_allclose(actual, expected, rtol=1e-12)
+        np.testing.assert_allclose(actual_err, expected_err, rtol=1e-12)
+
+
+def test_excluded_sample_leaves_only_its_own_frame_ensemble():
+    cloudy, spiked = _cloudy_cube()
+    w = _weights()
+    excluded = np.zeros(spiked.shape[1:], dtype=bool)
+    excluded[4, [180, 200]] = True
+    errors = np.sqrt(np.abs(spiked))
+
+    lc, err = pr.ensemble_diff(spiked, w, errors, excluded)
+
+    # in the excluded frames the target sees the ensemble without star 4
+    without_4 = w.copy()
+    without_4[:, 4] = 0.0
+    ref, ref_err = diff(spiked, without_4, errors)
+    frames = [180, 200]
+    np.testing.assert_allclose(
+        lc[:, TARGET, frames], ref[:, TARGET, frames], rtol=1e-12
+    )
+    np.testing.assert_allclose(
+        err[:, TARGET, frames], ref_err[:, TARGET, frames], rtol=1e-12
+    )
+    # elsewhere star 4 still counts, at the level it has on a clean night:
+    # its spikes neither bias its normalization nor leave a step behind
+    clean, _ = diff(cloudy, w)
+    others = np.setdiff1d(np.arange(N), frames)
+    np.testing.assert_allclose(
+        lc[:, TARGET, others], clean[:, TARGET, others], rtol=1e-5
+    )
+
+
+def test_frame_with_every_comparison_excluded_keeps_the_full_ensemble():
+    flux, errors = _cube(seed=3)
+    w = _weights()
+    excluded = np.zeros(flux.shape[1:], dtype=bool)
+    excluded[1:, 120] = True  # every comparison of the target
+
+    lc, err = pr.ensemble_diff(flux, w, errors, excluded)
+
+    full, full_err = diff(flux, w, errors)
+    assert np.all(np.isfinite(lc[:, TARGET])) and np.all(np.isfinite(err[:, TARGET]))
+    np.testing.assert_allclose(lc[:, TARGET, 120], full[:, TARGET, 120], rtol=1e-3)
+
+
+def test_ensemble_diff_accepts_one_aperture():
+    flux, errors = _cube(seed=2)
+    w = _weights()[1]
+    expected, expected_err = diff(flux[1], w, errors[1])
+
+    actual, actual_err = pr.ensemble_diff(flux[1], w, errors[1])
+
+    np.testing.assert_allclose(actual, expected, rtol=1e-12)
+    np.testing.assert_allclose(actual_err, expected_err, rtol=1e-12)
+
+
 def test_clip_star_outliers_needs_several_stars():
     flux, _ = _cube()
     stars = np.zeros(N_STARS, dtype=bool)
@@ -355,8 +499,36 @@ def test_star_clipping_reaches_the_light_curve_and_the_datacube(caplog):
     with caplog.at_level(logging.INFO):
         d = rp.differential_photometry(f, TARGET, precision=opts, keep_datacube=True)
     assert "per-star clipping" in caplog.text and "2: 1" in caplog.text
-    cube = d.metadata["flux_datacube"]["fluxes"]
-    assert cube[:, 2, 150] == pytest.approx(f.fluxes[:, 2, 150] / 1.05, rel=0.01)
+    raw = d.metadata["flux_datacube"]
+    cube = raw["fluxes"]
+    # the cube keeps the measured sample, and marks it clipped
+    np.testing.assert_array_equal(cube[:, 2, 150], f.fluxes[:, 2, 150])
+    assert raw["clipped"].shape == cube.shape[1:]
+    assert raw["clipped"][2, 150] and raw["clipped"].sum() == 1
+
+
+def test_clipped_sample_is_left_out_of_its_frame_ensemble():
+    f = _fluxes(seed=3)
+    spiked = _fluxes(seed=3)
+    spiked.fluxes[:, 2, 150] *= 1.05
+    opts = pr.PrecisionOptions(ensemble="bright", min_flux_fraction=0.0, clip_sigma=5)
+
+    d = rp.differential_photometry(spiked, TARGET, precision=opts)
+
+    # the frame's ensemble without star 2, from the measured fluxes
+    w = d.weights.copy()
+    w[:, 2] = 0.0
+    expected, _ = diff(spiked.fluxes, w, spiked.errors)
+    assert d.flux[150] == pytest.approx(expected[d.aperture, TARGET, 150], rel=1e-12)
+    # every other frame matches a run on the unspiked night
+    clean = rp.differential_photometry(f, TARGET, precision=opts)
+    others = np.arange(N) != 150
+    np.testing.assert_allclose(d.flux[others], clean.flux[others], rtol=1e-4)
+
+
+def test_datacube_marks_nothing_clipped_without_clipping():
+    d = rp.differential_photometry(_fluxes(seed=3), TARGET, keep_datacube=True)
+    assert not d.metadata["flux_datacube"]["clipped"].any()
 
 
 # ------------------------------------------------------- run_photometry CLI
@@ -473,3 +645,31 @@ def test_datacube_default_rebuild_matches_precision_runs(opts):
     flux, err = dc.default_lightcurve(cube)
     np.testing.assert_allclose(flux, d.flux, rtol=2e-6)
     np.testing.assert_allclose(err, d.error, rtol=2e-5)
+
+
+def test_clipped_aperture_without_ratio_uses_raw_flux():
+    flux = np.full((2, 5, 31), 100.0)
+    flux[0, 1, 15] = 200
+    flux[1, 1] = 0
+    flux[1, 1, 15] = 17
+    clipped, replaced = pr.clip_star_outliers(
+        flux, [False, True, True, True, True], 5, 9
+    )
+    assert replaced[1, 15]
+    np.testing.assert_array_equal(clipped[:, 1, 15], [100, 0])
+
+
+def test_clipped_sample_survives_position_cut_at_same_timestamp():
+    obs = _fluxes(seed=3)
+    obs.time[150] = obs.time[149]
+    obs.fluxes[:, 2, 150] *= 1.05
+    verified = np.ones((N, N_STARS), dtype=bool)
+    verified[149, 1] = False
+    result = rp.differential_photometry(
+        obs, TARGET, cids=[1, 2, 3], precision=pr.PrecisionOptions(clip_sigma=5),
+        position_valid=verified, keep_datacube=True,
+    )
+    raw = result.metadata["flux_datacube"]
+    np.testing.assert_array_equal(raw["time"], obs.time[verified[:, 1]])
+    assert raw["clipped"][2, 149]
+    np.testing.assert_array_equal(raw["fluxes"][:, 2, 149], obs.fluxes[:, 2, 150])

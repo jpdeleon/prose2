@@ -191,3 +191,48 @@ def test_rejected_explicit_comparison_preserves_otherwise_verified_exposures():
     target, comparison = vals[0, :2]
     expected = (target / target.mean()) / (comparison / comparison.mean())
     np.testing.assert_allclose(result.flux, expected)
+
+
+@pytest.mark.parametrize("faint_copy", [True, False])
+@pytest.mark.parametrize("swap_catalogs", [True, False])
+def test_competing_translation_anywhere_in_catalogs(faint_copy, swap_catalogs):
+    coords = np.array([[20, 20], [65, 32], [38, 50]])
+    first, second = coords + [2, 15], coords + [40, 42]
+    other = np.random.default_rng(51).uniform(0, 128, (12, 2))
+    detections = [first, other, second] if faint_copy else [first, second, other]
+    reference, observed = coords, np.vstack(detections)
+    if swap_catalogs:
+        reference, observed = observed, reference
+    science = image_with(observed)
+    MatchExposureSources(image_with(reference)).run(science)
+    science.sources = reference + ([-2, -15] if swap_catalogs else [2, 15])
+    assert not verified_positions(science).any()
+
+
+@pytest.mark.parametrize("method", ["none", "linear"])
+def test_position_cuts_preserve_duplicate_time_frame_identity(method):
+    vals = np.random.default_rng(17).normal([1000, 2000, 3000], 2, (40, 3)).T[None, ...]
+    vals[:, 2] = np.nan  # This rejected comparison must not cut any epochs.
+    time = np.arange(40.0)
+    time[10] = time[9]
+    obs = Fluxes(target=0, fluxes=vals, time=time, errors=np.sqrt(vals))
+    flags = np.ones((40, 3), dtype=bool)
+    flags[10, 1] = False
+    flags[:30, 2] = False
+    result = rp.differential_photometry(
+        obs,
+        0,
+        cids=[1, 2],
+        position_valid=flags,
+        keep_datacube=True,
+        nan_imputation_method=method,
+    )
+    expected = flags[:, 1]
+    np.testing.assert_array_equal(result.comparisons, [1])
+    np.testing.assert_array_equal(result.time, time[expected])
+    raw = result.metadata["flux_datacube"]
+    np.testing.assert_array_equal(raw["fluxes"][:, :2], vals[:, :2, expected])
+    cube = datacube.band_cube_from_reduction("g", result, result.time, [3], "pix", 0)
+    np.testing.assert_allclose(
+        datacube.default_lightcurve(cube)[0], result.flux, rtol=1e-6
+    )
