@@ -330,3 +330,85 @@ def test_single_aperture_grid_does_not_warn():
 )
 def test_missing_aperture_grid_does_not_warn(diff):
     assert rp._warn_if_edge_aperture("rp", diff) is False
+
+
+@pytest.mark.parametrize(
+    "late_width, expected",
+    [(12.0, "10/40 (25.0%)"), (5.0, None), (10.0, None)],
+)
+def test_science_psf_warning_uses_ring_margin_and_valid_frames(
+    late_width, expected, caplog
+):
+    widths = [4.0] * 30 + [late_width] * 10 + [np.nan, np.inf, 0, -1]
+    rp._warn_if_science_psf_reaches_annulus("gp", widths, ref_fwhm=4, r99=8, rin=20)
+    if expected is None:
+        assert not caplog.records
+    else:
+        assert len(caplog.records) == 1
+        message = caplog.records[0].getMessage()
+        for detail in [
+            "[gp]",
+            expected,
+            "3.00x",
+            "2.50",
+            "--aper_radii",
+            "--annulus",
+            "--refid",
+        ]:
+            assert detail in message
+
+
+def test_science_psf_warning_ignores_a_single_outlier(caplog):
+    rp._warn_if_science_psf_reaches_annulus("rp", [4] * 39 + [20], 4, 8, 20)
+    assert not caplog.records
+
+
+@pytest.mark.parametrize(
+    "widths,ref,r99",
+    [(None, 4, 8), ([np.nan, 0], 4, 8), ([12], 0, 8), ([12], 4, np.nan)],
+)
+def test_science_psf_warning_skips_unusable_measurements(widths, ref, r99, caplog):
+    rp._warn_if_science_psf_reaches_annulus("rp", widths, ref, r99, 20)
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("auto", [True, False])
+def test_run_band_psf_diagnostic_preserves_light_curve_and_geometry(
+    monkeypatch, caplog, auto
+):
+    from prose import Fluxes
+
+    widths = np.repeat([4.0, 12.0], [30, 10])
+    values = np.ones((1, 2, 40))
+    fluxes = Fluxes(
+        fluxes=values, errors=values * 0.01, time=np.arange(40.0), data={"fwhm": widths}
+    )
+    reference = dict(
+        ref=SimpleNamespace(
+            fwhm=4.0, sources=[0, 1], telescope=SimpleNamespace(jd_scale="jd")
+        ),
+        target_index=0,
+        aper_radii=np.array([6.0]),
+        rin=20.0,
+        rout=32.0,
+        scale=False,
+        psf_extent=_extent(6, 8) if auto else None,
+    )
+    phot = SimpleNamespace(
+        data=[SimpleNamespace(fluxes=fluxes)], run=lambda files: None
+    )
+    monkeypatch.setattr(rp, "build_reference", lambda *a, **k: reference)
+    monkeypatch.setattr(rp, "photometry_sequence", lambda *a, **k: phot)
+    monkeypatch.setattr(
+        rp, "_screen_saturation_over_time", lambda *a: (None, [1], [], 0.0)
+    )
+
+    result = rp.run_band("gp", ["science.fits"], "ref.fits", None)
+    messages = [m for m in caplog.messages if "science PSF" in m]
+    assert len(messages) == int(auto)
+    if auto:
+        assert "10/40 (25.0%)" in messages[0]
+    np.testing.assert_array_equal(result["diff"].time, fluxes.time)
+    np.testing.assert_allclose(result["diff"].flux, 1.0)
+    np.testing.assert_array_equal(result["aper_radii"], [6.0])
+    assert (result["rin"], result["rout"]) == (20.0, 32.0)
