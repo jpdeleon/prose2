@@ -970,9 +970,11 @@ nights. Two suites exercise the whole pipeline:
   checks `band_outcomes.json` and each band's CSV: column layout, one row per
   exposure, `GJD_UTC` at the exposure midpoints, `BJD_TDB` equal to an astropy
   computation, airmass and transit depth. A rerun without `--overwrite` must
-  not overwrite anything. A strict `xfail` records that the BJD conversion
-  currently fails for a camera with no `SITE` keyword and no known
-  instrument site.
+  not overwrite anything. `tests/test_bjd_without_site.py` covers a camera
+  with no `SITE` keyword and no known instrument site. Its BJD_TDB is
+  corrected at the geocentre, which is at most ~21 ms from the
+  observatory's correction, and the run logs a warning; with
+  `--use_barycorrpy`, which needs the site, it stops with a clear error.
 - **Real nights** (`tests/test_realdata_muscat_db.py`, markers `realdata`
   and `slow`, host only). Runs `run_photometry` on the BANZAI-reduced `auto`
   datasets of `benchmarks/datasets.yaml` and checks each band's CSV against

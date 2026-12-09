@@ -4,7 +4,8 @@ The other simulated suites call ``run_band`` directly. This one drives
 ``main()`` the way a user does: it scans a directory of mixed-filter frames,
 reduces each band against its own reference, converts times to BJD_TDB and
 writes the per-band CSVs and ``band_outcomes.json``. The checks are against
-the injected truth, not against the pipeline's own intermediates.
+the injected truth, not against the pipeline's own intermediates. BJD_TDB for
+a camera without a ``SITE`` keyword is covered in ``test_bjd_without_site.py``.
 """
 
 from __future__ import annotations
@@ -128,19 +129,3 @@ def test_rerun_refuses_to_overwrite_products(cli_run):
         assert rp.main(argv) == 1
     after = {p.name: p.stat().st_mtime_ns for p in results.glob("*.csv")}
     assert after == before
-
-
-@pytest.mark.xfail(
-    strict=True,
-    raises=ValueError,
-    reason="compute_bjd_tdb logs 'BJD correction without site location' and "
-    "then fails: astropy needs a location for the barycentric correction",
-)
-def test_bjd_without_a_site_keyword_or_known_instrument(tmp_path):
-    night = simulate_night(NightSpec(seed=61, n_frames=3), tmp_path)
-
-    class Diff:
-        time = night.midpoint_jd
-
-    bjd = rp.compute_bjd_tdb(Diff(), {}, night.target_coord, False, "unknown")
-    assert np.all(np.abs(bjd - night.midpoint_jd) * 1440 < rp.MAX_TIME_OFFSET_MIN)
