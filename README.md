@@ -882,10 +882,10 @@ Results:
 | V1298 Tau MuSCAT3 (defocused), 4 bands × 40 frames | | no target frame dropped, no comparison sample left out |
 | TOI-5012 MuSCAT4, 4 bands × 40 frames | | no target frame dropped, no comparison sample left out; 2 samples flagged, both real single-pixel hits (6,800 and 8,700 e⁻) on stars outside the ensemble |
 
-On the real nights the light-curve scatter stays within the pipeline's own
-run-to-run variation (0.68 and 0.74 ppt in two identical runs of V1298 Tau
-`rp`). Filling the two TOI-5012 hits changed the `Na_D` ensemble selection
-(1.19 to 1.22 ppt).
+On V1298 Tau the light curves are identical in `rp` and `ip` and differ by at
+most 2.5e-5 in `gp` and `zs` (filling the flagged samples shifts the comparison
+weights slightly); the scatter is unchanged. Filling the two TOI-5012 hits
+changed the `Na_D` ensemble selection (1.19 to 1.22 ppt).
 
 Limits:
 
