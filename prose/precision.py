@@ -21,7 +21,7 @@ This module adds the alternatives used by ``run_photometry``:
   curve, and :func:`ensemble_diff` leaves each flagged sample out of its own
   frame's comparison ensemble (#107).
 * :func:`noise_budget` splits the expected target noise into photon, sky,
-  read and comparison terms next to the achieved scatter.
+  read, scintillation and comparison terms next to the achieved scatter.
 
 Every array is ``(star, time)`` or ``(aperture, star, time)`` as in
 :class:`prose.fluxes.Fluxes`. Inputs are never modified.
@@ -50,10 +50,12 @@ MIN_STARS_FOR_DISAGREEMENT = 3
 
 @dataclass(frozen=True)
 class PrecisionOptions:
-    """Comparison-ensemble, aperture-criterion and star-clipping options.
+    """Comparison-ensemble, aperture-criterion, star-clipping and error options.
 
     The defaults reproduce prose's own behaviour (``greedy`` + ``target``,
-    no star clipping).
+    no star clipping, no scintillation term). ``scintillation`` is the
+    coefficient C_Y of :func:`prose.scintillation.scintillation_sigma`;
+    ``None`` leaves scintillation out of the per-star errors.
     """
 
     ensemble: str = "greedy"
@@ -62,6 +64,7 @@ class PrecisionOptions:
     disagree_factor: float = DEFAULT_DISAGREE_FACTOR
     clip_sigma: float | None = None
     clip_window: int = DEFAULT_CLIP_WINDOW
+    scintillation: float | None = None
 
     def __post_init__(self):
         if self.ensemble not in ENSEMBLES:
@@ -80,6 +83,10 @@ class PrecisionOptions:
             raise ValueError("clip_sigma must be positive")
         if self.clip_window < 3:
             raise ValueError("clip_window must be at least 3 frames")
+        if self.scintillation is not None and (
+            not np.isfinite(self.scintillation) or self.scintillation <= 0
+        ):
+            raise ValueError("scintillation coefficient must be positive and finite")
 
     @property
     def is_default(self) -> bool:
@@ -525,6 +532,7 @@ def noise_budget(
     read_noise: float,
     diff_flux: np.ndarray,
     diff_error: np.ndarray,
+    scintillation: float = 0.0,
 ) -> dict[str, float]:
     """Expected per-point target noise by term, next to the achieved scatter.
 
@@ -532,7 +540,9 @@ def noise_budget(
     aperture and annulus areas (pixels) follow the error model of
     :class:`prose.blocks.utils.GetFluxes`. ``comparison`` is what the
     pipeline's own error (median ``diff_error``) adds on top of the target
-    terms. Every value is in parts per thousand; ``ratio`` is achieved
+    terms. ``scintillation`` is the relative scintillation scatter added to
+    the per-star errors (0 when the term is off). Every value is in parts
+    per thousand; ``ratio`` is achieved
     point-to-point scatter over the expected total.
     """
     flux = max(float(raw_flux), np.finfo(float).tiny)
@@ -541,7 +551,8 @@ def noise_budget(
     sky_var = area * max(sky, 0.0) / gain
     sky_var += area**2 * (np.pi / 2) * (max(sky, 0.0) / gain + rn2) / sky_area
     read_var = area * rn2
-    target_var = (photon_var + sky_var + read_var) / flux**2
+    scint_var = float(scintillation) ** 2
+    target_var = (photon_var + sky_var + read_var) / flux**2 + scint_var
     total = float(np.nanmedian(diff_error))
     comp = np.sqrt(max(total**2 - target_var, 0.0))
     achieved_ptp = float(ptp_scatter(diff_flux))
@@ -550,6 +561,7 @@ def noise_budget(
         "photon_ppt": ppt * np.sqrt(photon_var) / flux,
         "sky_ppt": ppt * np.sqrt(sky_var) / flux,
         "read_ppt": ppt * np.sqrt(read_var) / flux,
+        "scintillation_ppt": ppt * np.sqrt(scint_var),
         "comparison_ppt": ppt * comp,
         "expected_ppt": ppt * total,
         "achieved_std_ppt": ppt * float(np.nanstd(diff_flux)),
