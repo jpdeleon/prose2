@@ -512,7 +512,11 @@ only when both the aperture radii and sky annulus radii are automatic.
   catches a WCS copied from another frame of a drifting night (MuSCAT2 writes
   one astrometry.net solution into every frame), BANZAI's approximate
   `WCSERR != 0` solutions, and frames with no WCS at all. When the check
-  fails, the frame is solved against Gaia from the detections alone: every
+  fails but at least six stars match, prose first fits an affine TAN solution
+  to mutual nearest neighbours. This corrects unequal axis scales and shear.
+  At least four additional stars must independently match within 3 px, and
+  the solution must pass the original whole-frame check. Otherwise the
+  frame is solved against Gaia from the detections alone: every
   pair of bright detections is matched with every Gaia pair of the same
   length (the pixel scale is known), in both parities, and the solution must
   match at least four stars and pass the same check. Equally supported

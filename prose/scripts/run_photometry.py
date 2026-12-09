@@ -8267,7 +8267,8 @@ def _reduce(args, records, t0, explicit_bands):
                         f"({target_pos[0]:.1f}, {target_pos[1]:.1f}) is "
                         f"{distance:.1f} px from previous inferred target position "
                         f"({inferred_pixel[0]:.1f}, {inferred_pixel[1]:.1f}); "
-                        "excluding it from no-WCS inference"
+                        "keeping this band's WCS match and excluding its detector "
+                        "coordinates from no-WCS inference"
                     )
                 else:
                     inferred_target_positions.append(target_pos)

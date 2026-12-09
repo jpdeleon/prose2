@@ -155,7 +155,8 @@ def _query(center: SkyCoord, radius_arcmin: float, query: Callable) -> pd.DataFr
             prefer=service,
         )
         service = getattr(table, "meta", {}).get("gaia_service", service)
-        page = table.to_pandas()
+        # The ESA TAP service returns SOURCE_ID even when ADQL asks for source_id.
+        page = table.to_pandas().rename(columns={"SOURCE_ID": "source_id"})
         pages.append(page)
         if len(page) < CONE_PAGE_ROWS:
             break
