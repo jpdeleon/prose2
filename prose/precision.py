@@ -16,11 +16,12 @@ This module adds the alternatives used by ``run_photometry``:
   ensemble and the aperture from a predicted target scatter. The prediction
   uses the target's error model and the comparison stars' empirical noise,
   measured on their check light curves, and never the target's own scatter.
-* :func:`clip_star_outliers` replaces single-star spikes (e.g. cosmic rays)
-  in comparison stars, found against a running median of each star's check
-  light curve, by interpolation in time.
+* :func:`clip_star_outliers` flags single-star spikes (e.g. cosmic rays) in
+  comparison stars against a running median of each star's check light
+  curve, and :func:`ensemble_diff` leaves each flagged sample out of its own
+  frame's comparison ensemble (#107).
 * :func:`noise_budget` splits the expected target noise into photon, sky,
-  read and comparison terms next to the achieved scatter.
+  read, scintillation and comparison terms next to the achieved scatter.
 
 Every array is ``(star, time)`` or ``(aperture, star, time)`` as in
 :class:`prose.fluxes.Fluxes`. Inputs are never modified.
@@ -34,7 +35,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.ndimage import median_filter
 
-from prose.fluxes import MAD_TO_SIGMA, diff, weights as broeg_weights
+from prose.fluxes import MAD_TO_SIGMA, _sum_other, diff, weights as broeg_weights
 
 ENSEMBLES = ("greedy", "bright")
 CRITERIA = ("target", "check")
@@ -49,10 +50,12 @@ MIN_STARS_FOR_DISAGREEMENT = 3
 
 @dataclass(frozen=True)
 class PrecisionOptions:
-    """Comparison-ensemble, aperture-criterion and star-clipping options.
+    """Comparison-ensemble, aperture-criterion, star-clipping and error options.
 
     The defaults reproduce prose's own behaviour (``greedy`` + ``target``,
-    no star clipping).
+    no star clipping, no scintillation term). ``scintillation`` is the
+    coefficient C_Y of :func:`prose.scintillation.scintillation_sigma`;
+    ``None`` leaves scintillation out of the per-star errors.
     """
 
     ensemble: str = "greedy"
@@ -61,6 +64,7 @@ class PrecisionOptions:
     disagree_factor: float = DEFAULT_DISAGREE_FACTOR
     clip_sigma: float | None = None
     clip_window: int = DEFAULT_CLIP_WINDOW
+    scintillation: float | None = None
 
     def __post_init__(self):
         if self.ensemble not in ENSEMBLES:
@@ -79,6 +83,10 @@ class PrecisionOptions:
             raise ValueError("clip_sigma must be positive")
         if self.clip_window < 3:
             raise ValueError("clip_window must be at least 3 frames")
+        if self.scintillation is not None and (
+            not np.isfinite(self.scintillation) or self.scintillation <= 0
+        ):
+            raise ValueError("scintillation coefficient must be positive and finite")
 
     @property
     def is_default(self) -> bool:
@@ -292,18 +300,24 @@ def clip_star_outliers(
     stars: np.ndarray,
     sigma: float,
     window: int = DEFAULT_CLIP_WINDOW,
+    errors: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Replace outliers in the check light curves of ``stars`` by interpolation.
+    """Flag outliers in the check light curves of ``stars``.
 
     For every aperture each star is normalized and divided by the median of
     the normalized ``stars`` (robust to a spike in any one of them). A sample
     is an outlier when it lies more than ``sigma`` MAD-sigmas from a running
-    median of ``window`` frames in any aperture; it is then replaced, in all
-    apertures, by linear interpolation in frame order between the star's
-    unflagged samples. Stars not in ``stars`` (e.g. the target) are untouched.
+    median of ``window`` frames in any aperture. Each frame's comparison
+    residuals and optional flux ``errors`` raise the noise floor on noisy
+    exposures. Stars not in ``stars`` (e.g. the target) are never flagged.
 
-    Returns the new ``(aperture, star, time)`` fluxes and the ``(star, time)``
-    boolean mask of replaced samples.
+    Returns ``(aperture, star, time)`` fluxes with flagged samples filled by
+    :func:`_interpolate_flagged`, which follows the frame's transparency, and
+    the ``(star, time)`` boolean mask of flagged samples. The filled fluxes
+    are for choosing an ensemble and aperture; the light curve itself should
+    come from :func:`ensemble_diff` on the measured fluxes with that mask. A
+    star flagged in every frame cannot be filled, so it is left unchanged and
+    absent from the mask.
     """
     cube = np.asarray(fluxes, dtype=float)
     stars = np.asarray(stars, dtype=bool)
@@ -311,39 +325,172 @@ def clip_star_outliers(
     if np.count_nonzero(stars) < MIN_STARS_FOR_DISAGREEMENT:
         return cube.copy(), flagged
     for k in range(cube.shape[0]):
-        flagged |= _flag_aperture(cube[k], stars, sigma, window)
-    return _interpolate_flagged(cube, flagged), flagged
+        flagged |= _flag_aperture(
+            cube[k], stars, sigma, window, None if errors is None else errors[k]
+        )
+    # A wholly flagged star has no measurements from which to interpolate.
+    clipped = _interpolate_flagged(cube, flagged, stars)
+    flagged[flagged.all(axis=-1)] = False
+    return clipped, flagged
 
 
-def _flag_aperture(fluxes, stars, sigma, window) -> np.ndarray:
+def _flag_aperture(fluxes, stars, sigma, window, errors=None) -> np.ndarray:
     with np.errstate(divide="ignore", invalid="ignore"):
-        norm = fluxes / np.nanmedian(fluxes, axis=-1, keepdims=True)
-        check = norm / np.nanmedian(norm[stars], axis=0)
+        scale = np.nanmedian(fluxes, axis=-1, keepdims=True)
+        norm = fluxes / scale
+        level = np.nanmedian(norm[stars], axis=0)
+        check = norm / level
     residual = check - median_filter(check, size=(1, window), mode="nearest")
     # The MAD of a running-median residual underestimates its spread (the
     # residual is exactly 0 whenever a sample is its window's median), so the
     # point noise comes from first differences and is widened by the noise of
     # the window median itself, variance ~ pi / (2 * window).
     scatter = ptp_scatter(check)[:, None] * np.sqrt(1 + np.pi / (2 * window))
+    # Cloudy frames amplify photon and sky noise in the normalized curve.
+    # Account for each measurement's uncertainty, then estimate any
+    # additional frame-wide scatter from the comparison stars alone.
+    if errors is not None:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            error_floor = np.asarray(errors) / np.abs(scale * level)
+        scatter = np.maximum(
+            scatter, np.where(np.isfinite(error_floor), error_floor, 0.0)
+        )
+    with np.errstate(divide="ignore", invalid="ignore"):
+        standardized = np.abs(residual[stars]) / scatter[stars]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        frame_scale = 1.4826 * np.nanmedian(
+            np.where(np.isfinite(standardized), standardized, np.nan), axis=0
+        )
+    scatter = scatter * np.fmax(1.0, frame_scale)
     with np.errstate(invalid="ignore"):
         out = np.abs(residual) > sigma * scatter
     out[~stars] = False
     return out
 
 
-def _interpolate_flagged(cube: np.ndarray, flagged: np.ndarray) -> np.ndarray:
+def _ensemble_level(fluxes: np.ndarray, flagged: np.ndarray, stars: np.ndarray):
+    """Per-frame median of the normalized unflagged ``stars`` (NaN where every
+    one of them is flagged) and each star's normalization."""
+    usable = np.where(flagged, np.nan, fluxes)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN slices
+        scale = np.nanmedian(usable, axis=-1, keepdims=True)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            level = np.nanmedian((usable / scale)[stars], axis=0)
+    return level, scale
+
+
+def _interpolate_flagged(
+    cube: np.ndarray, flagged: np.ndarray, stars: np.ndarray
+) -> np.ndarray:
+    """Replace ``flagged`` samples of every aperture (#107).
+
+    A replaced sample is the star's ratio to the ensemble of unflagged
+    ``stars``, interpolated in frame order, times the ensemble level of that
+    frame, so it follows a transparency change instead of drawing a straight
+    line between clear frames. Where every star is flagged in a frame there is
+    no ensemble level, and where the star has fewer than two finite ratios in
+    an aperture there is nothing to interpolate; there the star's unflagged
+    raw flux is interpolated instead. A wholly flagged star is left as is.
+    """
     out = cube.copy()
     frames = np.arange(cube.shape[-1])
-    for j in np.flatnonzero(flagged.any(axis=-1)):
-        good = ~flagged[j]
-        if np.count_nonzero(good) < 2:
-            continue
-        for k in range(cube.shape[0]):
-            out[k, j, ~good] = np.interp(frames[~good], frames[good], cube[k, j, good])
+    replaced = np.flatnonzero(flagged.any(axis=-1))
+    for k in range(cube.shape[0]):
+        level, scale = _ensemble_level(cube[k], flagged, stars)
+        for j in replaced:
+            out[k, j] = _replace_star(
+                cube[k, j], flagged[j], level, scale[j, 0], frames
+            )
+    return out
+
+
+def _replace_star(flux, flagged, level, scale, frames) -> np.ndarray:
+    good = ~flagged
+    out = flux.copy()
+    if not good.any():
+        return out
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio = flux / (scale * level)
+    known = good & np.isfinite(ratio)
+    has_level = flagged & np.isfinite(level)
+    if np.count_nonzero(known) >= 2 and has_level.any():
+        out[has_level] = (
+            np.interp(frames[has_level], frames[known], ratio[known])
+            * scale
+            * level[has_level]
+        )
+        fallback = flagged & ~has_level
+    else:
+        fallback = flagged
+    if fallback.any():
+        out[fallback] = np.interp(frames[fallback], frames[good], flux[good])
     return out
 
 
 # ------------------------------------------------------------ differencing
+
+
+def ensemble_diff(
+    fluxes: np.ndarray,
+    weights: np.ndarray,
+    errors: np.ndarray | None = None,
+    excluded: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Broeg differencing that leaves ``excluded`` samples out of their frame.
+
+    Same as :func:`prose.fluxes.diff`, except that an ``excluded`` ``(star,
+    time)`` sample has zero weight in that frame's comparison ensemble (#107).
+    Each star is normalized by its mean over every frame, with its excluded
+    samples filled by :func:`_interpolate_flagged`, so every star is
+    normalized on the same frames and the spike does not bias its level;
+    dropping it from one frame then leaves the ensemble level unchanged.
+    Where every comparison of a star is excluded in a frame, that frame keeps
+    the full ensemble rather than having none.
+
+    Returns ``(aperture, star, time)`` differential fluxes and errors (``None``
+    without ``errors``), as :func:`prose.fluxes.diff` does.
+    """
+    flux = np.asarray(fluxes, dtype=float)
+    w = np.asarray(weights, dtype=float)
+    err = None if errors is None else np.asarray(errors, dtype=float)
+    if flux.ndim == 2:
+        flux, w = flux[None], w[None]
+        err = None if err is None else err[None]
+    if excluded is None or not np.any(excluded):
+        return diff(flux, w, err)
+    excluded = np.asarray(excluded, dtype=bool)
+    mean = _filled_mean(flux, excluded, w)
+    norm = flux / mean
+    kept = w[..., None] * ~excluded
+    full = np.broadcast_to(w[..., None], kept.shape)
+    full_fallback = ~(_sum_other(kept, axis=-2) > 0)
+    active = np.where(full_fallback, full, kept)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ensemble = _sum_other(active * norm, axis=-2) / _sum_other(active, axis=-2)
+        out = norm / ensemble
+    if err is None:
+        return out, None
+    rel = err / mean
+    with np.errstate(divide="ignore", invalid="ignore"):
+        variance = _sum_other((active * rel) ** 2, axis=-2) / (
+            _sum_other(active, axis=-2) ** 2
+        )
+        out_err = np.sqrt(rel**2 + out**2 * variance) / np.abs(ensemble)
+    return out, out_err
+
+
+def _filled_mean(
+    flux: np.ndarray, excluded: np.ndarray, weights: np.ndarray
+) -> np.ndarray:
+    """Each star's mean flux over every frame, its excluded samples filled at
+    their frame's level of the weighted comparisons."""
+    stars = np.any(weights > 0, axis=0)
+    if not stars.any():
+        stars = np.ones(flux.shape[-2], dtype=bool)
+    filled = _interpolate_flagged(flux, excluded, stars)
+    return np.nanmean(filled, axis=-1, keepdims=True)
 
 
 def precision_diff(
@@ -385,6 +532,7 @@ def noise_budget(
     read_noise: float,
     diff_flux: np.ndarray,
     diff_error: np.ndarray,
+    scintillation: float = 0.0,
 ) -> dict[str, float]:
     """Expected per-point target noise by term, next to the achieved scatter.
 
@@ -392,7 +540,9 @@ def noise_budget(
     aperture and annulus areas (pixels) follow the error model of
     :class:`prose.blocks.utils.GetFluxes`. ``comparison`` is what the
     pipeline's own error (median ``diff_error``) adds on top of the target
-    terms. Every value is in parts per thousand; ``ratio`` is achieved
+    terms. ``scintillation`` is the relative scintillation scatter added to
+    the per-star errors (0 when the term is off). Every value is in parts
+    per thousand; ``ratio`` is achieved
     point-to-point scatter over the expected total.
     """
     flux = max(float(raw_flux), np.finfo(float).tiny)
@@ -401,7 +551,8 @@ def noise_budget(
     sky_var = area * max(sky, 0.0) / gain
     sky_var += area**2 * (np.pi / 2) * (max(sky, 0.0) / gain + rn2) / sky_area
     read_var = area * rn2
-    target_var = (photon_var + sky_var + read_var) / flux**2
+    scint_var = float(scintillation) ** 2
+    target_var = (photon_var + sky_var + read_var) / flux**2 + scint_var
     total = float(np.nanmedian(diff_error))
     comp = np.sqrt(max(total**2 - target_var, 0.0))
     achieved_ptp = float(ptp_scatter(diff_flux))
@@ -410,6 +561,7 @@ def noise_budget(
         "photon_ppt": ppt * np.sqrt(photon_var) / flux,
         "sky_ppt": ppt * np.sqrt(sky_var) / flux,
         "read_ppt": ppt * np.sqrt(read_var) / flux,
+        "scintillation_ppt": ppt * np.sqrt(scint_var),
         "comparison_ppt": ppt * comp,
         "expected_ppt": ppt * total,
         "achieved_std_ppt": ppt * float(np.nanstd(diff_flux)),

@@ -9,8 +9,9 @@ frames for a single target, it:
 1. groups frames per photometric band for the requested target,
 2. builds a per-band reference image and detects sources,
 3. identifies the target via WCS / catalog cross-match,
-4. sizes the sky annulus to avoid Gaia contaminants (>=10% of target flux)
-   and sets aperture radii from the target FWHM up to that annulus,
+4. sizes star cutouts to the reference FWHM, then sets aperture radii and a sky
+   annulus from the stacked star's r90/r99 light radii, avoiding Gaia
+   contaminants (>=10% of target flux),
 5. runs aperture photometry in parallel (``prose.SequenceParallel``),
 6. performs automatic differential photometry (Broeg et al. 2005),
 7. converts GJD-UTC to BJD-TDB, and
@@ -58,6 +59,7 @@ from __future__ import annotations
 import argparse
 
 import csv
+import json
 import logging
 import os
 import functools
@@ -69,7 +71,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Iterable
+from typing import Iterable, Literal
 
 import matplotlib
 
@@ -89,8 +91,8 @@ from rich.progress import track
 
 from prose import FITSImage, Fluxes, Image, Sequence, blocks, datacube
 from prose import __version__ as _PROSE_VERSION
-from prose.blocks import catalogs
 from prose.core.block import Block
+from prose.core.image import banzai_wcs_solved
 from prose.core.source import PointSource, Sources
 from prose.core.sequence import SequenceParallel
 from prose.scripts import calibrate_muscat, calibrate_muscat2
@@ -101,10 +103,23 @@ from prose.precision import (
     PrecisionOptions,
     check_aperture_index,
     clip_star_outliers,
+    ensemble_diff,
     noise_budget,
     precision_diff,
 )
+from prose.scintillation import (
+    DEFAULT_SCINTILLATION_COEFF,
+    add_scintillation,
+    scintillation_sigma,
+)
 from prose.scripts.plot_labels import LabelPoint, place_labels
+from prose.scripts.psf_extent import (
+    MIN_CUTOUT_SIZE,
+    PsfExtent,
+    enclosed_energy_radii,
+    required_cutout_size,
+)
+from prose.reference_wcs import WcsVerdict, has_celestial_wcs, verify_reference_wcs
 from prose.scripts.solve_wcs_astrometry import logger as _wcs_logger
 from prose.scripts.solve_wcs_astrometry import inject_wcs_into_file, load_wcs_fits
 from prose.target_epoch import (
@@ -119,19 +134,17 @@ from prose.utils import (
     LCO_SITES,
     PIXSCALES,
     _FILTER_ALIASES,
-    coord_cache_path,
     easy_median,
     frames_from_obslog,
     gaia_query,
     get_frame_saturation,
     get_simbad_data,
     header_jd,
-    load_cached_df,
     pixel_unit,
     read_filename_per_band,
-    save_cached_df,
     z_scale,
 )
+from prose.gaia_cache import cached_gaia_cone, gaia_cone
 
 # --------------------------- constants / defaults ---------------------------
 # ignore if using BANZAI-reduced fits files
@@ -192,7 +205,10 @@ EXIT_PARTIAL_FAILURE = 3
 # shows as the job's error (clipped at 200 characters).
 TARGET_NOT_LOCATED_REASON = "target not located, set --tID"
 DETECT_NUM_STARS_FACTOR = 1.5  # detect more stars initially to capture faint targets
-CUTOUT_SIZE = 35  # cutout size of detected stars [pix]
+# starting cutout size of detected stars [pix]; grown with the reference FWHM
+# unless --cutout_size is given (see adapt_cutout_size)
+CUTOUT_SIZE = MIN_CUTOUT_SIZE
+MAX_CUTOUT_ITERATIONS = 4  # re-cut/re-fit rounds while the stamp grows
 
 # Number of a non-reference band's own frames to align onto the shared
 # reference grid and median-combine into its display reference (the
@@ -333,6 +349,15 @@ def get_plot_colors(cmap: str = "Greys") -> dict:
 
 # Gaia aperture-radii / sky-annulus heuristic
 APER_STEP_PIX = 2  # spacing of aperture radii [pix]
+# Automatic apertures run from r90 to APER_MAX_R99 x r99, the radii enclosing
+# 90% / 99% of the reference ePSF light (psf_extent.enclosed_energy_radii).
+APER_MAX_R99 = 2.0
+# separation between the largest automatic aperture and the inner sky annulus:
+# ANNULUS_GAP_R99 x r99, never below ANNULUS_GAP_PIX [pix]
+ANNULUS_GAP_PIX = 10.0
+ANNULUS_GAP_R99 = 0.5
+SKY_AREA_RATIO = 5.0  # automatic sky-annulus area / largest-aperture area
+MIN_ANNULUS_WIDTH_PIX = 10.0  # narrowest automatic sky annulus [pix]
 CONTAM_DMAG = 2.5  # neighbour contaminates if Gmag - target < this (>=10% target flux)
 CONTAM_MARGIN_PIX = 2  # keep annulus/aperture this far inside a contaminant [pix]
 GAIA_CUTOUT = (200, 200)  # cutout around target for the Gaia query [pix]
@@ -776,6 +801,21 @@ def parse_pair(s: str) -> tuple[float, float]:
     return rin, rout
 
 
+def parse_gap(s: str) -> float:
+    """Parse a finite, non-negative aperture-to-annulus separation in pixels."""
+    try:
+        gap = float(s)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"--annulus_gap expects a number, got {s!r}"
+        ) from exc
+    if not np.isfinite(gap) or gap < 0:
+        raise argparse.ArgumentTypeError(
+            f"--annulus_gap must be finite and >= 0, got {s!r}"
+        )
+    return gap
+
+
 def parse_trim(s: str) -> tuple[int, int]:
     """Parse ``"Y,X"`` into a validated ``(y, x)`` trim tuple."""
     try:
@@ -867,12 +907,15 @@ def aperture_geometry_title(radii_pix, rin_pix: float, rout_pix: float) -> str:
     )
 
 
-def _header_float(header, key: str) -> float:
-    value = header.get(key)
+def _float_or_nan(value) -> float:
     try:
         return float(value) if value is not None else float("nan")
     except (ValueError, TypeError):
         return float("nan")
+
+
+def _header_float(header, key: str) -> float:
+    return _float_or_nan(header.get(key))
 
 
 def _header_airmass(header, keyword: str) -> float:
@@ -965,6 +1008,18 @@ class MaskBadPixels(Block):
             logger.debug(f"masked {n_masked} bad pixels in {Path(image.path).name}")
 
 
+class SparseReferenceError(ValueError):
+    """A reference catalog cannot support frame registration."""
+
+
+class RequireAlignmentSources(Block):
+    def run(self, image):
+        if len(image.sources) < 3:
+            raise SparseReferenceError(
+                f"Alignment requires at least 3 stars; reference has {len(image.sources)} sources"
+            )
+
+
 class SelectSourceIndices(Block):
     """Keep a stable subset of detected reference sources.
 
@@ -1022,6 +1077,54 @@ def _log_axis_ratio_rejections(image, min_axis_ratio: float, label: str) -> None
     )
 
 
+def _photometry_centroid_block(
+    method: str, ref, sample_files=(), alignment_blocks=None
+):
+    """Centroid block for the per-frame photometry sequence.
+
+    Fix each source's method before workers start, using the reference and
+    aligned samples spanning the band (#106).
+    """
+    if method != "auto":
+        return _centroid_block(method)
+    classifier = blocks.AdaptiveCentroid()
+    chosen = classifier.choose_methods(ref)
+    if chosen is None:
+        logger.warning(
+            "centroid methods could not be chosen on the reference frame; "
+            "deciding per frame"
+        )
+        return blocks.AdaptiveCentroid()
+    if len(sample_files):
+        align = Sequence(alignment_blocks())
+        com_votes = np.zeros(len(chosen), dtype=int)
+        seen = np.zeros_like(com_votes)
+        for sample in _select_stack_frames(sample_files, 5):
+            try:
+                align.run(sample, show_progress=False)
+                image = align.last_image
+                if image.discard or len(image.sources) != len(chosen):
+                    continue
+                methods = classifier.choose_methods(image)
+                if methods is None:
+                    continue
+                seen += methods != "unseen"
+                com_votes += methods == "com"
+            except Exception as exc:  # noqa: BLE001 - a rejected sample cannot vote
+                logger.warning(f"centroid sample {sample} skipped ({exc})")
+        # Preserve a ring seen on the reference. Else require corroboration
+        # from two sampled frames when at least two observations are usable.
+        rings = (seen > 0) & (com_votes >= np.minimum(2, seen))
+        chosen = np.where(rings, "com", chosen)
+    chosen = np.where(chosen == "unseen", "quadratic", chosen)
+    n_com = int(np.sum(chosen == "com"))
+    logger.info(
+        f"centroid method fixed per source from the reference and sampled frames: "
+        f"{n_com} COM, {len(chosen) - n_com} quadratic"
+    )
+    return blocks.AdaptiveCentroid(source_methods=chosen)
+
+
 def _centroid_block(method: str):
     """Return the configured production centroid block."""
     blocks_by_method = {
@@ -1047,6 +1150,7 @@ def reference_sequence(
     bad_pixel_map: np.ndarray | None = None,
     centroid_method: str = CENTROID_METHOD,
     source_indices: list[int] | None = None,
+    require_alignment: bool = False,
 ) -> Sequence:
     """Calibration sequence run on the per-band reference frame.
 
@@ -1069,6 +1173,7 @@ def reference_sequence(
                 min_separation=min_star_separation,
             ),
             SelectSourceIndices(source_indices),
+            *([RequireAlignmentSources()] if require_alignment else []),
             # FilterPointSources(),
             blocks.Cutouts(shape=cutout_size, wcs=True),
             blocks.MedianEPSF(),
@@ -1614,6 +1719,42 @@ def persistent_reference_sources(
     }
 
 
+def map_tid_to_kept(
+    tid: int,
+    kept_indices: list[int],
+    n_detected: int,
+    has_target_coord: bool,
+) -> int | Literal["append"]:
+    """Translate a ``--tID`` read from the numbered chart into a kept index.
+
+    The chart labels each kept source with its anchor index, so labels can
+    skip the detections that persistence filtering dropped. Labels map to
+    their position in *kept_indices*. The label one past the last anchor
+    detection (*n_detected*) asks to add the target at ``--target_coord``
+    and returns ``"append"`` so a retry can resolve the slot on its own catalog.
+    """
+    if tid in kept_indices:
+        return kept_indices.index(tid)
+    add_hint = (
+        f", or --tID {n_detected} to add the target at --target_coord"
+        if has_target_coord
+        else ""
+    )
+    if tid == n_detected:
+        if has_target_coord:
+            return "append"
+        raise ValueError(f"--tID {tid} adds the target, which needs --target_coord")
+    if 0 <= tid < n_detected:
+        raise ValueError(
+            f"--tID {tid} was dropped by reference persistence filtering and "
+            f"is not on the numbered chart; pick a labelled source{add_hint}"
+        )
+    raise ValueError(
+        f"--tID {tid} out of range: the numbered chart labels sources "
+        f"0..{n_detected - 1}{add_hint}"
+    )
+
+
 def _tier2_sort_key(fpq: FramePixelQuality, median_n_sources: float) -> tuple:
     if fpq.error is not None:
         return (2, 0, 0, float("inf"))
@@ -1669,14 +1810,6 @@ def select_reference_frame(
         protected_source_index=protected_source_index,
     )
 
-    protected_new_index = protected_source_index
-    if (
-        source_indices is not None
-        and protected_source_index is not None
-        and protected_source_index in source_indices
-    ):
-        protected_new_index = source_indices.index(protected_source_index)
-
     diagnostics = {
         "method": "quality",
         "instrument": instrument,
@@ -1687,9 +1820,19 @@ def select_reference_frame(
         "chosen_path": Path(band_files[refid]),
         "persistent_source_indices": source_indices,
         "persistence": persistence,
-        "protected_source_new_index": protected_new_index,
     }
     return refid, diagnostics
+
+
+def _alternate_reference_files(files, selected, diagnostics):
+    """Try nearby frames in the same catalog, respecting quality exclusions."""
+    rejected = {
+        r.path for r in diagnostics.get("tier1") or [] if r.hard_reject is not None
+    }
+    anchor = files.index(selected)
+    for i in sorted(range(len(files)), key=lambda i: (abs(i - anchor), i)):
+        if files[i] != selected and Path(files[i]) not in rejected:
+            yield files[i]
 
 
 def format_ref_selection_report(band: str, diagnostics: dict) -> str:
@@ -1884,16 +2027,17 @@ def _contaminant_seps(
 def _sky_annulus_pix(
     fwhm: float,
     contam_seps: np.ndarray,
-    annulus_pix: tuple[float, float] | None = None,
+    annulus_pix: tuple[float, float],
+    gap: float = 0.0,
 ) -> tuple[float, float]:
-    """Inner/outer sky-annulus radii [pix] that avoid enclosing a contaminant.
+    """Inner/outer radii [pix] of a nominal sky annulus, moved off contaminants.
 
-    The annulus is nominally defined by ``annulus_pix`` (defaulting to ``(20.0, 30.0)``).
-    If a contaminant falls within the nominal ring, the ring is
-    shifted inward to sit just inside the nearest such source.
+    The annulus is nominally ``annulus_pix``. If a contaminant falls within the
+    nominal ring, the ring is shifted inward to sit just inside the nearest such
+    source. ``gap`` is the room kept between the minimum aperture (``fwhm``) and
+    the inner radius; it is reduced, down to ``APER_STEP_PIX``, when a
+    contaminant leaves too little space.
     """
-    if annulus_pix is None:
-        annulus_pix = (20.0, 30.0)
     rin_nom, rout_nom = map(float, annulus_pix)
     width = rout_nom - rin_nom
     rout = rout_nom
@@ -1902,7 +2046,11 @@ def _sky_annulus_pix(
         rout = float(intruding.min()) - CONTAM_MARGIN_PIX
     rin = rout - width
     # keep the ring physical: positive inner radius above the minimum aperture
-    rin = max(rin, fwhm + APER_STEP_PIX)
+    clearance = max(gap, APER_STEP_PIX)
+    if len(intruding):
+        room = float(intruding.min()) - CONTAM_MARGIN_PIX - 2 * fwhm
+        clearance = max(min(clearance, room), APER_STEP_PIX)
+    rin = max(rin, fwhm + clearance)
     rout = max(rout, rin + fwhm)
     if len(intruding) and rout > float(intruding.min()) - CONTAM_MARGIN_PIX:
         raise ValueError(
@@ -1913,77 +2061,281 @@ def _sky_annulus_pix(
     return rin, rout
 
 
-def _aperture_radii_pix(fwhm: float, rin: float) -> np.ndarray:
-    """Aperture-radii grid [pix] from the target FWHM up to the inner annulus.
+def _aperture_radii_pix(fwhm: float, rin: float, gap: float = 0.0) -> np.ndarray:
+    """Aperture-radii grid [pix] from the target FWHM up to ``rin - gap``.
 
     Spaced by ``APER_STEP_PIX`` and always non-empty (a single ``[fwhm]`` radius
     when ``rin`` leaves no room).
     """
-    radii = np.arange(fwhm, rin, APER_STEP_PIX)
+    radii = np.arange(fwhm, rin - gap, APER_STEP_PIX)
     if len(radii) == 0:
         radii = np.array([fwhm])
     return radii
 
 
-# in-memory Gaia cache: query once per run, reuse across the run's bands
-_gaia_cache: dict = {}
+def _auto_gap_pix(r99: float, gap: float | None = None) -> float:
+    """Aperture-to-annulus separation [pix]: ``gap`` if given, else
+    ``ANNULUS_GAP_R99`` x r99 with an ``ANNULUS_GAP_PIX`` floor."""
+    if gap is not None:
+        return float(gap)
+    return max(ANNULUS_GAP_PIX, ANNULUS_GAP_R99 * float(r99))
+
+
+def _auto_ring_pix(
+    rap_max: float, gap: float, *, full_area: bool
+) -> tuple[float, float]:
+    """Sky annulus starting ``gap`` outside the largest aperture ``rap_max``.
+
+    With ``full_area`` the ring covers at least ``SKY_AREA_RATIO`` times the
+    aperture area; otherwise it is only ``MIN_ANNULUS_WIDTH_PIX`` wide.
+    """
+    rin = rap_max + gap
+    rout = rin + MIN_ANNULUS_WIDTH_PIX
+    if full_area:
+        rout = max(rout, float(np.sqrt(rin**2 + SKY_AREA_RATIO * rap_max**2)))
+    return rin, rout
+
+
+def _auto_geometry_pix(
+    extent: PsfExtent, contam_seps: np.ndarray, gap: float | None = None
+) -> tuple[np.ndarray, float, float]:
+    """Automatic aperture radii and sky annulus [pix] sized from the PSF light.
+
+    Apertures run from ``extent.r90`` to ``APER_MAX_R99`` x ``extent.r99`` in
+    ``APER_STEP_PIX`` steps; the annulus starts ``_auto_gap_pix`` outside the
+    largest one and is sized by ``_auto_ring_pix``. The whole ring must stay
+    ``CONTAM_MARGIN_PIX`` inside the nearest contaminant. When it does not fit,
+    the largest apertures are dropped first, then the sky-area requirement is
+    relaxed to the minimum width, and finally a single r90 aperture is used
+    with the gap reduced (``_sky_annulus_pix``), which raises when even that is
+    contaminated.
+
+    Returns ``(aper_radii, rin, rout)``.
+    """
+    r_min = float(extent.r90)
+    gap = _auto_gap_pix(extent.r99, gap)
+    r_max = max(APER_MAX_R99 * float(extent.r99), r_min)
+    grid = np.arange(r_min, r_max + 1e-9, APER_STEP_PIX)
+    seps = np.asarray(contam_seps, dtype=float)
+    limit = float(seps.min()) - CONTAM_MARGIN_PIX if seps.size else np.inf
+    for full_area in (True, False):
+        for rap_max in grid[::-1]:
+            rin, rout = _auto_ring_pix(rap_max, gap, full_area=full_area)
+            if rout <= limit:
+                return grid[grid <= rap_max], rin, rout
+    nominal = _auto_ring_pix(r_min, gap, full_area=False)
+    rin, rout = _sky_annulus_pix(r_min, seps, annulus_pix=nominal, gap=gap)
+    return np.array([r_min]), rin, rout
+
+
+def _warn_if_edge_aperture(band: str, diff) -> bool:
+    """Warn when the selected aperture is the largest of a multi-aperture grid.
+
+    The light-curve optimum then probably lies outside the grid, so the sky
+    annulus or aperture limit should be inspected. Returns whether it warned.
+    """
+    apertures = getattr(diff, "apertures", None)
+    if apertures is None or np.ndim(apertures) == 0:
+        return False
+    n_apertures = np.shape(apertures)[-1]
+    if n_apertures < 2 or int(diff.aperture) != n_apertures - 1:
+        return False
+    logger.warning(
+        f"[{band}] selected the largest aperture ({_chosen_radius_pix(diff):.1f} "
+        "px); the optimum may lie outside the grid. Inspect the sky annulus or "
+        "pass a wider --aper_radii/--annulus grid."
+    )
+    return True
+
+
+#: Gaia field query radius for reference-WCS checks, in frame diagonals
+#: around the target; covers the frame when the target is within a quarter
+#: diagonal of its centre.
+REFERENCE_WCS_QUERY_RADIUS_DIAGONALS = 0.75
+REFERENCE_WCS_GAIA_LIMIT = 3000
+#: Gaia cone requested for a frame, in frame diagonals around the target:
+#: covers the whole frame wherever the target lies on it. Both the WCS check
+#: and the frame catalog request this cone, so they share one cached file.
+GAIA_CONE_RADIUS_DIAGONALS = 1.0
+#: a frame catalog without a Gaia source this close to the target is suspect
+GAIA_TARGET_PRESENT_ARCSEC = 15.0
+
+
+def _frame_diagonal_arcmin(ref, pixel_scale: float) -> float:
+    height, width = ref.data.shape
+    return math.hypot(height, width) * float(pixel_scale) / 60.0
+
+
+def _frame_gaia_rows(ref, center: SkyCoord, pixel_scale: float):
+    """Raw (J2015.5) Gaia rows of the cached cone covering the frame (#105)."""
+    radius = GAIA_CONE_RADIUS_DIAGONALS * _frame_diagonal_arcmin(ref, pixel_scale)
+    return gaia_cone(center, radius, gaia_query)
+
+
+def _rows_within(df: pd.DataFrame, center: SkyCoord, radius_arcmin: float):
+    coords = SkyCoord(df.ra.to_numpy(), df.dec.to_numpy(), unit="deg")
+    return df[coords.separation(center).arcmin <= radius_arcmin]
+
+
+def _gaia_field_coords(ref, target_coord: SkyCoord, pixel_scale: float):
+    """Gaia stars covering the frame around the target, brightest first, at
+    the observation epoch, from the shared cone cache; ``None`` when neither
+    Gaia nor a cached cone is available."""
+    rows = _frame_gaia_rows(ref, target_coord, pixel_scale)
+    if rows is None:
+        logger.warning("no Gaia field for the reference WCS check")
+        return None
+    radius = REFERENCE_WCS_QUERY_RADIUS_DIAGONALS * _frame_diagonal_arcmin(
+        ref, pixel_scale
+    )
+    rows = _rows_within(rows, target_coord, radius).head(REFERENCE_WCS_GAIA_LIMIT)
+    df = _gaia_df_at_epoch(rows, _observation_time(ref))
+    return SkyCoord(df.ra.to_numpy(), df.dec.to_numpy(), unit="deg")
+
+
+def check_reference_wcs(ref, target_coord: SkyCoord, pixel_scale: float, label: str):
+    """Check the reference WCS against Gaia, refitting it when Gaia disagrees.
+
+    A refit replaces ``ref.wcs`` so target identification, Gaia aperture
+    sizing and plots all use it (#95). Never raises: any failure leaves the
+    header WCS in place, marked as not trusted.
+    """
+    header_wcs = ref.wcs if has_celestial_wcs(ref.wcs) else None
+    try:
+        coords = np.array([s.coords for s in ref.sources], dtype=float).reshape(-1, 2)
+        verdict = verify_reference_wcs(
+            header_wcs,
+            coords,
+            _gaia_field_coords(ref, target_coord, pixel_scale),
+            target_coord,
+            float(pixel_scale) / 3600.0,
+            tuple(int(v) for v in ref.data.shape),
+        )
+    except Exception as exc:  # noqa: BLE001 - the check must not fail the band
+        verdict = WcsVerdict(
+            header_wcs, "unverified", False, notes=(f"check failed: {exc}",)
+        )
+    (logger.info if verdict.trusted else logger.warning)(
+        f"{label}: {verdict.summary()}"
+    )
+    if verdict.source == "gaia_refit":
+        ref.wcs = verdict.wcs
+    return verdict
+
+
+def _frame_center(ref) -> SkyCoord:
+    height, width = ref.data.shape
+    return ref.wcs.pixel_to_world((width - 1) / 2, (height - 1) / 2)
+
+
+def _trim_to_frame(df: pd.DataFrame, ref) -> pd.DataFrame:
+    """Rows on the frame, with their pixel ``x``/``y`` from ``ref.wcs``.
+
+    Without a usable WCS the rows are returned untrimmed and without pixels.
+    """
+    try:
+        coords = SkyCoord(df.ra.to_numpy(), df.dec.to_numpy(), unit="deg")
+        x, y = (np.asarray(v, float) for v in ref.wcs.world_to_pixel(coords))
+    except Exception as exc:  # noqa: BLE001 - consumers re-project with the WCS
+        logger.warning(f"Gaia catalog not trimmed to the frame ({exc})")
+        return df.reset_index(drop=True)
+    height, width = ref.data.shape
+    inside = np.isfinite(x) & np.isfinite(y)
+    inside &= (x > 0) & (x < width) & (y > 0) & (y < height)
+    return df.assign(x=x, y=y)[inside].reset_index(drop=True)
+
+
+def _warn_if_target_missing(df: pd.DataFrame, target_coord: SkyCoord | None):
+    if target_coord is None or not len(df):
+        return
+    coords = SkyCoord(df.ra.to_numpy(), df.dec.to_numpy(), unit="deg")
+    nearest = float(np.min(target_coord.separation(coords).arcsec))
+    if nearest > GAIA_TARGET_PRESENT_ARCSEC:
+        logger.warning(
+            f"no Gaia source within {GAIA_TARGET_PRESENT_ARCSEC:g} arcsec of the "
+            f"target (nearest {nearest:.1f} arcsec); check the target coordinate"
+        )
 
 
 def _gaia_catalog_df(ref, target_index, target_coord, pixscale):
-    """Gaia catalog DataFrame around the target, querying live and refreshing the
-    on-disk cache (``CACHE_DIR/gaia``); if the live query fails, fall back to a
-    previous run's cached result. Returns ``None`` when neither is available.
-    Queried once per process and reused across the run's bands.
+    """Gaia catalog of the frame at its observation date (#105).
+
+    Rows come from the shared raw cone cache (:mod:`prose.gaia_cache`), which
+    queries Gaia only when no cached cone covers the frame and falls back to
+    the widest cached cone when Gaia is unreachable. They are propagated to
+    the observation date with :func:`_gaia_df_at_epoch`, then trimmed to the
+    frame with ``x``/``y`` pixel positions. Returns ``None`` when neither Gaia
+    nor a cached cone is available.
     """
-    # GaiaCatalog propagates rows to the image date, so a cache from another
-    # epoch holds moved positions; key it to 0.1 yr (a 1 arcsec/yr star moves
-    # 0.1 arcsec within one key) (#55 A1).
-    obs_time = _observation_time(ref)
-    epoch_key = f"ep{obs_time.jyear:.1f}" if obs_time is not None else "epNA"
-    cache_path = coord_cache_path("gaia", target_coord, GAIA_CUTOUT[0], epoch_key)
-    if cache_path in _gaia_cache:  # same target, another band of this run
-        return _gaia_cache[cache_path]
-
-    df = load_cached_df(cache_path)
-    if df is not None:
-        _gaia_cache[cache_path] = df
-        return df
-
-    try:
-        c = ref.copy()
-        c.metadata["pixel_scale"] = float(pixscale)  # required before Gaia query
-        c = catalogs.GaiaCatalog(mode="replace")(c)
-        df = c.catalogs["gaia"]
-        is_valid = False
-        if df is not None and len(df) and target_coord is not None:
-            from astropy.coordinates import SkyCoord
-
-            gaia_coords = SkyCoord(df.ra.values, df.dec.values, unit="deg")
-            min_sep = float(np.min(target_coord.separation(gaia_coords).arcsec))
-            if min_sep <= 15.0:
-                is_valid = True
-            else:
-                logger.warning(
-                    f"Queried Gaia catalog center is far from target coordinates "
-                    f"(min separation {min_sep:.1f} arcsec); skipping caching to prevent contamination."
-                )
-        if is_valid and save_cached_df(cache_path, df):  # refresh cache whenever online
-            logger.info(f"cached Gaia result -> {cache_path}")
-    except Exception as exc:  # noqa: BLE001 - degrade to cache then FWHM-only
-        is_timeout = "timeout" in str(exc).lower() or "time out" in str(exc).lower()
-        if is_timeout:
-            logger.warning(f"Gaia query timed out: {exc}")
-        df = load_cached_df(cache_path)
-        if df is not None:
-            logger.warning(
-                f"Gaia query unavailable ({exc}); using cached result {cache_path}"
-            )
-        else:
-            logger.warning(
-                f"Gaia query unavailable ({exc}) and no cache; using FWHM-only geometry"
-            )
-    _gaia_cache[cache_path] = df  # store even None to avoid re-querying per band
+    center = target_coord if target_coord is not None else _frame_center(ref)
+    rows = _frame_gaia_rows(ref, center, pixscale)
+    if rows is None:
+        return None
+    df = _gaia_df_at_epoch(rows, _observation_time(ref))
+    if "DESIGNATION" in df:
+        df = df.rename(columns={"DESIGNATION": "id"})
+    df = _trim_to_frame(df, ref)
+    _warn_if_target_missing(df, target_coord)
     return df
+
+
+def _warn_reduced_geometry(
+    extent: PsfExtent,
+    aper_radii: np.ndarray,
+    rin: float,
+    rout: float,
+    gap: float | None,
+) -> None:
+    """Warn when a neighbour forced a smaller gap or sky area than requested."""
+    rap_max = float(aper_radii.max())
+    requested_gap = _auto_gap_pix(extent.r99, gap)
+    separation = rin - rap_max
+    if separation < requested_gap - 1e-9:
+        logger.warning(
+            f"aperture-to-annulus separation reduced to {separation:.1f} px "
+            f"(requested {requested_gap:g} px): not enough room outside "
+            f"r90={extent.r90:.1f} px"
+        )
+    area_ratio = (rout**2 - rin**2) / rap_max**2
+    if area_ratio < SKY_AREA_RATIO - 1e-9:
+        logger.warning(
+            f"sky annulus area is {area_ratio:.1f}x the largest aperture "
+            f"(target {SKY_AREA_RATIO:g}x): a neighbour limits the ring, so sky "
+            "noise is higher; consider masking it or a custom --annulus grid"
+        )
+
+
+def _reference_psf_extent(ref) -> PsfExtent:
+    """Enclosed-energy radii of the reference ePSF, logged with their source."""
+    fwhm = float(ref.fwhm)
+    epsf = getattr(ref, "epsf", None)
+    extent = enclosed_energy_radii(getattr(epsf, "data", None), fwhm)
+    note = "" if extent.source == "epsf" else " (Gaussian estimate from FWHM)"
+    logger.info(
+        f"PSF light: r90={extent.r90:.1f} px, r99={extent.r99:.1f} px, "
+        f"FWHM={fwhm:.1f} px{note}"
+    )
+    return extent
+
+
+def _warn_if_science_psf_reaches_annulus(band, fwhm, ref_fwhm, r99, rin):
+    """Warn if the upper decile of measured FWHMs puts scaled r99 in the sky ring."""
+    widths = np.asarray(fwhm, dtype=float)
+    widths = widths[np.isfinite(widths) & (widths > 0)]
+    geometry = np.asarray([ref_fwhm, r99, rin], dtype=float)
+    if not widths.size or not np.all(np.isfinite(geometry) & (geometry > 0)):
+        return
+    limit = rin / r99
+    p90_ratio = np.percentile(widths, 90) / ref_fwhm
+    if p90_ratio > limit:
+        affected = np.count_nonzero(widths / ref_fwhm > limit)
+        logger.warning(
+            f"[{band}] science PSF may reach the sky annulus: 90th-percentile FWHM "
+            f"is {p90_ratio:.2f}x the reference, above rin/r99 = {limit:.2f}. "
+            f"{affected}/{widths.size} ({affected / widths.size:.1%}) of frames "
+            "with valid FWHM exceed this margin. Inspect the light curve and "
+            "consider an explicit --aper_radii/--annulus grid or a different --refid."
+        )
 
 
 def gaia_aperture_radii(
@@ -1991,11 +2343,20 @@ def gaia_aperture_radii(
     target_index: int,
     target_coord: SkyCoord,
     annulus_pix: tuple[float, float] | None = None,
+    annulus_gap: float | None = None,
+    *,
+    extent: PsfExtent | None = None,
 ):
     """Size the sky annulus and aperture radii from Gaia contamination.
 
-    The minimum aperture is the target FWHM and the maximum is the inner
-    sky-annulus radius; the annulus is placed to exclude any Gaia source
+    With automatic annulus radii the geometry follows where the reference
+    ePSF's light lies (``_reference_psf_extent``, ``_auto_geometry_pix``):
+    apertures from r90 to ``APER_MAX_R99`` x r99, an inner sky radius
+    ``annulus_gap`` pixels outside them (``None``: ``ANNULUS_GAP_R99`` x r99,
+    at least ``ANNULUS_GAP_PIX``) so that stellar wings do not bias the sky
+    estimate, and a ring with ``SKY_AREA_RATIO`` times the aperture area. With
+    ``annulus_pix`` that ring is used instead (no gap) and the apertures reach
+    its inner edge. Either ring excludes any Gaia source
     contributing >=10% of the target flux (``CONTAM_DMAG``). The Gaia catalog is
     fetched via ``_gaia_catalog_df`` (live query, cached to disk, with an offline
     cache fallback); when no catalog is available the helpers run with no
@@ -2008,7 +2369,10 @@ def gaia_aperture_radii(
     df = _gaia_catalog_df(ref, target_index, target_coord, pixscale)
 
     contam = np.array([])
-    if df is not None and len(df):
+    if df is None:
+        # muscatdb #505 recognizes this single-line aperture fallback warning.
+        logger.warning("Gaia query unavailable and no cache; using FWHM-only geometry")
+    elif len(df):
         try:
             gaia_coords = SkyCoord(df.ra.values, df.dec.values, unit="deg")
             target_row = gaia_target_row(target_coord, gaia_coords)
@@ -2030,10 +2394,17 @@ def gaia_aperture_radii(
             )
             contam = np.array([])
 
-    rin, rout = _sky_annulus_pix(fwhm, contam, annulus_pix=annulus_pix)
-    aper_radii = _aperture_radii_pix(fwhm, rin)
+    if annulus_pix is not None:
+        rin, rout = _sky_annulus_pix(fwhm, contam, annulus_pix=annulus_pix)
+        aper_radii = _aperture_radii_pix(fwhm, rin)
+    else:
+        if extent is None:
+            extent = _reference_psf_extent(ref)
+        aper_radii, rin, rout = _auto_geometry_pix(extent, contam, gap=annulus_gap)
+        _warn_reduced_geometry(extent, aper_radii, rin, rout, annulus_gap)
     logger.info(
-        f"apertures: {len(aper_radii)} radii in [{fwhm:.0f}, {rin:.0f}] px, "
+        f"apertures: {len(aper_radii)} radii in "
+        f"[{aper_radii.min():.0f}, {aper_radii.max():.0f}] px, "
         f"annulus ({rin:.0f}, {rout:.0f}) px, {len(contam)} contaminants (>=10% flux)"
     )
     return aper_radii, rin, rout
@@ -2072,6 +2443,30 @@ def _reference_file_has_usable_wcs(ref_file, target_coord: SkyCoord | None) -> b
     except Exception as exc:  # noqa: BLE001 - WCS preflight must not fail the run
         logger.warning(f"{Path(ref_file).name}: WCS preflight failed ({exc})")
         return False
+
+
+def _on_chip_target_pixel(wcs, target_coord, shape):
+    pixel = _finite_world_to_pixel(wcs, target_coord)
+    if pixel is not None:
+        x, y = pixel
+        height, width = shape
+        if -0.5 <= x < width - 0.5 and -0.5 <= y < height - 0.5:
+            return pixel
+    return None
+
+
+def _solved_positional_reference(files, default_index, target_coord):
+    """Nearest eligible BANZAI solution to the normal first/middle frame."""
+    for i in sorted(range(len(files)), key=lambda i: (abs(i - default_index), i)):
+        try:
+            header = _read_quality_header(files[i])
+            if banzai_wcs_solved(header):
+                shape = (header["NAXIS2"], header["NAXIS1"])
+                if _on_chip_target_pixel(WCS(header), target_coord, shape) is not None:
+                    return i
+        except (OSError, ValueError, KeyError):
+            continue
+    return default_index
 
 
 def _order_bands_for_target_id_inference(
@@ -2165,47 +2560,85 @@ def _target_pixel_or_center(
     return _image_center_xy(ref)
 
 
-def _append_target_source(
-    ref: FITSImage, target_coord: SkyCoord, cutout_size: int
-) -> tuple[FITSImage, int]:
-    """Append the coordinate-selected target and return its source index."""
-    tx, ty = _target_pixel_or_center(ref, target_coord)
-    target_index = len(ref.sources)
-    logger.info(
-        f"Forcing addition of target source at pixel coord ({tx:.2f}, {ty:.2f}) "
-        f"as source {target_index}"
-    )
-    from prose.core.source import PointSource, Sources
-
-    new_source = PointSource(coords=np.array([tx, ty]), i=target_index)
-    ref._sources = Sources(list(ref.sources) + [new_source], type="PointSource")
-
-    try:
-        ref = blocks.Cutouts(shape=cutout_size)(ref)
-        ref = blocks.CentroidQuadratic()(ref)
-    except Exception as e:
-        logger.warning(f"Failed to refine centroid of force-added target source: {e}")
-    return ref, target_index
-
-
-def _append_target_source(
-    ref: FITSImage, target_coord: SkyCoord, cutout_size: int, centroid_method: str
-) -> tuple[FITSImage, int]:
-    """Append the coordinate-selected target and return its source index."""
-    tx, ty = _target_pixel_or_center(ref, target_coord)
-    target_index = len(ref.sources)
-    logger.info(
-        f"Forcing addition of target source at pixel coord ({tx:.2f}, {ty:.2f}) "
-        f"as source {target_index}"
-    )
-    new_source = PointSource(coords=np.array([tx, ty]), i=target_index)
-    ref._sources = Sources(list(ref.sources) + [new_source], type="PointSource")
-    try:
-        ref = blocks.Cutouts(shape=cutout_size)(ref)
+def _refit_reference_psf(ref, cutout_size: int, centroid_method: str | None):
+    """Re-cut the reference stars at ``cutout_size`` and refit the median ePSF."""
+    ref = blocks.Cutouts(shape=cutout_size, wcs=True)(ref)
+    ref = blocks.MedianEPSF()(ref)
+    ref = blocks.psf.Gaussian2D()(ref)
+    if centroid_method is not None:
         ref = _centroid_block(centroid_method)(ref)
+    return ref
+
+
+def adapt_cutout_size(
+    ref, cutout_size: int | None, centroid_method: str | None = None
+) -> tuple[object, int]:
+    """Resize the star cutout to span ``CUTOUT_HALF_FWHM`` FWHM each way.
+
+    A defocused star wider than the cutout is clipped before the ePSF fit, which
+    mis-measures its FWHM. With ``cutout_size=None`` the reference stars are
+    re-cut at ``required_cutout_size(ref.fwhm)`` and refit until the size stops
+    changing (at most ``MAX_CUTOUT_ITERATIONS`` rounds, within
+    ``[MIN_CUTOUT_SIZE, MAX_CUTOUT_SIZE]``). An explicit size is kept, with a warning when it is
+    too small. Returns ``(ref, cutout_size)``.
+    """
+    if cutout_size is not None:
+        needed = required_cutout_size(float(ref.fwhm))
+        if needed > cutout_size:
+            logger.warning(
+                f"--cutout_size {cutout_size} px may clip stars with FWHM "
+                f"{float(ref.fwhm):.1f} px (automatic size would be {needed} px)"
+            )
+        return ref, int(cutout_size)
+    size = CUTOUT_SIZE
+    for _ in range(MAX_CUTOUT_ITERATIONS):
+        needed = required_cutout_size(float(ref.fwhm))
+        if needed == size:
+            break
+        # may also shrink: a clipped ring makes the Gaussian fit too broad
+        size = needed
+        ref = _refit_reference_psf(ref, size, centroid_method)
+    if size != CUTOUT_SIZE:
+        logger.info(
+            f"star cutout resized to {size} px for FWHM {float(ref.fwhm):.1f} px"
+        )
+    return ref, size
+
+
+def _append_target_source(
+    ref: FITSImage,
+    target_coord: SkyCoord,
+    cutout_size: int,
+    centroid_method: str | None,
+) -> tuple[FITSImage, int]:
+    """Append the coordinate-selected target and return its source index."""
+    tx, ty = _target_pixel_or_center(ref, target_coord)
+    target_index = len(ref.sources)
+    logger.info(
+        f"Forcing addition of target source at pixel coord ({tx:.2f}, {ty:.2f}) "
+        f"as source {target_index}"
+    )
+    new_source = PointSource(coords=np.array([tx, ty]), i=target_index)
+    ref._sources = Sources(list(ref.sources) + [new_source], type="PointSource")
+    try:
+        ref = blocks.Cutouts(shape=cutout_size)(ref)
+        if centroid_method is not None:
+            ref = _centroid_block(centroid_method)(ref)
     except Exception as e:
         logger.warning(f"Failed to refine centroid of force-added target source: {e}")
     return ref, target_index
+
+
+def trusted_target_pixel(ref, target_coord, verdict):
+    """Return the on-chip target pixel when BANZAI or Gaia established the WCS."""
+    if verdict is None:
+        return None
+    if not verdict.trusted:
+        if banzai_wcs_solved(ref.header) is not True:
+            return None
+        if verdict.header_check and verdict.header_check.is_verifiable:
+            return None  # Gaia contradicted this header.
+    return _on_chip_target_pixel(ref.wcs, target_coord, ref.data.shape)
 
 
 def _skycoord_has_finite_data(coord) -> bool:
@@ -2383,8 +2816,8 @@ def build_reference(
     ccd_trim_size_yx: tuple[int, int] = CCD_TRIM_SIZE_YX,
     max_num_stars: int = MAX_NUM_STARS,
     min_star_separation: float = MIN_STAR_SEPARATION,
-    cutout_size: int = CUTOUT_SIZE,
-    target_index_override: int | None = None,
+    cutout_size: int | None = None,
+    target_index_override: int | Literal["append"] | None = None,
     target_pixel_override: np.ndarray | tuple[float, float] | None = None,
     target_pixel_fallback: np.ndarray | tuple[float, float] | None = None,
     min_area: int = MIN_STAR_AREA,
@@ -2393,9 +2826,11 @@ def build_reference(
     edge_margin: int | None = EDGE_MARGIN_PIX,
     avoid_nearby_star: float | str | None = None,
     annulus_pix: tuple[float, float] | None = None,
+    annulus_gap: float | None = None,
     bad_pixel_map: np.ndarray | None = None,
     centroid_method: str = CENTROID_METHOD,
     source_indices: list[int] | None = None,
+    require_alignment: bool = False,
 ):
     """Build the reference image, target index and aperture geometry.
 
@@ -2462,58 +2897,56 @@ def build_reference(
         ccd_trim_size_yx=ccd_trim_size_yx,
         max_num_stars=max_num_stars,
         min_star_separation=min_star_separation,
-        cutout_size=cutout_size,
+        cutout_size=CUTOUT_SIZE if cutout_size is None else cutout_size,
         min_area=min_area,
         min_axis_ratio=min_axis_ratio,
         bad_pixel_map=bad_pixel_map,
         centroid_method=centroid_method,
         source_indices=source_indices,
+        require_alignment=require_alignment,
     ).run(ref, show_progress=False)
     _log_axis_ratio_rejections(ref, min_axis_ratio, f"{Path(ref_file).name} reference")
+    ref, cutout_size = adapt_cutout_size(ref, cutout_size, centroid_method)
 
-    match_found = False
+    rejected_wcs = None
+    verdict = None
     if (
         target_index_override is None
         and target_pixel_override is None
         and target_coord is not None
-        and ref.wcs is not None
     ):
-        coords = np.array([s.coords for s in ref.sources])
-        if len(coords) > 0:
-            try:
-                stars_radec = ref.wcs.pixel_to_world(*coords.T)
-            except Exception as e:
-                stars_radec = None
-                logger.warning(
-                    f"WCS-based source projection failed ({e}); "
-                    "skipping astrometric match"
-                )
-            if _skycoord_has_finite_data(stars_radec):
-                idx, d2d, _ = target_coord.match_to_catalog_sky(stars_radec)
-                if float(np.atleast_1d(d2d.arcsec)[0]) < 5.0:
-                    match_found = True
-            else:
-                logger.warning(
-                    f"WCS returned non-SkyCoord from pixel_to_world "
-                    f"(type={type(stars_radec).__name__}); skipping astrometric match"
-                )
+        verdict = check_reference_wcs(
+            ref, target_coord, pixel_scale, Path(ref_file).name
+        )
+        if (
+            verdict.header_check
+            and verdict.header_check.is_verifiable
+            and not verdict.trusted
+        ):
+            rejected_wcs = TargetNotFoundError(
+                f"target not located: {verdict.summary()}. Set the target index with --tID."
+            )
+            rejected_wcs.ref = ref
 
-        if not match_found:
-            if target_pixel_fallback is not None:
-                logger.warning(
-                    "Target not found in detected sources (separation > 5 arcsec) "
-                    "and WCS-based localization failed; trying a pixel-position "
-                    "fallback from other bands. Use --tID to override."
-                )
-
+    method = "wcs_match"
+    if target_index_override == "append":
+        target_index_override = len(ref.sources)
     if target_index_override is not None:
         if target_index_override == len(ref.sources) and target_coord is not None:
+            method = (
+                "force_added_coordinate"
+                if _finite_world_to_pixel(getattr(ref, "wcs", None), target_coord)
+                is not None
+                else "force_added_image_center"
+            )
             ref, target_index = _append_target_source(
                 ref, target_coord, cutout_size, centroid_method
             )
         else:
+            method = "explicit_index"
             target_index = target_index_override
     elif target_pixel_override is not None:
+        method = "other_band_pixel"
         target_index, target_pixel_distance = _nearest_source_index(
             ref, target_pixel_override
         )
@@ -2522,15 +2955,30 @@ def build_reference(
             f"({float(target_pixel_override[0]):.1f}, {float(target_pixel_override[1]):.1f}); "
             f"nearest source distance {target_pixel_distance:.1f} px"
         )
-    elif not match_found and target_pixel_fallback is not None:
+    elif (
+        pixel := trusted_target_pixel(ref, target_coord, verdict)
+    ) is not None and not _target_wcs_match_found(ref, target_coord):
+        method = "added_at_trusted_wcs"
+        logger.info(
+            f"undetected target added at trusted WCS pixel "
+            f"({pixel[0]:.2f}, {pixel[1]:.2f})"
+        )
+        # No target was detected here to centroid. Keep the sky position.
+        ref, target_index = _append_target_source(ref, target_coord, cutout_size, None)
+    elif target_pixel_fallback is not None and (
+        rejected_wcs or not _target_wcs_match_found(ref, target_coord)
+    ):
         try:
             target_index, fallback_distance = _nearest_source_index(
                 ref, target_pixel_fallback
             )
         except ValueError as exc:
             logger.warning(f"target pixel fallback also unusable ({exc})")
+            if rejected_wcs:
+                raise rejected_wcs from exc
             target_index = find_target_index(ref, target_coord)
         else:
+            method = "other_band_pixel"
             logger.info(
                 f"own WCS-based match missed the target; inferred target idx "
                 f"{target_index} instead from other bands' pixel position "
@@ -2538,6 +2986,8 @@ def build_reference(
                 f"{float(target_pixel_fallback[1]):.1f}); nearest source "
                 f"distance {fallback_distance:.1f} px"
             )
+    elif rejected_wcs:
+        raise rejected_wcs
     else:
         target_index = find_target_index(ref, target_coord)
     # Validate against the actual number of kept sources (which may be fewer
@@ -2550,6 +3000,7 @@ def build_reference(
             f"(valid 0..{n_sources - 1}, or {n_sources} with --target_coord to "
             f"force-add the target); increase --max_num_stars or pick a lower --tID"
         )
+    extent = None
     aper_radii_was_custom = aper_radii is not None
     if aper_radii_was_custom:
         unit = "fwhm" if scale else "pix"
@@ -2559,8 +3010,15 @@ def build_reference(
             f"annulus ({rin:g}, {rout:g}) {unit}"
         )
     else:
+        if annulus_pix is None:
+            extent = _reference_psf_extent(ref)
         aper_radii, rin, rout = gaia_aperture_radii(
-            ref, target_index, target_coord, annulus_pix=annulus_pix
+            ref,
+            target_index,
+            target_coord,
+            annulus_pix=annulus_pix,
+            annulus_gap=annulus_gap,
+            extent=extent,
         )
     # The default path above already queried (and cached) Gaia; for an explicit
     # aperture grid we only query when the overlay was requested. Reusing the
@@ -2630,6 +3088,8 @@ def build_reference(
     return dict(
         ref=ref,
         target_index=target_index,
+        identification_method=method,
+        psf_extent=extent,
         aper_radii=aper_radii,
         rin=rin,
         rout=rout,
@@ -2640,6 +3100,7 @@ def build_reference(
         nearby_cids=nearby_cids,
         nearby_sep_arcsec=nearby_sep_arcsec,
         nearby_sep_pix=nearby_sep_pix,
+        cutout_size=cutout_size,
     )
 
 
@@ -2664,6 +3125,7 @@ def photometry_sequence(
     centroid_method: str = CENTROID_METHOD,
     workers: int | None = None,
     chunksize: int = 1,
+    centroid_sample_files=(),
 ) -> SequenceParallel:
     """Parallel per-image photometry sequence (mirrors the notebook).
 
@@ -2673,38 +3135,47 @@ def photometry_sequence(
         Boolean array marking bad pixels (True = bad). Applied to all frames
         to mask detector defects before photometry.
     """
-    if n_stars_align is None:
-        n_stars_align = max_num_stars
-    blocks_list = [
-        blocks.Trim(ccd_trim_size_yx),
-        MaskBadPixels(bad_pixel_map),
-        # blocks.AutoSourceDetection(
-        blocks.PointSourceDetection(
-            n=max_num_stars,
-            min_area=min_area,
-            min_axis_ratio=min_axis_ratio,
-            min_separation=min_star_separation,
-            min_sources=2,
-        ),
-        # FilterPointSources(),
-        blocks.Cutouts(shape=cutout_size),
-        blocks.MedianEPSF(),
-        blocks.Gaussian2D(ref),
-    ]
-    if n_stars_align >= 3:
-        blocks_list.append(blocks.ComputeTransformTwirl(ref, n=n_stars_align))
-        blocks_list.append(
-            blocks.AlignReferenceSources(ref, discard_tolerance=ALIGN_DISCARD_TOLERANCE)
+    requested = len(ref.sources) if n_stars_align is None else n_stars_align
+    n_stars_align = min(requested, len(ref.sources), max_num_stars)
+    if n_stars_align < 3:
+        raise ValueError(
+            f"Alignment requires at least 3 stars; reference has {len(ref.sources)} "
+            f"sources, requested {requested}, max_num_stars={max_num_stars}"
         )
-    blocks_list.extend(
-        [
-            _centroid_block(centroid_method),
-            blocks.AperturePhotometry(aper_radii, scale=scale),
-            blocks.AnnulusBackground(rin=rin, rout=rout, scale=scale),
-            MeasurePeaks(radius=float(np.max(aper_radii)), scale=scale),
-            blocks.Del("data", "cutouts"),
+    if n_stars_align < requested:
+        logger.info(f"capping alignment stars from {requested} to {n_stars_align}")
+
+    def alignment_blocks():
+        return [
+            blocks.Trim(ccd_trim_size_yx),
+            MaskBadPixels(bad_pixel_map),
+            blocks.PointSourceDetection(
+                n=max_num_stars,
+                min_area=min_area,
+                min_axis_ratio=min_axis_ratio,
+                min_separation=min_star_separation,
+                min_sources=2,
+            ),
+            blocks.Cutouts(shape=cutout_size),
+            blocks.MedianEPSF(),
+            blocks.Gaussian2D(ref),
+            blocks.ComputeTransformTwirl(ref, n=n_stars_align),
+            blocks.AlignReferenceSources(
+                ref, discard_tolerance=ALIGN_DISCARD_TOLERANCE
+            ),
         ]
+
+    centroid = _photometry_centroid_block(
+        centroid_method, ref, centroid_sample_files, alignment_blocks
     )
+    blocks_list = alignment_blocks()
+    blocks_list += [
+        centroid,
+        blocks.AperturePhotometry(aper_radii, scale=scale),
+        blocks.AnnulusBackground(rin=rin, rout=rout, scale=scale),
+        MeasurePeaks(radius=float(np.max(aper_radii)), scale=scale),
+        blocks.Del("data", "cutouts"),
+    ]
 
     # Resolve the airmass header keyword from the telescope config so the header
     # keyword takes precedence over a hardcoded name (e.g. MuSCAT writes SECZ, not
@@ -2712,6 +3183,10 @@ def photometry_sequence(
     airmass_keyword = (
         getattr(getattr(ref, "telescope", None), "keyword_airmass", "AIRMASS")
         or "AIRMASS"
+    )
+    exposure_keyword = (
+        getattr(getattr(ref, "telescope", None), "keyword_exposure_time", "EXPTIME")
+        or "EXPTIME"
     )
 
     return SequenceParallel(
@@ -2745,6 +3220,9 @@ def photometry_sequence(
                 # every source's peak, for per-frame saturation screening
                 # (#55 A10); "_" keeps it out of the CSV columns.
                 _peaks=_frame_peaks,
+                # exposure time per frame, for the optional scintillation
+                # term in the per-star errors (#116)
+                _exptime=lambda im: _header_float(im.header, exposure_keyword),
             ),
         ],
     )
@@ -3118,9 +3596,9 @@ def run_band(
     ccd_trim_size_yx: tuple[int, int] = CCD_TRIM_SIZE_YX,
     max_num_stars: int = MAX_NUM_STARS,
     min_star_separation: float = MIN_STAR_SEPARATION,
-    cutout_size: int = CUTOUT_SIZE,
+    cutout_size: int | None = None,
     n_stars_align: int | None = None,
-    target_index_override: int | None = None,
+    target_index_override: int | Literal["append"] | None = None,
     target_pixel_override: np.ndarray | tuple[float, float] | None = None,
     target_pixel_fallback: np.ndarray | tuple[float, float] | None = None,
     cids: list[int] | None = None,
@@ -3132,6 +3610,7 @@ def run_band(
     edge_margin: int | None = EDGE_MARGIN_PIX,
     avoid_nearby_star: float | str | None = None,
     annulus_pix: tuple[float, float] | None = None,
+    annulus_gap: float | None = None,
     nan_imputation_method: str = "linear",
     bad_pixel_map: np.ndarray | None = None,
     centroid_method: str = CENTROID_METHOD,
@@ -3142,6 +3621,7 @@ def run_band(
     shared_reference: bool = False,
     keep_datacube: bool = False,
     precision: PrecisionOptions | None = None,
+    outcome: dict | None = None,
 ):
     """Full reduction for a single band. Returns a result dict or ``None``.
     PIXSCALE and saturation are read from the reference image header
@@ -3181,12 +3661,15 @@ def run_band(
         edge_margin=edge_margin,
         avoid_nearby_star=avoid_nearby_star,
         annulus_pix=annulus_pix,
+        annulus_gap=annulus_gap,
         bad_pixel_map=bad_pixel_map,
         centroid_method=centroid_method,
         source_indices=reference_source_indices,
+        require_alignment=True,
     )
     ref = reference["ref"]
     target_index = reference["target_index"]
+    cutout_size = reference.get("cutout_size") or cutout_size or CUTOUT_SIZE
 
     ref_band_star_ids: list[int] | None = None
     if ref_source_positions is not None:
@@ -3216,6 +3699,15 @@ def run_band(
                     f"maps {target_dist:.1f} px away in this band (> {_CROSSMATCH_TOLERANCE_PX} px); "
                     "using reference-band index"
                 )
+
+    if outcome is not None:
+        method = reference.get("identification_method")
+        if ref_source_positions is not None and method:
+            method = f"shared_reference_{method}"
+        outcome.update(
+            target_index=int(target_index),
+            identification_method=method,
+        )
 
     # Cross-match avoid_cids from ref-band index space -> this band's indices
     # via nearest-neighbor KDTree (ref_source_positions is pre-populated from
@@ -3342,6 +3834,27 @@ def run_band(
                     )
                     cids = None
 
+    phot = photometry_sequence(
+        ref,
+        reference["aper_radii"],
+        reference["rin"],
+        reference["rout"],
+        workers=workers,
+        chunksize=chunksize,
+        centroid_sample_files=files,
+        scale=reference["scale"],
+        ccd_trim_size_yx=ccd_trim_size_yx,
+        max_num_stars=max_num_stars,
+        min_star_separation=min_star_separation,
+        cutout_size=cutout_size,
+        n_stars_align=n_stars_align,
+        target_index=target_index,
+        min_area=min_area,
+        min_axis_ratio=min_axis_ratio,
+        bad_pixel_map=bad_pixel_map,
+        centroid_method=centroid_method,
+    )
+
     if shared_reference:
         radius = float(np.max(reference["aper_radii"]))
         if reference["scale"]:
@@ -3374,35 +3887,6 @@ def run_band(
             "avoid_cids may contain comparison stars only"
         )
 
-    requested_n_stars_align = n_stars_align if n_stars_align else len(ref.sources)
-    effective_n_stars_align = min(
-        requested_n_stars_align, len(ref.sources), max_num_stars
-    )
-    if effective_n_stars_align < requested_n_stars_align:
-        logger.info(
-            f"[{band}] capping alignment stars from {requested_n_stars_align} "
-            f"to {effective_n_stars_align} (max_num_stars={max_num_stars})"
-        )
-
-    phot = photometry_sequence(
-        ref,
-        reference["aper_radii"],
-        reference["rin"],
-        reference["rout"],
-        workers=workers,
-        chunksize=chunksize,
-        scale=reference["scale"],
-        ccd_trim_size_yx=ccd_trim_size_yx,
-        max_num_stars=max_num_stars,
-        min_star_separation=min_star_separation,
-        cutout_size=cutout_size,
-        n_stars_align=effective_n_stars_align,
-        target_index=target_index,
-        min_area=min_area,
-        min_axis_ratio=min_axis_ratio,
-        bad_pixel_map=bad_pixel_map,
-        centroid_method=centroid_method,
-    )
     phot.run(files)
 
     fluxes: Fluxes = phot.data[0].fluxes
@@ -3417,8 +3901,15 @@ def run_band(
             f"[{band}] no valid frames (all discarded); skipping "
             f"(alignment/source matching likely failed)"
         )
+        if outcome is not None:
+            outcome["failure_reason"] = "all frames discarded"
         return None
     fluxes.target = target_index
+    extent = reference.get("psf_extent")
+    if extent is not None and not reference["scale"]:
+        _warn_if_science_psf_reaches_annulus(
+            band, fluxes.data.get("fwhm"), ref.fwhm, extent.r99, reference["rin"]
+        )
 
     mapped_avoid, cids, saturated_over_time, target_saturated_fraction = (
         _screen_saturation_over_time(
@@ -3426,6 +3917,11 @@ def run_band(
         )
     )
     saturated_cids = sorted(set(saturated_cids) | set(saturated_over_time))
+
+    if precision is not None and precision.scintillation is not None:
+        fluxes = _apply_scintillation(
+            band, fluxes, phot, ref.telescope, precision.scintillation
+        )
 
     diff = differential_photometry(
         fluxes,
@@ -3438,7 +3934,26 @@ def run_band(
     )
     if diff is None:
         logger.warning(f"[{band}] no valid frames after cleaning; skipping")
+        if outcome is not None:
+            outcome["failure_reason"] = "no valid frames after cleaning"
         return None
+    _warn_if_edge_aperture(band, diff)
+    if outcome is not None:
+        comparisons = diff.comparisons
+        radius = _chosen_radius_pix(diff)
+        outcome.update(
+            comparison_stars=None
+            if comparisons is None
+            else [int(c) for c in comparisons],
+            aperture_index=int(diff.aperture),
+            aperture_radius_px=radius if np.isfinite(radius) else None,
+        )
+        valid = np.isfinite(diff.flux) & np.isfinite(diff.error) & (diff.error > 0)
+        if not np.any(valid):
+            outcome["failure_reason"] = (
+                "no finite differential flux with positive uncertainty"
+            )
+            return None
     budget = _band_noise_budget(band, diff, ref, reference)
 
     # Map the selected comparison star IDs back to the chosen band's index space for consistent logging
@@ -3518,7 +4033,7 @@ def _chosen_radius_pix(diff: Fluxes) -> float:
 def _band_noise_budget(band: str, diff: Fluxes, ref, reference: dict) -> dict | None:
     """Log expected noise by term next to the achieved scatter (muscatdb#445).
 
-    Returns the budget (values in ppt, see :func:`prose.precision.noise_budget`)
+    Returns the budget in ppt for the retained exposures
     or ``None`` when an input is missing; the light curve is never affected.
     """
     try:
@@ -3536,6 +4051,7 @@ def _band_noise_budget(band: str, diff: Fluxes, ref, reference: dict) -> dict | 
             read_noise=float(ref.read_noise),
             diff_flux=diff.flux,
             diff_error=diff.error,
+            scintillation=diff.metadata.get("scintillation_sigma", 0.0),
         )
     except (AttributeError, KeyError, TypeError, ValueError, IndexError) as exc:
         logger.warning(f"[{band}] noise budget unavailable ({exc})")
@@ -3543,12 +4059,76 @@ def _band_noise_budget(band: str, diff: Fluxes, ref, reference: dict) -> dict | 
     logger.info(
         f"[{band}] noise per point (ppt): photon {budget['photon_ppt']:.2f}, "
         f"sky {budget['sky_ppt']:.2f}, read {budget['read_ppt']:.2f}, "
-        f"comparisons {budget['comparison_ppt']:.2f} -> expected "
+        f"scintillation {budget['scintillation_ppt']:.2f}, comparisons {budget['comparison_ppt']:.2f} -> expected "
         f"{budget['expected_ppt']:.2f}; achieved {budget['achieved_ptp_ppt']:.2f} "
         f"point-to-point, {budget['achieved_std_ppt']:.2f} std "
         f"(ratio {budget['ratio']:.2f})"
     )
     return budget
+
+
+def _apply_scintillation(
+    band: str, fluxes: Fluxes, phot, telescope, coeff: float
+) -> Fluxes:
+    """Add the scintillation term to every star's errors (#116).
+
+    Uses each frame's airmass and exposure time and the telescope's diameter
+    and site altitude. A frame without a valid airmass or exposure time takes
+    the night's median. Store the per-exposure scatter alongside the corrected
+    errors so both follow the same frame cuts.
+    """
+    n_time = np.shape(fluxes.fluxes)[-1]
+    values = getattr(phot.data[0], "values", None) or {}
+    airmass = _filled_with_median(fluxes.data.get("airmass"), n_time, lambda a: a >= 1)
+    exposure = _filled_with_median(values.get("_exptime"), n_time, lambda t: t > 0)
+    diameter_cm = _float_or_nan(getattr(telescope, "diameter", None))
+    altitude = _float_or_nan(getattr(telescope, "altitude", None))
+    missing = [
+        name
+        for name, ok in (
+            ("airmass", airmass is not None),
+            ("exposure time", exposure is not None),
+            ("telescope diameter", np.isfinite(diameter_cm) and diameter_cm > 0),
+            ("site altitude", np.isfinite(altitude)),
+        )
+        if not ok
+    ]
+    if missing:
+        logger.warning(
+            f"[{band}] scintillation term not applied: no valid {', '.join(missing)}"
+        )
+        return fluxes
+    sigma = scintillation_sigma(diameter_cm / 100, exposure, airmass, altitude, coeff)
+    median = float(np.median(sigma))
+    message = (
+        f"[{band}] scintillation added to per-star errors: median "
+        f"{1e3 * median:.2f} ppt per frame (C_Y={coeff:g}, D={diameter_cm:g} cm, "
+        f"altitude={altitude:g} m, median airmass {np.median(airmass):.2f}, "
+        f"exposure {np.median(exposure):g} s)"
+    )
+    if getattr(telescope, "_default", False):
+        logger.warning(f"{message}; diameter and altitude are generic defaults")
+    else:
+        logger.info(message)
+    out = add_scintillation(fluxes, sigma)
+    out.data["_scintillation_sigma"] = sigma
+    return out
+
+
+def _filled_with_median(values, n_time: int, is_valid) -> np.ndarray | None:
+    """``values`` as a length-``n_time`` array with entries failing
+    ``is_valid`` (or non-finite) set to the median of the rest; ``None`` when
+    the length is wrong or no entry is valid."""
+    if values is None:
+        return None
+    array = np.asarray(values, dtype=float).reshape(-1)
+    if array.size != n_time:
+        return None
+    with np.errstate(invalid="ignore"):
+        valid = np.isfinite(array) & is_valid(array)
+    if not valid.any():
+        return None
+    return np.where(valid, array, np.median(array[valid]))
 
 
 def _too_sparse_comparisons(fluxes: Fluxes, target_index: int) -> np.ndarray:
@@ -3635,8 +4215,10 @@ def differential_photometry(
     nan_imputation_method : str, optional
         Method to impute NaN values in flux matrix. Default: "linear".
     keep_datacube : bool, optional
-        Attach the flux cube differencing ran on, with every star intact, as
+        Attach the flux cube differencing ran on, with every star kept, as
         ``diff.metadata["flux_datacube"]`` (see :mod:`prose.datacube`).
+        Samples flagged by per-star clipping keep their measured values and
+        are marked in its ``clipped`` mask.
     precision : PrecisionOptions, optional
         Comparison ensemble, aperture criterion and per-star clipping (see
         :mod:`prose.precision`). ``None`` keeps prose's own behaviour.
@@ -3671,9 +4253,12 @@ def differential_photometry(
     pool = np.all(np.isfinite(fluxes.fluxes), axis=(0, 2)) & ~too_sparse
     pool[[a for a in (avoid_cids or []) if 0 <= a < n_sources]] = False
     pool[target_index] = False
+    measured = fluxes
+    clip_mask = np.zeros(fluxes.fluxes.shape[1:], dtype=bool)
     if precision.clip_sigma is not None:
-        fluxes = _clip_comparison_outliers(fluxes, pool, precision)
-    imputed = fluxes
+        # The filled-in fluxes only steer ensemble and aperture selection;
+        # the light curve itself is differenced from the measured fluxes.
+        fluxes, clip_mask = _clip_comparison_outliers(fluxes, pool, precision)
     if cids is not None:
         valid_cids = [c for c in cids if 0 <= c < n_sources]
         dropped = [c for c in cids if c not in valid_cids]
@@ -3765,31 +4350,83 @@ def differential_photometry(
     else:
         diff = _precision_autodiff(fluxes, target_index, precision)
         _log_auto_comparisons(diff, keep, target_index)
+    if clip_mask.any():
+        diff = _difference_without_clipped(
+            diff,
+            fluxes,
+            measured,
+            clip_mask,
+            refit_aperture=precision.criterion != "check",
+        )
+    if "_scintillation_sigma" in getattr(diff, "data", {}):
+        diff.metadata["scintillation_sigma"] = float(
+            np.median(diff.data.pop("_scintillation_sigma"))
+        )
     diff.metadata["target_raw_flux"] = np.nanmedian(
         fluxes.fluxes[:, target_index], axis=-1
     )
     if keep_datacube:
-        diff.metadata["flux_datacube"] = datacube.capture(imputed, fluxes, pool)
+        diff.metadata["flux_datacube"] = datacube.capture(
+            measured, fluxes, pool, clipped=clip_mask
+        )
     return diff
+
+
+def _difference_without_clipped(
+    diff: Fluxes,
+    selected: Fluxes,
+    measured: Fluxes,
+    clipped: np.ndarray,
+    refit_aperture: bool,
+) -> Fluxes:
+    """Re-difference with each clipped comparison sample left out of its frame.
+
+    ``selected`` holds the fluxes the ensemble and aperture were chosen on
+    (clipped samples filled in, frames cut, unused stars masked);
+    ``measured`` is the same night before clipping and frame cuts. Clipped
+    samples of weighted comparisons get their measured values back and zero
+    weight in their own frame (#107). Under the ``target`` criterion the
+    aperture is re-chosen on the final light curves.
+    """
+    frames = np.isin(measured.time, selected.time)
+    weighted = np.any(np.asarray(diff.weights) > 0, axis=0)
+    excluded = clipped[:, frames] & weighted[:, None]
+    values = np.where(excluded[None], measured.fluxes[..., frames], selected.fluxes)
+    out = diff.copy()
+    out.fluxes, out.errors = ensemble_diff(
+        values, diff.weights, selected.errors, excluded
+    )
+    if refit_aperture:
+        out.aperture = out.best_aperture_index()
+    return out
 
 
 def _clip_comparison_outliers(
     fluxes: Fluxes, stars: np.ndarray, precision: PrecisionOptions
-) -> Fluxes:
-    """Replace single-star spikes in comparison check light curves (muscatdb#445)."""
+) -> tuple[Fluxes, np.ndarray]:
+    """Flag single-star spikes in comparison check light curves (muscatdb#445).
+
+    Returns fluxes with flagged samples filled in, used only to choose the
+    ensemble and aperture, and the ``(star, time)`` mask of flagged samples.
+    """
     clipped, flagged = clip_star_outliers(
-        fluxes.fluxes, stars, precision.clip_sigma, precision.clip_window
+        fluxes.fluxes,
+        stars,
+        precision.clip_sigma,
+        precision.clip_window,
+        errors=fluxes.errors,
     )
     per_star = flagged.sum(axis=-1)
     detail = ", ".join(f"{j}: {int(per_star[j])}" for j in np.flatnonzero(per_star))
     logger.info(
         f"per-star clipping (sigma={precision.clip_sigma:g}, "
         f"window={precision.clip_window}): {int(flagged.sum())} comparison "
-        f"sample(s) interpolated; per star: {detail or 'none'}"
+        f"sample(s) left out of their frame's ensemble; per star: "
+        f"{detail or 'none'}"
     )
     out = fluxes.copy()
     out.fluxes = clipped
-    return out
+    return out, flagged
 
 
 def _precision_autodiff(
@@ -5414,7 +6051,7 @@ def _detect_narrow_bands(data_dir: Path, target_name: str) -> list[str]:
 def _header_has_usable_wcs(header) -> bool:
     """Return True when a FITS header carries celestial WCS axes."""
     try:
-        return bool(getattr(WCS(header), "has_celestial", False))
+        return banzai_wcs_solved(header) is not False and has_celestial_wcs(WCS(header))
     except Exception:
         return False
 
@@ -5747,7 +6384,11 @@ def _resolve_simbad_target(name: str) -> SkyCoord:
     result = simbad.query_object(name)
     if result is None or len(result) == 0:
         raise ValueError(f"Simbad returned no result for '{name}'")
-    return SkyCoord(result["ra"][0], result["dec"][0], unit=u.deg, frame="icrs")
+    if "ra" in result.colnames:
+        return SkyCoord(result["ra"][0], result["dec"][0], unit=u.deg, frame="icrs")
+    return SkyCoord(
+        result["RA"][0], result["DEC"][0], unit=(u.hourangle, u.deg), frame="icrs"
+    )
 
 
 # Gaia search radius around the input coordinate when identifying the target.
@@ -5802,20 +6443,26 @@ def resolve_target_at_epoch(target_coord: SkyCoord, obs_time: Time | None) -> Sk
         )
         return target_coord
     try:
-        table = gaia_query(
-            target_coord,
-            2 * TARGET_GAIA_SEARCH_ARCSEC / 3600.0,
-            "*",
-            limit=TARGET_GAIA_QUERY_LIMIT,
-        )
-        gaia = normalize_gaia_columns(table.to_pandas())
+        radius = TARGET_GAIA_SEARCH_ARCSEC / 60.0
+        rows = cached_gaia_cone(target_coord, radius)
+        live_query = rows is None
+        if live_query:
+            rows = gaia_query(
+                target_coord,
+                2 * TARGET_GAIA_SEARCH_ARCSEC / 3600.0,
+                "*",
+                limit=TARGET_GAIA_QUERY_LIMIT,
+            ).to_pandas()
+        else:
+            rows = _rows_within(rows, target_coord, radius)
+        gaia = normalize_gaia_columns(rows)
     except Exception as exc:  # noqa: BLE001 - network/catalog errors degrade
         logger.warning(
             f"Gaia query for target identification failed ({exc}); using the "
             "input coordinate without proper-motion propagation"
         )
         return target_coord
-    if len(gaia) >= TARGET_GAIA_QUERY_LIMIT:
+    if live_query and len(gaia) >= TARGET_GAIA_QUERY_LIMIT:
         logger.warning(
             f"Gaia target search hit its {TARGET_GAIA_QUERY_LIMIT}-row limit "
             "(brightest first); a faint target may be missing from it"
@@ -5846,6 +6493,13 @@ def resolve_target_at_epoch(target_coord: SkyCoord, obs_time: Time | None) -> Sk
     return coord
 
 
+def parse_target_coord(values) -> SkyCoord:
+    """``--target_coord RA Dec``: sexagesimal (RA in hours) or decimal degrees."""
+    ra_str, dec_str = values
+    unit = (u.hourangle, u.deg) if ":" in str(ra_str) else u.deg
+    return SkyCoord(ra_str, dec_str, frame="icrs", unit=unit)
+
+
 def _calibration_args(
     args: argparse.Namespace, calib_dir: Path, bands: list[str] | None
 ) -> list[str]:
@@ -5860,6 +6514,13 @@ def _calibration_args(
     if bands:
         calib_args.extend(["--bands", *bands])
     calib_args.extend(["--solve_wcs", args.wcs_method])
+    if getattr(args, "target_coord", None) is not None:
+        # The plate solve uses it as its position hint: the header pointing
+        # can be a fixed placeholder far from the field (#99).
+        coord = parse_target_coord(args.target_coord)
+        calib_args.extend(
+            ["--target_coord", f"{coord.ra.deg:.8f}", f"{coord.dec.deg:.8f}"]
+        )
     if args.test_run:
         calib_args.extend(
             ["--test_run", "--test_run_frames", str(args.test_run_frames)]
@@ -6053,9 +6714,12 @@ def _add_precision_args(ap: argparse.ArgumentParser) -> None:
         dest="clip_star_sigma",
         type=float,
         default=None,
-        help="Replace comparison-star samples more than this many sigma from a "
-        "running median of their check light curve (e.g. cosmic rays) by "
-        "interpolation, before differencing. Off by default; 5 is a sensible value.",
+        help="Leave comparison-star samples more than this many sigma from a "
+        "running median of their check light curve (e.g. cosmic rays) out of "
+        "that frame's comparison ensemble. Off by default; 5 is a sensible "
+        "value. On a cloudy night with only a few comparison stars it can "
+        "increase the light-curve scatter, because leaving one star out "
+        "changes that frame's ensemble a lot; compare with a run without it.",
     )
     ap.add_argument(
         "--clip_star_window",
@@ -6065,6 +6729,20 @@ def _add_precision_args(ap: argparse.ArgumentParser) -> None:
         default=DEFAULT_CLIP_WINDOW,
         help="Running-median window, in frames, for --clip_star_sigma "
         "(default: %(default)s).",
+    )
+    ap.add_argument(
+        "--scintillation",
+        nargs="?",
+        type=float,
+        const=DEFAULT_SCINTILLATION_COEFF,
+        default=None,
+        metavar="C_Y",
+        help="Add atmospheric scintillation (Osborn et al. 2015) to every "
+        "star's flux errors, from each frame's airmass and exposure time and "
+        "the telescope's diameter and altitude. The optional value is the "
+        f"empirical coefficient C_Y (default {DEFAULT_SCINTILLATION_COEFF:g}, "
+        "the median site; about 1.3-1.8). Off by default. Affects the error "
+        "column, --clip_star_sigma and --comp_criterion check.",
     )
 
 
@@ -6076,6 +6754,7 @@ def precision_options_from_args(args: argparse.Namespace) -> PrecisionOptions:
         min_flux_fraction=args.comp_min_flux_frac,
         clip_sigma=args.clip_star_sigma,
         clip_window=args.clip_star_window,
+        scintillation=args.scintillation,
     )
 
 
@@ -6158,7 +6837,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         choices=["position", "quality", "time"],
         default="position",
         help="Reference-frame selection strategy: 'position' (default, "
-        "unchanged legacy behavior -- first frame for self-reference, "
+        "first choice is the first frame for self-reference, "
         "middle frame for --ref_band) or 'quality' (fast header + pixel "
         "quality pre-check picks the sharpest, cleanest available frame) "
         "or 'time' (requires --ref_time: each band uses its frame closest "
@@ -6216,9 +6895,22 @@ def parse_args(argv=None) -> argparse.Namespace:
         dest="annulus_pix",
         type=parse_pair,
         default=None,
-        help="Custom fixed sky annulus 'RIN,ROUT' in pixels (default: 20,30). "
-        "Bypasses the default FWHM-based nominal ring but still shifts "
-        "inward to exclude contaminants.",
+        help="Custom fixed sky annulus 'RIN,ROUT' in pixels (default: "
+        "sized from the PSF light, starting --annulus_gap outside apertures up "
+        f"to {APER_MAX_R99:g} x r99, with >= {SKY_AREA_RATIO:g}x their area). "
+        "Still shifts inward to exclude contaminants.",
+    )
+    ap.add_argument(
+        "--annulus_gap",
+        "--annulus-gap",
+        dest="annulus_gap",
+        type=parse_gap,
+        default=None,
+        help="Minimum separation in pixels between the largest automatic "
+        "aperture radius and the inner sky annulus, reduced with a warning when "
+        f"a neighbour leaves no room (default: {ANNULUS_GAP_R99:g} x r99, at "
+        f"least {ANNULUS_GAP_PIX:g} px). Not allowed with --aper_radii or "
+        "--annulus_pix.",
     )
     ap.add_argument("--glob", default="*.fits", help="FITS glob pattern.")
     ap.add_argument(
@@ -6330,16 +7022,18 @@ def parse_args(argv=None) -> argparse.Namespace:
         type=int,
         default=None,
         dest="n_stars_align",
-        help="Number of stars used for image alignment (default: same as "
+        help="Number of stars used for image alignment (minimum 3; default: same as "
         "--max_num_stars).",
     )
     ap.add_argument(
         "--cutout_size",
         "--cutout-size",
         type=int,
-        default=CUTOUT_SIZE,
+        default=None,
         dest="cutout_size",
-        help="Side length in pixels of star cutouts (default: %(default)s).",
+        help="Side length in pixels of star cutouts (default: automatic, "
+        f"starting at {CUTOUT_SIZE} px and grown to span "
+        "+/-2.5 FWHM of the reference stars).",
     )
     ap.add_argument(
         "--display_stack_nframes",
@@ -6576,6 +7270,10 @@ def parse_args(argv=None) -> argparse.Namespace:
         help="Frames per multiprocessing task batch (default: 1)",
     )
     args = ap.parse_args(argv)
+    if args.n_stars_align is not None and args.n_stars_align < 3:
+        ap.error("--n_stars_align must be at least 3")
+    if args.max_num_stars < 3:
+        ap.error("--max_num_stars must be at least 3 for alignment")
     if args.workers is not None and args.workers < 1:
         ap.error("--workers must be positive")
     if args.chunksize < 1:
@@ -6596,6 +7294,10 @@ def parse_args(argv=None) -> argparse.Namespace:
             f"max aperture radius ({args.aper_radii.max():g}) must be <= "
             f"inner sky annulus radius ({args.annulus[0]:g})"
         )
+    if args.aper_radii is not None or args.annulus_pix is not None:
+        if args.annulus_gap is not None:
+            ap.error("--annulus_gap requires automatic aperture and sky annulus radii")
+        args.annulus_gap = 0.0
     if args.ref_time is not None and args.ref_select != "time":
         ap.error("--ref_time requires --ref_select time")
     if args.ref_select == "time":
@@ -6685,11 +7387,54 @@ def main(argv=None) -> int:
 
     logger.info(f"args: {vars(args)}")
 
+    explicit_bands = args.bands is not None
     if args.bands is None:
         args.bands = _detect_narrow_bands(args.data_dir, args.target_name)
         logger.info(f"bands: {args.bands}")
     else:
         logger.info(f"bands: {args.bands} (explicit)")
+
+    records = {
+        band: dict(
+            outcome="failed",
+            target_index=None,
+            identification_method=None,
+            comparison_stars=None,
+            aperture_index=None,
+            aperture_radius_px=None,
+            failure_reason=None,
+        )
+        for band in args.bands
+    }
+    failure_reason = "reduction interrupted"
+    path = args.results_dir / "band_outcomes.json"
+    path.unlink(missing_ok=True)
+    try:
+        return _reduce(args, records, t0, explicit_bands)
+    except Exception as exc:
+        failure_reason = str(exc) or type(exc).__name__
+        raise
+    finally:
+        for record in records.values():
+            if record["outcome"] == "failed" and not record["failure_reason"]:
+                record["failure_reason"] = failure_reason
+        report = dict(
+            version=1, target=args.target_name, test_run=args.test_run, bands=records
+        )
+        temporary = path.with_suffix(f".{os.getpid()}.tmp")
+        try:
+            temporary.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def _reduce(args, records, t0, explicit_bands):
+    def abort(reason):
+        logger.error(reason)
+        for record in records.values():
+            record["failure_reason"] = reason
+        return 1
 
     sciences = {}
     filepath_to_obslog = {}
@@ -6726,8 +7471,7 @@ def main(argv=None) -> int:
             files = sorted(args.data_dir.rglob(args.glob))
         logger.info(f"found {len(files)} FITS files in {args.data_dir}")
         if not files:
-            logger.error("no FITS files found; aborting")
-            return 1
+            return abort("no FITS files found; aborting")
         instrume = inst_obslog if inst_obslog in INSTRUMENT_FILTER_ALIASES else ""
         inst_aliases = INSTRUMENT_FILTER_ALIASES.get(instrume)
         sciences = read_filename_per_band(
@@ -6736,42 +7480,43 @@ def main(argv=None) -> int:
 
     active_bands = [b for b in args.bands if sciences.get(b)]
     if not active_bands:
-        logger.error(f"no frames for target={args.target_name}; aborting")
-        return 1
+        return abort(f"no frames for target={args.target_name}; aborting")
+
+    if not explicit_bands:
+        # Auto-detection supplies a search list (e.g. for a single-filter camera).
+        for band in list(records):
+            if band not in active_bands:
+                del records[band]
 
     # header metadata for naming, time conversion
     probe = FITSImage(sciences[active_bands[0]][0]).header
     instrument = get_instrument(probe)
 
     if args.site is not None and instrument not in MULTISITE_INSTRUMENTS:
-        logger.error(
+        return abort(
             f"--site can only be specified when instrument is one of "
             f"{sorted(MULTISITE_INSTRUMENTS)} (found '{instrument}')"
         )
-        return 1
 
     if args.mode is not None and instrument not in MULTISITE_MODES:
-        logger.error(
+        return abort(
             f"--mode can only be specified when instrument is one of "
             f"{sorted(MULTISITE_MODES)} (found '{instrument}')"
         )
-        return 1
 
     if args.telescope is not None and instrument not in MULTISITE_INSTRUMENTS:
-        logger.error(
+        return abort(
             f"--telescope can only be specified when instrument is one of "
             f"{sorted(MULTISITE_INSTRUMENTS)} (found '{instrument}')"
         )
-        return 1
 
     if instrument in MULTISITE_INSTRUMENTS and args.site:
         site_to_match = args.site.lower()
         allowed_sites = MULTISITE_SITES.get(instrument, ())
         if site_to_match not in allowed_sites:
-            logger.error(
+            return abort(
                 f"Invalid site '{args.site}' for {instrument}. Must be one of {allowed_sites}"
             )
-            return 1
 
         filtered_sciences = {}
         for b, fs in sciences.items():
@@ -6848,10 +7593,9 @@ def main(argv=None) -> int:
         mode_to_match = args.mode.lower()
         allowed_modes = MULTISITE_MODES[instrument]
         if mode_to_match not in allowed_modes:
-            logger.error(
+            return abort(
                 f"Invalid mode '{args.mode}' for {instrument}. Must be one of {allowed_modes}"
             )
-            return 1
 
         filtered_sciences = {}
         for b, fs in sciences.items():
@@ -6912,11 +7656,10 @@ def main(argv=None) -> int:
                 before=args.exclude_before_jd,
             )
             if not active_bands:
-                logger.error(
+                return abort(
                     f"no frames remain for target={args.target_name} after "
                     "--exclude_after_jd/--exclude_before_jd; aborting"
                 )
-                return 1
 
     # --ref_select time: resolved once from the full frame span (before any
     # --test_run windowing narrows it) so a clock time lands on the same day.
@@ -6928,8 +7671,7 @@ def main(argv=None) -> int:
                 time_ref_jd = _ref_jd_from_spec(args.ref_time, sciences)
             sciences = _test_run_window(sciences, args.refid, nrf, ref_jd=time_ref_jd)
         except ValueError as e:
-            logger.error(str(e))
-            return 1
+            return abort(str(e))
         logger.info(f"test-run: limiting to {nrf} frames per band (refid={args.refid})")
 
     active_bands = [b for b in args.bands if sciences.get(b)]
@@ -6943,13 +7685,11 @@ def main(argv=None) -> int:
             if args.mode:
                 details.append(f"mode={args.mode}")
             details_str = " and ".join(details)
-            logger.error(
-                f"no frames for target={args.target_name} at {details_str}; aborting"
-            )
+            abort(f"no frames for target={args.target_name} at {details_str}; aborting")
             if args.mode:
                 raise SystemExit(1)
         else:
-            logger.error(f"no frames for target={args.target_name}; aborting")
+            return abort(f"no frames for target={args.target_name}; aborting")
         return 1
 
     probe = FITSImage(sciences[active_bands[0]][0]).header
@@ -7064,13 +7804,12 @@ def main(argv=None) -> int:
                 args.wcs_method == "astrometry.net"
                 and not os.environ.get("ASTROMETRY_NET_API_KEY", "").strip()
             ):
-                logger.error(
+                return abort(
                     f"{calib_label}: --wcs_method astrometry.net requires the "
                     "ASTROMETRY_NET_API_KEY environment variable, which is not "
                     "set. Either export ASTROMETRY_NET_API_KEY, or re-run with "
                     "--wcs_method twirl (twirl+Gaia, no API key needed)."
                 )
-                return 1
             logger.info(f"{calib_label}: running calibration")
             calibration_bands = (
                 list(args.bands) if set(args.bands).issubset(default_bands) else None
@@ -7086,15 +7825,12 @@ def main(argv=None) -> int:
             try:
                 ret = calib_mod.main(calib_args)
             except ValueError as e:  # e.g. --refid absent from the raw frames
-                logger.error(f"{calib_label} calibration failed: {e}")
-                return 1
+                return abort(f"{calib_label} calibration failed: {e}")
             if ret != 0:
-                logger.error(f"{calib_label} calibration failed")
-                return 1
+                return abort(f"{calib_label} calibration failed")
             calibrated_files = sorted(calib_dir.glob("*_calibrated.fits"))
         if not calibrated_files:
-            logger.error(f"{calib_label}: no calibrated frames found")
-            return 1
+            return abort(f"{calib_label}: no calibrated frames found")
         logger.info(f"{calib_label}: {len(calibrated_files)} calibrated frames")
         sciences = read_filename_per_band(
             calibrated_files,
@@ -7116,12 +7852,11 @@ def main(argv=None) -> int:
                 before=args.exclude_before_jd,
             )
             if not active_bands:
-                logger.error(
+                return abort(
                     f"{calib_label}: no frames remain for target="
                     f"{args.target_name} after --exclude_after_jd/"
                     "--exclude_before_jd; aborting"
                 )
-                return 1
         if args.test_run:
             nrf = args.test_run_frames
             try:
@@ -7131,16 +7866,14 @@ def main(argv=None) -> int:
                     sciences, args.refid, nrf, ref_jd=time_ref_jd
                 )
             except ValueError as e:
-                logger.error(str(e))
-                return 1
+                return abort(str(e))
         counts = {b: len(sciences.get(b, [])) for b in args.bands}
         logger.info(f"frames per band: {counts}")
         active_bands = [b for b in args.bands if sciences.get(b)]
         if not active_bands:
-            logger.error(
+            return abort(
                 f"{calib_label}: no calibrated frames for target={args.target_name}; aborting"
             )
-            return 1
         probe = FITSImage(sciences[active_bands[0]][0]).header
         instrument = get_instrument(probe)
     date = date_from_header(probe)
@@ -7150,13 +7883,7 @@ def main(argv=None) -> int:
     )
 
     if args.target_coord is not None:
-        ra_str, dec_str = args.target_coord
-        if ":" in ra_str:
-            target_coord = SkyCoord(
-                ra_str, dec_str, frame="icrs", unit=(u.hourangle, u.deg)
-            )
-        else:
-            target_coord = SkyCoord(ra_str, dec_str, frame="icrs", unit=u.deg)
+        target_coord = parse_target_coord(args.target_coord)
         logger.info(f"target_coord from --target_coord: {target_coord}")
     else:
         mast_name = _normalize_toi_name(args.target_name)
@@ -7227,7 +7954,9 @@ def main(argv=None) -> int:
             ordered_bands.insert(0, ref_band)
 
     band_results = {}
-    failures: dict[str, str] = {}  # band -> short reason
+    failures = {
+        band: "no matching frames" for band in records if band not in active_bands
+    }
     ref_source_positions: np.ndarray | None = None
     inferred_target_positions: list[np.ndarray] = []
     inferred_target_bands: list[str] = []
@@ -7248,6 +7977,7 @@ def main(argv=None) -> int:
                 )
         bad_pixel_map = load_bad_pixel_map(args.bad_pixel_map, ref_image=ref_image)
 
+    positional_indices = {}
     selected_ref_files = {}
     ref_selection_diagnostics: dict[str, dict] = {}
     # Memoized by file-list identity (not per output band): with --ref_band,
@@ -7264,8 +7994,7 @@ def main(argv=None) -> int:
                     args.ref_time, {b: sciences[b] for b in ordered_bands}
                 )
         except ValueError as e:
-            logger.error(str(e))
-            return 1
+            return abort(str(e))
         logger.info(
             f"ref_select=time: reference time {Time(time_ref_jd, format='jd').isot} "
             f"UT (JD {time_ref_jd:.6f})"
@@ -7281,8 +8010,7 @@ def main(argv=None) -> int:
             try:
                 refid, offset_s = _closest_frame_by_jd(ref_files, time_ref_jd)
             except ValueError as e:
-                logger.error(f"[{band}] ref_select=time: {e}")
-                return 1
+                return abort(f"[{band}] ref_select=time: {e}")
             chosen = Path(ref_files[refid])
             logger.info(
                 f"[{band}] ref_select=time: chose {chosen.name} "
@@ -7312,7 +8040,7 @@ def main(argv=None) -> int:
                             ccd_trim_size_yx=args.ccd_trim_size_yx,
                             max_num_stars=args.max_num_stars,
                             min_star_separation=args.min_star_separation,
-                            cutout_size=args.cutout_size,
+                            cutout_size=args.cutout_size or CUTOUT_SIZE,
                             min_area=args.min_star_area,
                             min_axis_ratio=args.min_axis_ratio,
                             bad_pixel_map=bad_pixel_map,
@@ -7353,16 +8081,30 @@ def main(argv=None) -> int:
             refid = default_refid
             diag = {"method": "position"}
 
+        if (
+            diag.get("method", "").startswith("position")
+            and instrument in BANZAI_QUALITY_INSTRUMENTS
+            and target_coord is not None
+        ):
+            owner = band if self_reference else ref_band
+            if owner not in positional_indices:
+                positional_indices[owner] = _solved_positional_reference(
+                    ref_files, refid, target_coord
+                )
+            refid = positional_indices[owner]
+            if refid != default_refid:
+                logger.info(
+                    f"[{band}] using solved BANZAI reference {Path(ref_files[refid]).name}"
+                )
         refid = min(refid, len(ref_files) - 1)
         selected_ref_files[band] = ref_files[refid]
-        ref_selection_diagnostics[band] = diag
+        ref_selection_diagnostics[band] = {**diag, "chosen_path": ref_files[refid]}
 
     if self_reference and args.refid is not None and args.ref_select != "time":
         try:
             _check_refid_exptime_consistency(selected_ref_files)
         except ValueError as e:
-            logger.error(str(e))
-            return 1
+            return abort(str(e))
 
     ref_wcs_ok_by_band: dict[str, bool] = {}
     if self_reference and args.tID is None and target_coord is not None:
@@ -7423,6 +8165,7 @@ def main(argv=None) -> int:
     # after the other bands, with the target pixel those bands found.
     pending = list(ordered_bands)
     deferred: dict[str, TargetNotFoundError] = {}
+    alternate_references = {}
     while pending:
         band = pending.pop(0)
         if band in deferred and not inferred_target_positions:
@@ -7432,11 +8175,20 @@ def main(argv=None) -> int:
         band_files = sciences[band]
         selection_diag = ref_selection_diagnostics.get(band, {})
         reference_source_indices = selection_diag.get("persistent_source_indices")
-        target_index_override = args.tID
+        target_index_override = selection_diag.get("target_index_override", args.tID)
         if args.tID is not None and reference_source_indices is not None:
-            target_index_override = selection_diag.get(
-                "protected_source_new_index", args.tID
-            )
+            # --tID is read in the numbered chart's anchor labels (#93).
+            try:
+                target_index_override = map_tid_to_kept(
+                    args.tID,
+                    reference_source_indices,
+                    selection_diag["persistence"]["detected"],
+                    has_target_coord=target_coord is not None,
+                )
+            except ValueError as exc:
+                logger.error(f"[{band}] {exc}")
+                failures[band] = str(exc)
+                continue
         target_pixel_override = _target_pixel_override_for_band(
             args.tID,
             self_reference,
@@ -7482,6 +8234,7 @@ def main(argv=None) -> int:
                 edge_margin=args.edge_margin,
                 avoid_nearby_star=args.avoid_nearby_star,
                 annulus_pix=args.annulus_pix,
+                annulus_gap=args.annulus_gap,
                 nan_imputation_method=args.nan_imputation_method,
                 bad_pixel_map=bad_pixel_map,
                 centroid_method=args.centroid_method,
@@ -7492,7 +8245,40 @@ def main(argv=None) -> int:
                 shared_reference=not self_reference,
                 keep_datacube=args.save_flux_datacube and not args.test_run,
                 precision=precision_options_from_args(args),
+                outcome=records[band],
             )
+        except SparseReferenceError as exc:
+            owner = band if self_reference else ref_band
+            current = selected_ref_files[band]
+            if args.refid is None and owner not in alternate_references:
+                alternate_references[owner] = _alternate_reference_files(
+                    sciences[owner], current, selection_diag
+                )
+            candidates = alternate_references.get(owner)
+            alternate = next(candidates, None) if candidates is not None else None
+            if alternate is None:
+                logger.error(f"[{band}] {Path(current).name}: {exc}")
+                failures[band] = "insufficient reference sources"
+                continue
+
+            logger.warning(
+                f"[{band}] {Path(current).name}: {exc}. Trying {Path(alternate).name}"
+            )
+            for affected in [band] if self_reference else ordered_bands:
+                selected_ref_files[affected] = alternate
+                ref_selection_diagnostics[affected] = {
+                    "method": "alternate after sparse reference",
+                    "chosen_path": alternate,
+                    "target_index_override": (
+                        "append" if target_index_override == "append" else args.tID
+                    ),
+                }
+            if band in ref_wcs_ok_by_band:
+                ref_wcs_ok_by_band[band] = _reference_file_has_usable_wcs(
+                    alternate, target_coord
+                )
+            pending.insert(0, band)
+            continue
         except TargetNotFoundError as exc:
             if getattr(exc, "ref", None) is not None:
                 try:
@@ -7522,15 +8308,20 @@ def main(argv=None) -> int:
             continue
         except Exception as exc:  # noqa: BLE001 - one bad band must not kill the run
             logger.exception(f"[{band}] reduction failed: {exc}")
-            failures[band] = f"{type(exc).__name__}"
+            failures[band] = f"{type(exc).__name__}: {exc}"
             continue
         if res is None:
             logger.error(f"[{band}] reduction produced no output; marking band failed")
-            failures[band] = "no output"
+            failures[band] = records[band]["failure_reason"] or "no output"
             continue
         unmatched_paths[band].unlink(missing_ok=True)
         band_results[band] = res
-        if args.tID is None and self_reference and ref_wcs_ok_by_band.get(band, False):
+        # A WCS match uses the final reference solution, including a Gaia
+        # refit. A position borrowed from another band is not a new measurement.
+        if self_reference and records[band]["identification_method"] in (
+            "wcs_match",
+            "added_at_trusted_wcs",
+        ):
             target_pos = np.asarray(
                 res["ref"].sources[int(res["target_index"])].coords, dtype=float
             )
@@ -7566,10 +8357,12 @@ def main(argv=None) -> int:
 
     # Retried bands finish last; restore the requested band order for outputs.
     band_results = {b: band_results[b] for b in ordered_bands if b in band_results}
+    for band, reason in failures.items():
+        records[band]["failure_reason"] = reason
     elapsed = time_module.time() - t0
     if not band_results:
         logger.error(
-            f"photometry FAILED: 0/{len(ordered_bands)} bands reduced "
+            f"photometry FAILED: 0/{len(records)} bands reduced "
             f"({elapsed:.0f}s elapsed); {_format_failures(failures)}"
         )
         return 1
@@ -7611,6 +8404,9 @@ def main(argv=None) -> int:
                 csv_path, index=False
             )
             logger.info(f"wrote {csv_path}")
+        records[band].update(
+            outcome="usable", target_index=int(r["target_index"]), failure_reason=None
+        )
 
         if args.plots in ("all", "reference"):
             plot_ref_image(
@@ -7909,17 +8705,24 @@ def main(argv=None) -> int:
     try:
         target_ref_band = ref_band if ref_band is not None else active_bands[0]
         selection_path = args.results_dir / f"{stem_multi}_ref_selection.txt"
+        report_bands = [target_ref_band]
+        if self_reference:
+            report_bands.extend(
+                b
+                for b in ordered_bands
+                if b != target_ref_band and b in alternate_references
+            )
         selection_path.write_text(
-            format_ref_selection_report(
-                target_ref_band,
-                ref_selection_diagnostics.get(target_ref_band, {"method": "position"}),
+            "\n".join(
+                format_ref_selection_report(b, ref_selection_diagnostics[b])
+                for b in report_bands
             )
         )
         logger.info(f"wrote {selection_path}")
     except Exception as e:
         logger.warning(f"could not write reference selection report: {e}")
 
-    return _final_status(band_results, failures, len(ordered_bands), elapsed)
+    return _final_status(band_results, failures, len(records), elapsed)
 
 
 def _format_failures(failures: dict[str, str]) -> str:

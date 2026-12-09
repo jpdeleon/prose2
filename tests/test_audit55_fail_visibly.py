@@ -2,6 +2,7 @@
 fail visibly instead of logging success and exiting 0."""
 
 import logging
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -146,8 +147,9 @@ def _run_two_band_main(tmp_path, monkeypatch, run_band):
     return [*argv, "--plots", "none"]
 
 
+@pytest.mark.parametrize("header_has_wcs", [True, False], ids=["header", "gaia_refit"])
 def test_band_missing_target_is_retried_with_later_band_position(
-    tmp_path, monkeypatch, caplog
+    tmp_path, monkeypatch, caplog, header_has_wcs
 ):
     calls = []
 
@@ -155,9 +157,13 @@ def test_band_missing_target_is_retried_with_later_band_position(
         calls.append((band, kw.get("target_pixel_fallback")))
         if band == "gp" and kw.get("target_pixel_fallback") is None:
             rp.find_target_index(_Ref(), None)
+        kw["outcome"]["identification_method"] = (
+            "wcs_match" if band == "ip" else "other_band_pixel"
+        )
         return {"ref": _Ref(), "target_index": 0}
 
     argv = _run_two_band_main(tmp_path, monkeypatch, run_band)
+    monkeypatch.setattr(rp, "_reference_file_has_usable_wcs", lambda *a: header_has_wcs)
     with caplog.at_level(logging.INFO, logger="prose_run_photometry"):
         with pytest.raises(_Stop):  # reached the export step: no band failed
             rp.main(argv)
@@ -246,3 +252,159 @@ def test_unmatched_chart_uses_anchor_ids_and_frame_number(tmp_path, monkeypatch)
     assert labels == [("1", (3, 8)), ("4", (6, 8))]
     assert "--refid 1480" in titles[-1]
     assert path.read_bytes().startswith(b"\x89PNG")
+
+
+@pytest.mark.parametrize("explicit,expected", [(False, [1, 2, 3]), (True, [1])])
+def test_main_retries_sparse_automatic_reference_only(
+    tmp_path, monkeypatch, caplog, explicit, expected
+):
+    for number in (1, 2, 3):
+        _write_sinistro_frame(tmp_path / f"science-20250416-{number:04}-e91.fits")
+    seen = []
+
+    def reduce_band(band, files, ref_file, *args, **kwargs):
+        seen.append(rp._fits_file_number(ref_file))
+        raise rp.SparseReferenceError("reference has 2 sources")
+
+    monkeypatch.setattr(rp, "run_band", reduce_band)
+    monkeypatch.setattr(rp, "resolve_target_at_epoch", lambda coord, _: coord)
+    args = _argv(tmp_path) + (["--refid", "1"] if explicit else [])
+    assert rp.main(args) == 1
+    assert seen == expected
+    assert "insufficient reference sources" in caplog.text
+
+
+def test_alignment_catalog_requirement_precedes_psf_fit():
+    from prose import Image
+    from prose.core import Sources
+
+    for count in (0, 1, 2, 3):
+        image = Image(_sources=Sources(np.arange(count * 2).reshape((count, 2))))
+        block = rp.RequireAlignmentSources()
+        if count < 3:
+            with pytest.raises(
+                rp.SparseReferenceError, match=f"reference has {count} sources"
+            ):
+                block.run(image)
+        else:
+            block.run(image)
+
+
+def test_shared_sparse_reference_replacement_is_used_for_all_bands(
+    tmp_path, monkeypatch
+):
+    for band in ("gp", "rp"):
+        for number in (1, 2, 3):
+            _write_sinistro_frame(
+                tmp_path / f"{band}-20250416-{number:04}-e91.fits", band
+            )
+    seen = []
+
+    def reduce_band(band, files, ref_file, *args, **kwargs):
+        seen.append((band, Path(ref_file).name))
+        if rp._fits_file_number(ref_file) == 2:
+            raise rp.SparseReferenceError("reference has 2 sources")
+        return None
+
+    monkeypatch.setattr(rp, "run_band", reduce_band)
+    monkeypatch.setattr(rp, "resolve_target_at_epoch", lambda coord, _: coord)
+    rp.main(_argv(tmp_path) + ["--bands", "gp", "rp", "--ref_band", "gp"])
+    assert seen == [
+        ("gp", "gp-20250416-0002-e91.fits"),
+        ("gp", "gp-20250416-0001-e91.fits"),
+        ("rp", "gp-20250416-0001-e91.fits"),
+    ]
+
+
+@pytest.mark.parametrize("n,code", [(4, 0), (3, rp.EXIT_PARTIAL_FAILURE), (0, 1)])
+def test_requested_band_outcomes(tmp_path, monkeypatch, n, code):
+    import json
+
+    from prose import Fluxes
+
+    bands = ["gp", "rp", "ip", "zs"]
+    for band in bands[:n]:
+        _write_sinistro_frame(tmp_path / f"{band}.fits", band)
+
+    def reduce(band, files, *args, outcome, **kwargs):
+        outcome.update(
+            identification_method="explicit_index",
+            comparison_stars=[1],
+            aperture_index=0,
+            aperture_radius_px=3.0,
+        )
+        diff = Fluxes(np.ones(3), time=np.arange(3.0), errors=np.ones(3))
+        return dict(
+            target_index=0, diff=diff, ref=rp.SimpleNamespace(header={}), files=files
+        )
+
+    monkeypatch.setattr(rp, "run_band", reduce)
+    monkeypatch.setattr(rp, "resolve_target_at_epoch", lambda coord, _: coord)
+    monkeypatch.setattr(rp, "compute_bjd_tdb", lambda diff, *a: diff.time)
+    monkeypatch.setattr(rp, "save_all_bands_npz", lambda *a, **kw: None)
+    argv = _argv(tmp_path)
+    argv[argv.index("gp") : argv.index("gp") + 1] = bands
+    assert rp.main([*argv, "--tID", "0", "--plots", "none"]) == code
+    records = json.loads((tmp_path / "out" / "band_outcomes.json").read_text())["bands"]
+    assert list(records) == bands
+    for band in bands[:n]:
+        assert records[band] == dict(
+            outcome="usable",
+            target_index=0,
+            identification_method="explicit_index",
+            comparison_stars=[1],
+            aperture_index=0,
+            aperture_radius_px=3.0,
+            failure_reason=None,
+        )
+    for band in bands[n:]:
+        assert records[band]["outcome"] == "failed"
+        assert records[band]["failure_reason"]
+        assert records[band]["target_index"] is None
+
+
+def test_shared_quality_reference_preserves_force_add_on_retry(tmp_path, monkeypatch):
+    for band in ("gp", "rp"):
+        for number in (1, 2):
+            _write_sinistro_frame(
+                tmp_path / f"{band}-20250416-{number:04}-e91.fits", band
+            )
+
+    def select(files, **kwargs):
+        return 0, {
+            "method": "quality",
+            "chosen_path": files[0],
+            "persistent_source_indices": [1, 3],
+            "persistence": {"enabled": True, "kept": 2, "detected": 4},
+        }
+
+    attempts = []
+
+    def reduce_band(band, files, ref_file, *args, target_index_override, **kwargs):
+        number = rp._fits_file_number(ref_file)
+        attempts.append((band, number, target_index_override))
+        if number == 1:
+            raise rp.SparseReferenceError("reference has 2 sources")
+
+    monkeypatch.setattr(rp, "select_reference_frame", select)
+    monkeypatch.setattr(rp, "run_band", reduce_band)
+    monkeypatch.setattr(rp, "resolve_target_at_epoch", lambda coord, _: coord)
+    rp.main(
+        _argv(tmp_path)
+        + [
+            "--bands",
+            "gp",
+            "rp",
+            "--ref_band",
+            "gp",
+            "--ref_select",
+            "quality",
+            "--tID",
+            "4",
+        ]
+    )
+    assert attempts == [
+        ("gp", 1, "append"),
+        ("gp", 2, "append"),
+        ("rp", 2, "append"),
+    ]
