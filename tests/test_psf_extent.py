@@ -148,7 +148,7 @@ def test_bright_resolved_neighbour_does_not_define_the_profile_peak():
     assert pe.enclosed_energy_radii(target + neighbour, 17.0) == extent
 
 
-def test_asymmetric_light_out_to_light_radius_uses_median_edge():
+def test_faint_asymmetric_tail_within_r99_budget_keeps_measured_extent():
     # Real MuSCAT3 ePSFs (TOI-3884, 2023-06-05) keep the ring *mean* above the
     # edge level out to the light radius because of asymmetric light, while
     # the ring median reaches it. That must not be mistaken for truncation and
@@ -167,3 +167,23 @@ def test_asymmetric_light_out_to_light_radius_uses_median_edge():
 
     assert extent.source == "epsf"
     assert extent.r99 >= pe.gaussian_extent(fwhm).r99
+
+
+def test_cutout_cap_does_not_turn_a_truncated_major_axis_into_a_measured_r99():
+    sigma_x, sigma_y = 32, 6
+    fwhm = 2.3548 * (sigma_x + sigma_y) / 2
+    size = pe.required_cutout_size(fwhm)
+    y, x = np.indices((size, size)) - size // 2
+    stamp = np.exp(-0.5 * ((x / sigma_x) ** 2 + (y / sigma_y) ** 2))
+
+    assert pe.enclosed_energy_radii(stamp, fwhm) == pe.gaussian_extent(fwhm)
+
+
+def test_resolved_neighbour_with_overlapping_wings_preserves_target_radii():
+    target = _donut_stamp(10.0, 151)
+    y, x = np.indices(target.shape) - 75
+    neighbour = 4 * np.exp(-0.5 * (((x - 23) / 2.5) ** 2 + (y / 2.5) ** 2))
+    isolated = pe.enclosed_energy_radii(target, 17.0)
+
+    assert isolated.source == "epsf"
+    assert pe.enclosed_energy_radii(target + neighbour, 17.0) == isolated

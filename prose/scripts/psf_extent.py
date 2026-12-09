@@ -126,15 +126,9 @@ def _growth_curve(
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """Enclosed light vs outer radius from the azimuthal-mean profile.
 
-    Accumulates sky-subtracted pixel flux in 1 px rings, including the faint
-    wings after the profile falls below ``PROFILE_EDGE_LEVEL`` of its peak.
-    A subsequent rise above that level cuts off the integration.
-    When asymmetric light (a residual neighbour, a spike, a strong wing) keeps
-    the mean above that level out to the light radius, the azimuthal-median
-    profile locates the edge instead, as before #113, and the summed flux is
-    integrated up to it.
-    Returns ``(outer_radii, cumulative_light)`` or ``None`` when the star has
-    no positive light or neither profile reaches that level (truncated).
+    Sum sky-subtracted pixels, preserving the major-axis wings. Use the
+    radial median to locate the outskirts and the mean to detect a resolved
+    neighbour rising beyond a valley. Return None for an unmeasurable tail.
     """
     if not r.size:
         return None
@@ -157,19 +151,29 @@ def _growth_curve(
     if not profile[k_peak] > 0:
         return None
     threshold = PROFILE_EDGE_LEVEL * profile[k_peak]
-    below = np.flatnonzero(profile[k_peak:] <= threshold)
-    if below.size:
-        k_edge = k_peak + int(below[0])
-        outer_rise = np.flatnonzero(profile[k_edge:] > threshold)
-        stop = k_edge + int(outer_rise[0]) if outer_rise.size else len(flux)
-    else:
-        # The mean never reaches the outskirts inside the light radius. A
-        # Gaussian fallback would shrink the radii of a star whose light is
-        # demonstrably wider, so fall back to the robust median edge.
-        below = np.flatnonzero(median_profile[k_peak:] <= threshold)
-        if below.size == 0:
+    at_edge = (median_profile <= threshold) | (profile <= threshold)
+    outskirts = occupied[(occupied >= k_peak) & at_edge[occupied]]
+    if not outskirts.size:
+        return None
+    edge = outskirts[0]
+    stop = len(flux)
+    valley = edge
+    for k in occupied[occupied > edge]:
+        if profile[k] <= profile[valley]:
+            valley = k
+        # Overlapping wings can put the valley above the sky threshold.
+        # Require a doubling there to distinguish a second peak from small
+        # fluctuations in the declining target profile.
+        elif profile[k] > max(threshold, 2 * profile[valley]):
+            stop = valley + 1
+            break
+    if stop == len(flux) and profile[valley] > threshold:
+        # A dark ring median alone is insufficient for a long, narrow PSF.
+        # Accept a faint residual tail only within the 1% r99 flux budget,
+        # and include that tail in the sum. Otherwise report the fallback.
+        tail_flux = np.maximum(flux[edge + 1 :], 0).sum()
+        if tail_flux > 0.01 * flux.sum():
             return None
-        stop = k_peak + int(below[0]) + 1
     cum = np.cumsum(flux[:stop])
     if not np.isfinite(cum[-1]) or cum[-1] <= 0:
         return None
