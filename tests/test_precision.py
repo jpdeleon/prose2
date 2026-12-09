@@ -657,3 +657,19 @@ def test_clipped_aperture_without_ratio_uses_raw_flux():
     )
     assert replaced[1, 15]
     np.testing.assert_array_equal(clipped[:, 1, 15], [100, 0])
+
+
+def test_clipped_sample_survives_position_cut_at_same_timestamp():
+    obs = _fluxes(seed=3)
+    obs.time[150] = obs.time[149]
+    obs.fluxes[:, 2, 150] *= 1.05
+    verified = np.ones((N, N_STARS), dtype=bool)
+    verified[149, 1] = False
+    result = rp.differential_photometry(
+        obs, TARGET, cids=[1, 2, 3], precision=pr.PrecisionOptions(clip_sigma=5),
+        position_valid=verified, keep_datacube=True,
+    )
+    raw = result.metadata["flux_datacube"]
+    np.testing.assert_array_equal(raw["time"], obs.time[verified[:, 1]])
+    assert raw["clipped"][2, 149]
+    np.testing.assert_array_equal(raw["fluxes"][:, 2, 149], obs.fluxes[:, 2, 150])

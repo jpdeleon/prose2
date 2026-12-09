@@ -133,19 +133,21 @@ def capture(
     final: Fluxes,
     selectable: np.ndarray,
     clipped: np.ndarray | None = None,
+    *,
+    frames: np.ndarray | None = None,
 ) -> dict:
     """Arrays for the datacube from differential photometry's inputs.
 
     ``full`` is the cube after imputation with every star intact; ``final``
     is what differencing ran on, whose frames are a subset of ``full``'s.
-    Frame cuts never depend on the comparison stars, so applying ``final``'s
-    frames to ``full`` gives exactly the frames of the pipeline light curve.
+    The final frame mask includes position checks for the contributing stars.
     ``clipped`` is the ``(star, frame)`` mask of samples per-star clipping
     flagged in ``full`` (all False when omitted).
     """
-    frames = np.isin(full.time, final.time)
-    if int(frames.sum()) != len(final.time):
-        raise ValueError("frame times are not unique; cannot align datacube frames")
+    if frames is None:
+        frames = np.isin(full.time, final.time)
+        if int(frames.sum()) != len(final.time):
+            raise ValueError("frame times are not unique; cannot align datacube frames")
     if clipped is None:
         clipped = np.zeros(full.fluxes.shape[1:], dtype=bool)
     return {

@@ -91,6 +91,11 @@ from rich.progress import track
 
 from prose import FITSImage, Fluxes, Image, Sequence, blocks, datacube
 from prose import __version__ as _PROSE_VERSION
+from prose.position_validation import (
+    MatchExposureSources,
+    POSITION_REASONS,
+    position_checks,
+)
 from prose.core.block import Block
 from prose.core.image import banzai_wcs_solved
 from prose.core.source import PointSource, Sources
@@ -371,6 +376,9 @@ SIGMA_FLUX = None
 # A comparison candidate missing in more than this fraction of frames is
 # excluded instead of imputed (#55 A3).
 MAX_COMPARISON_MISSING_FRACTION = 0.10
+# Warn when the target's position check fails on more than this fraction of
+# exposures; it usually means the field could not be registered (#87).
+POSITION_FAILURE_WARN_FRACTION = 0.20
 # A comparison reaching the saturation limit in more than this fraction of
 # frames (and in more than one frame) is excluded from the ensemble (#55 A10).
 MAX_SATURATED_FRAME_FRACTION = 0.02
@@ -3084,6 +3092,8 @@ def photometry_sequence(
     workers: int | None = None,
     chunksize: int = 1,
     centroid_sample_files=(),
+    position_matcher=None,
+    position_check: bool = True,
 ) -> SequenceParallel:
     """Parallel per-image photometry sequence (mirrors the notebook).
 
@@ -3092,6 +3102,10 @@ def photometry_sequence(
     bad_pixel_map : np.ndarray, optional
         Boolean array marking bad pixels (True = bad). Applied to all frames
         to mask detector defects before photometry.
+    position_check : bool, optional
+        Match each exposure's detections to the reference catalog and record
+        per-source position checks (default). ``False`` skips the matcher
+        and the ``_position_checks`` column.
     """
     requested = len(ref.sources) if n_stars_align is None else n_stars_align
     n_stars_align = min(requested, len(ref.sources), max_num_stars)
@@ -3103,7 +3117,7 @@ def photometry_sequence(
     if n_stars_align < requested:
         logger.info(f"capping alignment stars from {requested} to {n_stars_align}")
 
-    def alignment_blocks():
+    def alignment_blocks(matcher=None):
         return [
             blocks.Trim(ccd_trim_size_yx),
             MaskBadPixels(bad_pixel_map),
@@ -3116,6 +3130,7 @@ def photometry_sequence(
             blocks.Cutouts(shape=cutout_size),
             blocks.MedianEPSF(),
             blocks.Gaussian2D(ref),
+            *([matcher] if matcher is not None else []),
             blocks.ComputeTransformTwirl(ref, n=n_stars_align),
             blocks.AlignReferenceSources(
                 ref, discard_tolerance=ALIGN_DISCARD_TOLERANCE
@@ -3125,7 +3140,10 @@ def photometry_sequence(
     centroid = _photometry_centroid_block(
         centroid_method, ref, centroid_sample_files, alignment_blocks
     )
-    blocks_list = alignment_blocks()
+    matcher = (
+        (position_matcher or MatchExposureSources(ref)) if position_check else None
+    )
+    blocks_list = alignment_blocks(matcher)
     blocks_list += [
         centroid,
         blocks.AperturePhotometry(aper_radii, scale=scale),
@@ -3177,6 +3195,7 @@ def photometry_sequence(
                 # every source's peak, for per-frame saturation screening
                 # (#55 A10); "_" keeps it out of the CSV columns.
                 _peaks=_frame_peaks,
+                **({"_position_checks": position_checks} if position_check else {}),
                 # exposure time per frame, for the optional scintillation
                 # term in the per-star errors (#116)
                 _exptime=lambda im: _header_float(im.header, exposure_keyword),
@@ -3528,6 +3547,101 @@ def _band_saturation_indices(
     return excluded
 
 
+def _native_position_matcher(files, ref, required, **detection):
+    candidates = _select_stack_frames(files, 3)
+    middle = files[len(files) // 2]
+    for path in dict.fromkeys([middle, *candidates]):
+        image = FITSImage(path)
+        _frame_alignment_sequence(**detection).run(image, show_progress=False)
+        if image.discard or len(image.sources) < 3:
+            continue
+        blocks.ComputeTransformTwirl(ref, n=detection["max_num_stars"]).run(image)
+        matcher = MatchExposureSources.from_native_frame(ref, image, required)
+        if matcher is not None:
+            logger.info("position checks use native reference %s", Path(path).name)
+            return matcher
+    logger.warning(
+        "could not register a native position catalog; using shared reference checks"
+    )
+    return None
+
+
+def _write_position_checks(
+    path, files, discards, checks, target, comparisons, shared_ids
+) -> bool:
+    """Write the per-exposure position diagnostics CSV.
+
+    The CSV is diagnostic only: when its frame bookkeeping cannot be matched
+    to the measured exposures, log a warning and skip it rather than fail
+    the band. Returns whether the file was written.
+    """
+    # Preserve diagnostics for discarded measurements, including all-failed bands.
+    ids = list(dict.fromkeys([target, *comparisons]))
+    selected = checks[:, ids]
+    # SequenceParallel collects surviving frames in input order. The data-block
+    # sequence resets image.i when it handles each returned image individually.
+    discarded = {int(i) for indices in discards.values() for i in indices}
+    frame_names = [Path(f).name for i, f in enumerate(files) if i not in discarded]
+    if len(frame_names) != len(checks):
+        logger.warning(
+            f"position diagnostics not written to {Path(path).name}: "
+            f"{len(checks)} measured exposures but {len(frame_names)} frame names "
+            "after discards; the light curve is unaffected"
+        )
+        return False
+    table = pd.DataFrame(
+        {
+            "frame": np.repeat(frame_names, len(ids)),
+            "source_id": np.tile(
+                ids if shared_ids is None else np.asarray(shared_ids)[ids], len(checks)
+            ),
+            "local_id": np.tile(ids, len(checks)),
+            "role": np.tile(
+                ["target" if i == target else "comparison" for i in ids], len(checks)
+            ),
+            "reason": POSITION_REASONS[selected[:, :, 0].astype(int)].ravel(),
+        }
+    )
+    for col, label in enumerate(
+        (
+            "prediction_distance_px",
+            "center_distance_px",
+            "match_tolerance_px",
+            "center_tolerance_px",
+        ),
+        1,
+    ):
+        table[label] = selected[:, :, col].ravel()
+    table.to_csv(path, index=False)
+    return True
+
+
+def _warn_position_failures(band: str, checks: np.ndarray, target: int) -> bool:
+    """Warn when many exposures fail the target's position check.
+
+    A large share of ``unregistered_field`` usually means the field could not
+    be registered independently (sparse field, or a rotation such as a
+    meridian flip without a usable WCS) rather than that the target moved.
+    Returns whether a warning was emitted.
+    """
+    if checks is None or not len(checks) or not 0 <= target < checks.shape[1]:
+        return False
+    reasons = checks[:, target, 0].astype(int)
+    failed = reasons != 0
+    n_failed = int(failed.sum())
+    if n_failed <= POSITION_FAILURE_WARN_FRACTION * len(reasons):
+        return False
+    counts = np.bincount(reasons[failed], minlength=len(POSITION_REASONS))
+    summary = ", ".join(f"{POSITION_REASONS[k]}={n}" for k, n in enumerate(counts) if n)
+    logger.warning(
+        f"[{band}] target position unverified on {n_failed}/{len(reasons)} "
+        f"exposures ({n_failed / len(reasons):.0%}): {summary}. If the field "
+        "is sparse or rotates without a usable WCS, inspect the positions CSV "
+        "or rerun with --no_position_check"
+    )
+    return True
+
+
 def run_band(
     band,
     files,
@@ -3565,6 +3679,8 @@ def run_band(
     keep_datacube: bool = False,
     precision: PrecisionOptions | None = None,
     outcome: dict | None = None,
+    position_report_path: Path | None = None,
+    position_check: bool = True,
 ):
     """Full reduction for a single band. Returns a result dict or ``None``.
     PIXSCALE and saturation are read from the reference image header
@@ -3582,6 +3698,10 @@ def run_band(
     bad_pixel_map : np.ndarray, optional
         Boolean array marking bad pixels (True = bad pixel). Applied during
         photometry to mask detector defects (hot pixels, dead pixels).
+    position_check : bool, optional
+        Verify the target and comparison positions on every exposure (#87,
+        default). ``False`` publishes measurements without that check and
+        writes no positions CSV.
     """
     logger.info(f"[{band}] {len(files)} frames; building reference")
     reference = build_reference(
@@ -3776,11 +3896,34 @@ def run_band(
                     )
                     cids = None
 
+    position_matcher = None
+    if not position_check:
+        logger.warning(
+            f"[{band}] exposure position checks disabled (--no_position_check); "
+            "apertures are not verified against independent detections"
+        )
+    elif shared_reference and Path(ref_file) not in {Path(f) for f in files}:
+        required = [
+            target_index,
+            *(i for i in (cids or []) if 0 <= i < len(ref.sources)),
+        ]
+        position_matcher = _native_position_matcher(
+            files,
+            ref,
+            required,
+            ccd_trim_size_yx=ccd_trim_size_yx,
+            max_num_stars=max_num_stars,
+            min_star_separation=min_star_separation,
+            min_area=min_area,
+            bad_pixel_map=bad_pixel_map,
+        )
     phot = photometry_sequence(
         ref,
         reference["aper_radii"],
         reference["rin"],
         reference["rout"],
+        position_matcher=position_matcher,
+        position_check=position_check,
         workers=workers,
         chunksize=chunksize,
         centroid_sample_files=files,
@@ -3858,6 +4001,12 @@ def run_band(
     )
     saturated_cids = sorted(set(saturated_cids) | set(saturated_over_time))
 
+    measurements = getattr(phot.data[0], "values", None) or {}
+    checks = measurements.get("_position_checks")
+    if checks is not None:
+        checks = np.asarray(checks)
+        _warn_position_failures(band, checks, target_index)
+
     if precision is not None and precision.scintillation is not None:
         fluxes = _apply_scintillation(
             band, fluxes, phot, ref.telescope, precision.scintillation
@@ -3871,7 +4020,23 @@ def run_band(
         nan_imputation_method=nan_imputation_method,
         keep_datacube=keep_datacube,
         precision=precision,
+        position_valid=checks[:, :, 0] == 0 if checks is not None else None,
     )
+    if position_report_path is not None and checks is not None:
+        comps = (
+            list(diff.comparisons)
+            if diff is not None
+            else [c for c in (cids or []) if 0 <= c < checks.shape[1]]
+        )
+        _write_position_checks(
+            position_report_path,
+            files,
+            phot.discards,
+            checks,
+            target_index,
+            comps,
+            ref_band_star_ids,
+        )
     if diff is None:
         logger.warning(f"[{band}] no valid frames after cleaning; skipping")
         if outcome is not None:
@@ -4139,6 +4304,7 @@ def differential_photometry(
     nan_imputation_method: str = "linear",
     keep_datacube: bool = False,
     precision: PrecisionOptions | None = None,
+    position_valid: np.ndarray | None = None,
 ):
     """Clean NaN comparison stars, sigma-clip, and run differential photometry.
 
@@ -4158,6 +4324,8 @@ def differential_photometry(
         ``diff.metadata["flux_datacube"]`` (see :mod:`prose.datacube`).
         Samples flagged by per-star clipping keep their measured values and
         are marked in its ``clipped`` mask.
+    position_valid : np.ndarray, optional
+        Boolean exposure-by-source flags from the independent position check.
     precision : PrecisionOptions, optional
         Comparison ensemble, aperture criterion and per-star clipping (see
         :mod:`prose.precision`). ``None`` keeps prose's own behaviour.
@@ -4171,6 +4339,31 @@ def differential_photometry(
 
     fluxes = fluxes.copy()
     fluxes.target = target_index
+    if position_valid is not None:
+        positions = np.asarray(position_valid)
+        if positions.dtype != np.bool_ or positions.shape != (
+            len(fluxes.time),
+            fluxes.fluxes.shape[1],
+        ):
+            raise ValueError(
+                "position flags must be boolean with shape (frames, sources)"
+            )
+        fluxes.data["_position_valid"] = positions
+        verified = positions[:, target_index]
+        if not verified.all():
+            logger.warning(
+                "discarding %d exposures with an unverified position for target %s",
+                int((~verified).sum()),
+                target_index,
+            )
+            if not verified.any():
+                return None
+            fluxes = fluxes.mask(verified)
+        invalid = ~fluxes.data["_position_valid"].T
+        if invalid.any():
+            fluxes.fluxes = np.where(invalid, np.nan, fluxes.fluxes)
+            if fluxes.errors is not None:
+                fluxes.errors = np.where(invalid, np.nan, fluxes.errors)
     # A missing target sample is not an observation. Drop its frame across
     # every aperture and covariate before any comparison interpolation.
     valid_target = np.all(np.isfinite(fluxes.fluxes[:, target_index, :]), axis=0)
@@ -4185,6 +4378,24 @@ def differential_photometry(
         fluxes = fluxes.mask(valid_target)
 
     too_sparse = _too_sparse_comparisons(fluxes, target_index)
+    if position_valid is not None and cids and nan_imputation_method == "none":
+        # Evaluate explicit candidates on their measured positions first. A
+        # rejected candidate must never remove epochs from a surviving one.
+        positions = fluxes.data["_position_valid"]
+        measured_ok = np.isfinite(fluxes.fluxes).all(axis=0).T
+        eligible = (measured_ok | ~positions).all(axis=0) & ~too_sparse
+        contributors = [
+            c
+            for c in cids
+            if 0 <= c < len(eligible) and eligible[c] and c not in (avoid_cids or [])
+        ]
+        if contributors:
+            verified = positions[:, contributors].all(axis=1)
+            if not verified.any():
+                return None
+            if not verified.all():
+                fluxes = fluxes.mask(verified)
+            cids = contributors
     fluxes = _impute_comparisons(fluxes, nan_imputation_method, too_sparse)
 
     n_sources = fluxes.fluxes.shape[1]
@@ -4192,6 +4403,14 @@ def differential_photometry(
     pool = np.all(np.isfinite(fluxes.fluxes), axis=(0, 2)) & ~too_sparse
     pool[[a for a in (avoid_cids or []) if 0 <= a < n_sources]] = False
     pool[target_index] = False
+    if position_valid is not None and not pool.any():
+        logger.warning("no usable comparison stars after exposure position checks")
+        return None
+    track_frames = (
+        keep_datacube or precision.clip_sigma is not None or position_valid is not None
+    )
+    if track_frames:
+        fluxes.data["_capture_frame"] = np.arange(len(fluxes.time))
     measured = fluxes
     clip_mask = np.zeros(fluxes.fluxes.shape[1:], dtype=bool)
     if precision.clip_sigma is not None:
@@ -4297,6 +4516,31 @@ def differential_photometry(
             clip_mask,
             refit_aperture=precision.criterion != "check",
         )
+    if position_valid is not None:
+        # Selection can interpolate a short gap while estimating weights.
+        # Never publish that exposure with an unverified contributing star.
+        positions = fluxes.data["_position_valid"]
+        comparisons = diff.comparisons
+        if comparisons is None or not len(comparisons):
+            logger.warning("no verified comparison ensemble; skipping band")
+            return None
+        verified = positions[:, comparisons].all(axis=1)
+        if not verified.all():
+            logger.warning(
+                "discarding %d exposures with unverified selected comparison positions",
+                int((~verified).sum()),
+            )
+            if not verified.any():
+                return None
+            fluxes = fluxes.mask(verified)
+            diff = diff.mask(verified)
+            # Normalize using only the retained samples, preserving the selected
+            # aperture and ensemble. This also keeps datacube rediff consistent.
+            diff = _difference_without_clipped(
+                diff, fluxes, measured, clip_mask, refit_aperture=False
+            )
+        pool &= fluxes.data["_position_valid"].all(axis=0)
+        diff.data.pop("_position_valid")
     if "_scintillation_sigma" in getattr(diff, "data", {}):
         diff.metadata["scintillation_sigma"] = float(
             np.median(diff.data.pop("_scintillation_sigma"))
@@ -4305,9 +4549,22 @@ def differential_photometry(
         fluxes.fluxes[:, target_index], axis=-1
     )
     if keep_datacube:
-        diff.metadata["flux_datacube"] = datacube.capture(
-            measured, fluxes, pool, clipped=clip_mask
+        cube = datacube.capture(
+            measured,
+            fluxes,
+            pool,
+            clipped=clip_mask,
+            frames=fluxes.data["_capture_frame"],
         )
+        if position_valid is not None:
+            invalid = ~fluxes.data["_position_valid"].T
+            if invalid.any():
+                cube["fluxes"] = np.where(invalid, np.nan, cube["fluxes"])
+                if cube["errors"] is not None:
+                    cube["errors"] = np.where(invalid, np.nan, cube["errors"])
+        diff.metadata["flux_datacube"] = cube
+    if track_frames:
+        diff.data.pop("_capture_frame")
     return diff
 
 
@@ -4327,7 +4584,7 @@ def _difference_without_clipped(
     weight in their own frame (#107). Under the ``target`` criterion the
     aperture is re-chosen on the final light curves.
     """
-    frames = np.isin(measured.time, selected.time)
+    frames = selected.data["_capture_frame"]
     weighted = np.any(np.asarray(diff.weights) > 0, axis=0)
     excluded = clipped[:, frames] & weighted[:, None]
     values = np.where(excluded[None], measured.fluxes[..., frames], selected.fluxes)
@@ -7182,6 +7439,16 @@ def parse_args(argv=None) -> argparse.Namespace:
         "(prose.scripts.rediff_lightcurves) without re-running photometry. "
         "Off by default; skipped under --test_run.",
     )
+    ap.add_argument(
+        "--no_position_check",
+        "--no-position-check",
+        dest="position_check",
+        action="store_false",
+        help="Skip the per-exposure check that the target and comparison "
+        "apertures sit on independently matched detections (on by default). "
+        "Use only when a sparse or rotating field without a usable WCS makes "
+        "the check discard good exposures; inspect the light curve afterwards.",
+    )
     _add_precision_args(ap)
     ap.add_argument(
         "--workers",
@@ -8167,6 +8434,9 @@ def _reduce(args, records, t0, explicit_bands):
                 workers=args.workers,
                 chunksize=args.chunksize,
                 shared_reference=not self_reference,
+                position_report_path=args.results_dir
+                / f"{band_stems[band]}_positions.csv",
+                position_check=args.position_check,
                 keep_datacube=args.save_flux_datacube and not args.test_run,
                 precision=precision_options_from_args(args),
                 outcome=records[band],
