@@ -18,8 +18,8 @@ Optional environment:
   ``~/github/research/project/muscat-db/muscat.db``).
 * ``PROSE_REALDATA_ONLY``: comma-separated dataset names to run.
 * ``PROSE_REALDATA_WORKERS``: ``run_photometry --workers`` (default 4).
-* ``PROSE_REALDATA_FRAMES``: reduce only this many consecutive exposures per
-  band, centred on the night, instead of the full night (a quicker check).
+* ``PROSE_REALDATA_FRAMES``: reduce the first N science exposures per band,
+  ordered by exposure start. Leave unset for the full night.
   The exposures are picked from muscat.db and linked into a temporary data
   directory; ``--test_run`` is not used because it writes no light curve.
 """
@@ -104,7 +104,7 @@ def db_frames(dataset: rb.Dataset, band: str) -> pd.DataFrame:
     if frames.empty:
         return frames
     science = frames.exptime >= SCIENCE_EXPTIME_FRACTION * frames.exptime.median()
-    return frames[science].sort_values("jd_start").reset_index(drop=True)
+    return frames[science].sort_values(["jd_start", "filename"]).reset_index(drop=True)
 
 
 def _skip_reason(dataset: rb.Dataset) -> str | None:
@@ -120,12 +120,11 @@ def _skip_reason(dataset: rb.Dataset) -> str | None:
 _DATASETS = _datasets() if _enabled() else []
 
 
-def centred_window(frames: pd.DataFrame, n: int) -> pd.DataFrame:
-    """``n`` consecutive exposures from the middle of the night."""
+def opening_window(frames: pd.DataFrame, n: int) -> pd.DataFrame:
+    """First n science exposures from the time-ordered database result."""
     if n <= 0:
         raise pytest.UsageError("PROSE_REALDATA_FRAMES must be positive")
-    start = max(0, (len(frames) - n) // 2)
-    return frames.iloc[start : start + n].reset_index(drop=True)
+    return frames.head(n)
 
 
 def _linked_subset(dataset, frames_by_band, root: Path) -> rb.Dataset:
@@ -161,7 +160,7 @@ def reduction(request, tmp_path_factory):
     limit = os.environ.get("PROSE_REALDATA_FRAMES")
     if limit:
         frames_by_band = {
-            band: centred_window(frames, int(limit))
+            band: opening_window(frames, int(limit))
             for band, frames in frames_by_band.items()
         }
         to_run = _linked_subset(dataset, frames_by_band, workdir / "data")

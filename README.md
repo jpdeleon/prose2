@@ -958,9 +958,10 @@ nights. Two suites exercise the whole pipeline:
   PROSE_REALDATA=1 TMPDIR=~/temp uv run pytest -m realdata tests/test_realdata_muscat_db.py
   ```
 
-  `PROSE_REALDATA_FRAMES=40` reduces 40 consecutive exposures per band from
-  the middle of the night instead of the whole night (about 15 minutes for
-  all datasets), `PROSE_REALDATA_ONLY` selects datasets by name,
+  Set `PROSE_REALDATA_FRAMES=100` to reduce the first 100 science exposures
+  per band in start-time order. Shorter bands use all available science
+  exposures. Leave it unset to reduce the full night.
+  `PROSE_REALDATA_ONLY` selects datasets by name,
   `PROSE_REALDATA_WORKERS` sets `--workers` (default 4) and `PROSE_MUSCAT_DB`
   points to another copy of the database.
 
