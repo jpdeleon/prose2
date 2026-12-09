@@ -299,3 +299,68 @@ def test_main_refuses_a_directory_without_telescope_files(tmp_path):
     with pytest.raises(ValueError, match="no \\*.telescope files"):
         rb.main(argv)
     assert not (tmp_path / "out").exists()
+
+
+def _cone_frame():
+    return pd.DataFrame(
+        {"designation": ["Gaia DR2 1"], "source_id": [1], "ra": [10.0],
+         "dec": [20.0], "pmra": [1.0], "pmdec": [-1.0],
+         "phot_g_mean_mag": [12.0]}
+    )  # fmt: skip
+
+
+def test_private_home_seeds_the_gaia_cone_cache(tmp_path, monkeypatch):
+    import gzip
+
+    from astropy.coordinates import SkyCoord
+
+    from prose import gaia_cache, utils
+
+    packed = tmp_path / "cones" / "ra10.00000_dec+20.00000_gaiadr2_r15.0am.csv.gz"
+    packed.parent.mkdir()
+    with gzip.open(packed, "wt") as handle:
+        _cone_frame().to_csv(handle, index=False)
+    home = rb._private_home(
+        tmp_path / "run", tmp_path / "seed", [], rb.gaia_cone_files(packed.parent)
+    )
+    monkeypatch.setattr(utils, "CACHE_DIR", home / ".cache" / "prose_photometry")
+    rows = gaia_cache.cached_gaia_cone(SkyCoord(10.0, 20.0, unit="deg"), 13.0)
+    pd.testing.assert_frame_equal(rows, _cone_frame())
+
+
+def test_gaia_cone_files_rejects_names_the_cache_ignores(tmp_path):
+    (tmp_path / "v1298tau.csv.gz").write_bytes(b"")
+    with pytest.raises(ValueError, match="not named like a Gaia cone"):
+        rb.gaia_cone_files(tmp_path)
+
+
+def test_gaia_cone_files_of_a_missing_directory_is_empty(tmp_path):
+    assert rb.gaia_cone_files(tmp_path / "absent") == []
+
+
+# Frame diagonals measured on the benchmark nights' frames.
+FRAME_DIAGONAL_ARCMIN = {"muscat2": 10.6, "muscat3": 13.0, "muscat4": 13.0,
+                         "sinistro": 37.6}  # fmt: skip
+
+
+def test_every_benchmark_target_has_a_committed_gaia_cone(tmp_path):
+    """Each dataset's target lies inside a committed cone covering its frame
+    diagonal (MuSCAT2 10.6 arcmin, MuSCAT3/4 up to 13.0, Sinistro 37.6), so
+    the pipeline's requests are served without querying Gaia."""
+    from astropy.coordinates import SkyCoord
+
+    from prose import gaia_cache
+
+    home = rb._private_home(
+        tmp_path, tmp_path / "seed", [], rb.gaia_cone_files(rb.GAIA_CONES_DIR)
+    )
+    cones = gaia_cache.list_cones(
+        home / ".cache" / "prose_photometry" / gaia_cache.GAIA_CONE_SUBDIR
+    )
+    assert cones
+    for dataset in rb.load_datasets(REPO_DATASETS):
+        ra, dec = map(float, dataset.target_coord.split())
+        target = SkyCoord(ra, dec, unit="deg")
+        instrument = dataset.name.split("_")[1]
+        diagonal = FRAME_DIAGONAL_ARCMIN[instrument]
+        assert any(c.covers(target, diagonal) for c in cones), dataset.name

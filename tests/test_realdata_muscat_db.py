@@ -199,9 +199,30 @@ def reduction(request, tmp_path_factory):
         workdir / "results",
         workers,
         rb.telescope_files(ROOT / "data"),
+        rb.gaia_cone_files(rb.GAIA_CONES_DIR),
     )
     assert run.returncode == 0, run.log[-3000:]
     return dataset, run, frames_by_band
+
+
+# Log lines meaning a run did not use the committed Gaia cones: a live query
+# (cache miss) or the no-Gaia path. Either makes the result depend on whether
+# Gaia answered during the run.
+GAIA_UNSEEDED_MARKERS = (
+    "cached Gaia cone ->",
+    "Gaia query unavailable",
+    "Gaia query for target identification failed",
+    "no Gaia field for the reference WCS check",
+)
+
+
+def test_runs_use_the_committed_gaia_cones(reduction):
+    _dataset, run, _frames = reduction
+    hits = [m for m in GAIA_UNSEEDED_MARKERS if m in run.log]
+    assert not hits, (
+        f"run did not use benchmarks/gaia_cones ({hits}); add or widen the "
+        "target's cone (benchmarks/README.md)"
+    )
 
 
 def _band_curves(reduction):

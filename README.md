@@ -996,6 +996,10 @@ nights. Two suites exercise the whole pipeline:
   0.02, which would catch a camera on a wrong clock.
   For TOI-5012, independent registrations from the g and i cameras must predict
   the selected z target within one pixel with the target excluded from each fit.
+  Runs use the Gaia cones committed in `benchmarks/gaia_cones/` and never
+  query Gaia, so a Gaia outage cannot change the results; a run that queries
+  Gaia or falls back to the no-Gaia path fails
+  (`test_runs_use_the_committed_gaia_cones`).
   Skipped unless `PROSE_REALDATA=1`:
 
   ```bash
