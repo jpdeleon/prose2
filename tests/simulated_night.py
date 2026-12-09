@@ -87,7 +87,7 @@ class SimulatedNight:
         return SkyCoord(TARGET_RA_DEG, TARGET_DEC_DEG, unit="deg")
 
 
-def _wcs_keywords(size: int) -> dict:
+def _wcs_keywords(size: int, offset: np.ndarray) -> dict:
     scale = PIXEL_SCALE_ARCSEC / 3600
     centre = size / 2 + 1  # FITS pixels are 1-based
     return dict(
@@ -95,8 +95,8 @@ def _wcs_keywords(size: int) -> dict:
         CTYPE2="DEC--TAN",
         CRVAL1=TARGET_RA_DEG,
         CRVAL2=TARGET_DEC_DEG,
-        CRPIX1=centre,
-        CRPIX2=centre,
+        CRPIX1=centre + offset[0],
+        CRPIX2=centre + offset[1],
         CD1_1=-scale,
         CD1_2=0.0,
         CD2_1=0.0,
@@ -159,7 +159,7 @@ def simulate_night(spec: NightSpec, destination: Path) -> SimulatedNight:
     destination = Path(destination)
     destination.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(spec.seed)
-    np.random.seed(spec.seed)  # ObservationSimulation draws its noise globally
+    noise_rng = np.random.RandomState(spec.seed)
 
     n = spec.n_frames
     start = START_JD + np.arange(n) * spec.cadence_s / 86400
@@ -183,10 +183,9 @@ def simulate_night(spec: NightSpec, destination: Path) -> SimulatedNight:
 
     flat = _vignetted_flat(spec.size) if spec.calibration else 1.0
     offset = BIAS_LEVEL + DARK_RATE * spec.exptime if spec.calibration else 0.0
-    wcs = _wcs_keywords(spec.size)
     science = []
     for i in range(n):
-        data = obs.image(i, SKY_LEVEL) * flat + offset
+        data = obs.image(i, SKY_LEVEL, rng=noise_rng) * flat + offset
         path = destination / f"sim-{i:03d}.fits"
         fits_image(
             data.astype(np.float32),
@@ -197,11 +196,13 @@ def simulate_night(spec: NightSpec, destination: Path) -> SimulatedNight:
                 AIRMASS=float(airmass[i]),
                 FILTER="sim",
                 OBJECT="SIM-TARGET",
+                RA=TARGET_RA_DEG,
+                DEC=TARGET_DEC_DEG,
             ),
             str(path),
             TIMEPIXR=0.0,
             **{"DATE-OBS": Time(start[i], format="jd", scale="utc").isot},
-            **wcs,
+            **_wcs_keywords(spec.size, offsets[i]),
         )
         science.append(str(path))
 

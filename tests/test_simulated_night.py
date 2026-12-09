@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from astropy.io import fits
+from astropy.wcs import WCS
 
 from prose import FITSImage, Sequence, blocks
 from prose.scripts import run_photometry as rp
@@ -104,6 +106,14 @@ def test_target_is_the_central_star(transit):
     assert np.hypot(*(target - night.target_xy)) < 1.0
 
 
+def test_science_wcs_tracks_the_injected_target(transit):
+    night, _ = transit
+    for path, shift in zip(night.science, night.offsets):
+        wcs = WCS(fits.getheader(path))
+        pixel = wcs.world_to_pixel(night.target_coord)
+        np.testing.assert_allclose(pixel, night.target_xy + shift, atol=1e-6, rtol=0)
+
+
 def test_airmass_covariate_follows_the_headers(transit):
     night, result = transit
     np.testing.assert_allclose(result["diff"].data["airmass"], night.airmass, atol=1e-6)
@@ -180,7 +190,9 @@ def test_variable_comparison_does_not_imprint_on_the_target(variable_comparison)
     assert np.std(flux) < NOISE_RATIO_BOUNDS[1] * error
     # The variable star itself carries no weight in the ensemble.
     ref_xy = result["ref"].sources.coords
-    variable = int(np.argmin(np.hypot(*(ref_xy - night.comparison_xy[0]).T)))
+    distances = np.linalg.norm(ref_xy - night.comparison_xy[0], axis=1)
+    variable = int(np.argmin(distances))
+    assert distances[variable] < 1.0
     weights = np.asarray(diff.weights)
     weights = weights[diff.aperture] if weights.ndim > 1 else weights
     assert weights[variable] == 0
@@ -204,6 +216,10 @@ def test_tutorial_sequence_with_calibration_recovers_the_transit(tmp_path):
     )
     ref = FITSImage(night.science[0])
     calibration.run(ref, show_progress=False)
+    # Sky-only corner patches have the strongest injected vignetting. After
+    # flat division they share the mean-normalized sky level of the full chip.
+    for patch in (ref.data[:16, :16], ref.data[-16:, -16:]):
+        assert np.median(patch) == pytest.approx(np.median(ref.data), rel=0.03)
     target = int(np.argmin(np.hypot(*(ref.sources.coords - night.target_xy).T)))
 
     photometry = Sequence(
@@ -225,6 +241,4 @@ def test_tutorial_sequence_with_calibration_recovers_the_transit(tmp_path):
     diff = raw.autodiff()
     depth, error = _depth(np.asarray(diff.flux), night.in_transit)
     assert abs(depth - DEPTH) < max(5 * error, 1e-3), (depth, error)
-    # The vignetted flat (15% at the edge) must be divided out: a comparison
-    # star near the edge and the central target keep a flat ratio.
     assert np.std(np.asarray(diff.flux)[~night.in_transit]) < 3e-3

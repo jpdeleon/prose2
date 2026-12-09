@@ -2,8 +2,8 @@
 
 Runs ``run_photometry`` on the BANZAI-reduced ``auto`` datasets of
 ``benchmarks/datasets.yaml`` (MuSCAT3, MuSCAT4, Sinistro) and validates each
-band's light curve against the per-frame metadata in muscat.db: every
-science exposure accounted for, BJD_TDB stamps consistent with the
+band's light curve against the per-frame metadata in muscat.db: at least
+90% of science exposures retained, BJD_TDB stamps consistent with the
 exposure midpoints, airmass equal to the logged value, sane covariates, an
 error model that describes the scatter, and no target-localization trouble.
 
@@ -77,6 +77,9 @@ def _datasets() -> list[rb.Dataset]:
     only = os.environ.get("PROSE_REALDATA_ONLY")
     if only:
         wanted = {name.strip() for name in only.split(",") if name.strip()}
+        unknown = wanted - {d.name for d in datasets}
+        if unknown or not wanted:
+            raise pytest.UsageError(f"Invalid PROSE_REALDATA_ONLY selection: {only}")
         datasets = [d for d in datasets if d.name in wanted]
     return datasets
 
@@ -119,6 +122,8 @@ _DATASETS = _datasets() if _enabled() else []
 
 def centred_window(frames: pd.DataFrame, n: int) -> pd.DataFrame:
     """``n`` consecutive exposures from the middle of the night."""
+    if n <= 0:
+        raise pytest.UsageError("PROSE_REALDATA_FRAMES must be positive")
     start = max(0, (len(frames) - n) // 2)
     return frames.iloc[start : start + n].reset_index(drop=True)
 
@@ -168,12 +173,12 @@ def reduction(request, tmp_path_factory):
         workers,
         rb.telescope_files(ROOT / "data"),
     )
+    assert run.returncode == 0, run.log[-3000:]
     return dataset, run, frames_by_band
 
 
 def _band_curves(reduction):
     dataset, run, frames_by_band = reduction
-    assert run.returncode == 0, run.log[-3000:]
     for band in dataset.bands:
         curve, _meta = rb.band_outputs(run.directory, band)
         assert curve is not None, f"{band}: no light curve written"
@@ -208,27 +213,7 @@ def expected_bjd_tdb(dataset: rb.Dataset, frames: pd.DataFrame) -> np.ndarray:
     return (midpoint.tdb + light_time).jd
 
 
-def match_to_db(
-    dataset: rb.Dataset, curve: pd.DataFrame, frames: pd.DataFrame
-) -> pd.DataFrame:
-    """Pair each light-curve row with its logged exposure.
-
-    Rows are matched on the independently computed BJD_TDB, which is
-    unambiguous because exposures are many seconds apart.
-    """
-    bjd = curve["BJD_TDB"].to_numpy(float)
-    expected = expected_bjd_tdb(dataset, frames)
-    index = np.abs(bjd[:, None] - expected[None, :]).argmin(axis=1)
-    return pd.DataFrame(
-        {
-            "row": np.arange(len(curve)),
-            "frame": index,
-            "residual_s": (bjd - expected[index]) * 86400,
-        }
-    )
-
-
-def test_every_science_exposure_is_accounted_for(reduction):
+def test_science_exposure_retention(reduction):
     for band, curve, frames in _band_curves(reduction):
         assert len(curve) >= MIN_RETAINED_FRACTION * len(frames), (
             f"{band}: {len(curve)} of {len(frames)} exposures in the light curve"
@@ -236,23 +221,26 @@ def test_every_science_exposure_is_accounted_for(reduction):
         assert len(curve) <= len(frames), f"{band}: more rows than exposures"
 
 
-def test_bjd_stamps_match_exposure_midpoints(reduction):
+def test_bjd_and_airmass_match_the_same_exposure(reduction):
     dataset = reduction[0]
     for band, curve, frames in _band_curves(reduction):
-        assert np.all(np.diff(curve["BJD_TDB"].to_numpy(float)) > 0), band
-        matches = match_to_db(dataset, curve, frames)
-        worst = np.abs(matches.residual_s).max()
+        bjd = curve["BJD_TDB"].to_numpy(float)
+        assert np.isfinite(bjd).all() and np.all(np.diff(bjd) > 0), band
+        expected = expected_bjd_tdb(dataset, frames)
+        order = np.argsort(expected)
+        nearest = pd.Index(expected[order]).get_indexer(bjd, method="nearest")
+        matched = order[nearest]
+        worst = np.max(np.abs(bjd - expected[matched])) * 86400
         assert worst < BJD_ATOL_S, f"{band}: BJD_TDB off by up to {worst:.3f} s"
-        assert matches.frame.is_unique, f"{band}: two rows share one exposure"
-
-
-def test_airmass_matches_the_logged_value(reduction):
-    dataset = reduction[0]
-    for band, curve, frames in _band_curves(reduction):
-        matches = match_to_db(dataset, curve, frames)
-        logged = frames.airmass.to_numpy(float)[matches.frame]
+        assert np.unique(matched).size == len(curve), f"{band}: duplicate exposure"
+        logged = frames.airmass.to_numpy(float)[matched]
         np.testing.assert_allclose(
-            curve["Airmass"].to_numpy(float), logged, atol=AIRMASS_ATOL, err_msg=band
+            curve["Airmass"].to_numpy(float),
+            logged,
+            atol=AIRMASS_ATOL,
+            rtol=0,
+            equal_nan=False,
+            err_msg=band,
         )
 
 

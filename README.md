@@ -940,12 +940,14 @@ nights. Two suites exercise the whole pipeline:
   drift covariates against the injected values, the aperture geometry, the
   recovered transit depth and the error model. Other scenarios cover a passing
   cloud, a variable comparison star (it must get no weight), and the
-  tutorial's block sequence with bias, dark and vignetted flat frames.
+  tutorial's block sequence with bias, dark and vignetted flat frames. The
+  calibration test also checks that the corrected sky is uniform in the corners.
 - **Real nights** (`tests/test_realdata_muscat_db.py`, markers `realdata`
   and `slow`, host only). Runs `run_photometry` on the BANZAI-reduced `auto`
   datasets of `benchmarks/datasets.yaml` and checks each band's CSV against
-  the per-frame records in muscat.db: every science exposure is accounted
-  for, the airmass equals the logged value, covariates are finite and the
+  the per-frame records in muscat.db: at least 90% of science exposures must
+  survive, each CSV timestamp must match a distinct exposure, the airmass
+  agrees with that exposure's logged value, covariates are finite and the
   point-to-point scatter agrees with the error column. BJD_TDB must match an
   independent astropy computation of `DATE-OBS + EXPTIME / 2` to 50 ms; the
   database is not used for timestamps because LCO's `MJD-OBS`, which it

@@ -24,6 +24,23 @@ def test_stars_are_drawn_at_their_subpixel_position(model):
     np.testing.assert_allclose(centre, true, atol=0.02)
 
 
+@pytest.mark.parametrize("model", ["moffat", "gaussian"])
+def test_rendered_peak_and_width_after_an_edge_cutout_is_dropped(model):
+    obs = ObservationSimulation(64, Telescope.from_name("sim", verbose=False))
+    obs.set_psf((4.0, 6.0), 90, 4, model=model)
+    obs.add_stars(
+        2,
+        [0.0],
+        positions=np.array([[1, 1], [32, 32]])[:, :, None],
+        fluxes=np.array([[500.0], [2000.0]]),
+        atmosphere=None,
+    )
+    image = obs.field(0)
+    assert image[32, 32] == pytest.approx(2000)
+    assert image[34, 32] == pytest.approx(1000)
+    assert image[32, 35] == pytest.approx(1000)
+
+
 def test_additional_keywords(tmp_path):
     destination = str(tmp_path)
     obs = ObservationSimulation(600, Telescope.from_name("A"))
