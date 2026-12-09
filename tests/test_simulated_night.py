@@ -21,8 +21,8 @@ from astropy.io import fits
 from astropy.wcs import WCS
 
 from prose import FITSImage, Sequence, blocks
-from prose.scripts import run_photometry as rp
 from tests.simulated_night import NightSpec, simulate_night
+from tests.simulated_pipeline import offline_pipeline, reduce_night, transit_depth
 
 pytestmark = pytest.mark.simulation
 
@@ -35,32 +35,12 @@ NOISE_RATIO_BOUNDS = (0.6, 1.6)
 @pytest.fixture(scope="module")
 def offline():
     """No Gaia catalog: the geometry uses the reference PSF only."""
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(rp, "_frame_gaia_rows", lambda *args, **kwargs: None)
-        mp.setattr(rp, "_gaia_field_coords", lambda *args, **kwargs: None)
-        mp.setattr(rp, "resolve_target_at_epoch", lambda coord, _time: coord)
+    with offline_pipeline():
         yield
 
 
-def _reduce(night):
-    result = rp.run_band(
-        "sim",
-        night.science,
-        night.science[0],
-        night.target_coord,
-        ccd_trim_size_yx=(0, 0),
-        min_area=5,
-        workers=1,
-    )
-    assert result is not None, "run_band produced no light curve"
-    return result
-
-
-def _depth(flux, in_transit):
-    inside, outside = flux[in_transit], flux[~in_transit]
-    depth = 1 - np.mean(inside) / np.mean(outside)
-    error = np.std(outside) * np.sqrt(1 / inside.size + 1 / outside.size)
-    return depth, error
+_reduce = reduce_night
+_depth = transit_depth
 
 
 @pytest.fixture(scope="module")

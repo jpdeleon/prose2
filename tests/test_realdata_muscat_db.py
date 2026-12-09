@@ -6,6 +6,10 @@ band's light curve against the per-frame metadata in muscat.db: at least
 90% of science exposures retained, BJD_TDB stamps consistent with the
 exposure midpoints, airmass equal to the logged value, sane covariates, an
 error model that describes the scatter, and no target-localization trouble.
+Multi-band nights are also checked across bands: every band's target must be
+the same star (registered camera to camera from the detected fields, without
+any sky solution), and the bands' time axes must agree with one another
+through the airmass each camera logged.
 
 The data and the database live on ut2, so the module is skipped unless asked::
 
@@ -32,6 +36,7 @@ import sqlite3
 import sys
 from dataclasses import replace
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 import pandas as pd
@@ -61,6 +66,25 @@ AIRMASS_ATOL = 0.01
 # Point-to-point scatter / median error. Scintillation, which dominates short
 # exposures of bright stars on 2 m telescopes, is only in Err with --scintillation.
 ERROR_RATIO_BOUNDS = (0.5, 5.0)
+# Camera-to-camera registration of the reference fields (Twirl, no WCS).
+MIN_REGISTERED_STARS = 8
+# A field star counts as registered within this radius, or this fraction of
+# the reference FWHM for defocused fields (V1298 Tau: FWHM 20-26 px, field
+# residuals up to 2 px).
+REGISTRATION_MATCH_PX = 2.0
+REGISTRATION_MATCH_FWHM = 0.15
+# Precision: the target registers no worse than this many times the field
+# stars' median residual, and never needs better than the pixel floor.
+TARGET_RESIDUAL_FACTOR = 3.0
+TARGET_REGISTRATION_PX = 1.0
+# Identity: the registered target lands this much closer to the anchor's
+# target than to any other detected star.
+TARGET_IDENTITY_FRACTION = 0.25
+# Each band's airmass, interpolated onto another band's BJD_TDB stamps. The
+# cameras log AIRMASS at their own exposure start, so differing exposure
+# times leave up to ~0.01; a band on a wrong clock is off by far more.
+CROSS_BAND_AIRMASS_ATOL = 0.02
+MIN_COMMON_EXPOSURES = 5
 
 
 def _enabled() -> bool:
@@ -270,6 +294,126 @@ def test_target_was_located(reduction):
     assert not rb._target_problems(run.log), rb._target_problems(run.log)
 
 
+def _reference_fields(dataset, run, frames, bands):
+    """Each band's reference sources and selected target, in detector pixels.
+
+    Uses the reference frame the run logged and the target index it
+    exported, and re-detects the sources without any sky solution.
+    """
+    refs = re.findall(r"reference (\S+\.fits): FWHM ", run.log)
+    targets, fields, wcs, fwhm = {}, {}, {}, {}
+    with np.load(next(run.directory.glob("*.npz")), allow_pickle=False) as archive:
+        for band in bands:
+            names = set(frames[band].filename)
+            candidates = [name for name in refs if Path(name).stem in names]
+            assert candidates, f"{band}: no reference frame in the log"
+            ref = FITSImage(str(dataset.data_dir / candidates[-1]))
+            rp.reference_sequence(ccd_trim_size_yx=(0, 0)).run(ref, show_progress=False)
+            coords = ref.sources.coords
+            selected = int(archive[f"{band}__target_index"])
+            assert 0 <= selected < len(coords), band
+            targets[band] = coords[selected]
+            fields[band] = np.delete(coords, selected, axis=0)
+            wcs[band] = ref.wcs
+            fwhm[band] = float(ref.fwhm)
+    return targets, fields, wcs, fwhm
+
+
+class Registration(NamedTuple):
+    matched: int  # field stars registered within the match radius
+    field_residual: float  # their median residual [px]
+    offset: float  # donor target to the receiving band's target [px]
+    nearest_other: float  # donor target to the nearest other star [px]
+
+    def check(self, label: str) -> None:
+        """Enough stars registered; the target is the same star, as precisely
+        as the field allows."""
+        assert self.matched >= MIN_REGISTERED_STARS, (
+            f"{label}: {self.matched} stars registered"
+        )
+        assert self.offset < TARGET_IDENTITY_FRACTION * self.nearest_other, (
+            f"{label}: target lands {self.offset:.2f} px away, "
+            f"another star {self.nearest_other:.1f} px away"
+        )
+        limit = max(
+            TARGET_REGISTRATION_PX, TARGET_RESIDUAL_FACTOR * self.field_residual
+        )
+        assert self.offset < limit, (
+            f"{label}: target lands {self.offset:.2f} px away "
+            f"(field median residual {self.field_residual:.2f} px)"
+        )
+
+
+def _register(donor_field, donor_target, field, target, match_px) -> Registration:
+    """Register ``donor_field`` onto ``field`` (targets left out of the fit)
+    and follow the donor's target through the same transform."""
+    donor = Image()
+    donor.sources = donor_field
+    matrix = ComputeTransformTwirl(donor, n=15).solve(field)
+    assert matrix is not None, "camera-to-camera registration failed"
+    tree = cKDTree(field)
+    distance, index = tree.query(donor_field @ matrix[:2, :2].T + matrix[:2, 2])
+    close = distance <= match_px
+    prediction = matrix[:2, :2] @ donor_target + matrix[:2, 2]
+    return Registration(
+        matched=int(np.unique(index[close]).size),
+        field_residual=float(np.median(distance[close])) if close.any() else np.inf,
+        offset=float(np.linalg.norm(prediction - target)),
+        nearest_other=float(tree.query(prediction)[0]),
+    )
+
+
+def _match_px(fwhm: float) -> float:
+    return max(REGISTRATION_MATCH_PX, REGISTRATION_MATCH_FWHM * fwhm)
+
+
+def _multiband(dataset) -> None:
+    if len(dataset.bands) < 2:
+        pytest.skip("single-band dataset")
+
+
+def test_every_band_selects_the_same_star(reduction):
+    dataset, run, frames = reduction
+    _multiband(dataset)
+    targets, fields, _wcs, fwhm = _reference_fields(dataset, run, frames, dataset.bands)
+    anchor, *others = dataset.bands
+    for band in others:
+        _register(
+            fields[band],
+            targets[band],
+            fields[anchor],
+            targets[anchor],
+            _match_px(max(fwhm[band], fwhm[anchor])),
+        ).check(f"{band} onto {anchor}")
+
+
+def test_bands_share_one_time_axis(reduction):
+    dataset = reduction[0]
+    _multiband(dataset)
+    curves = {band: curve for band, curve, _frames in _band_curves(reduction)}
+    start = max(curve["BJD_TDB"].min() for curve in curves.values())
+    end = min(curve["BJD_TDB"].max() for curve in curves.values())
+    assert end > start, "the bands do not overlap in time"
+    anchor, *others = dataset.bands
+    reference = curves[anchor].sort_values("BJD_TDB")
+    for band in others:
+        bjd = curves[band]["BJD_TDB"].to_numpy(float)
+        common = (bjd >= start) & (bjd <= end)
+        assert common.sum() >= MIN_COMMON_EXPOSURES, f"{band}: {common.sum()} shared"
+        expected = np.interp(
+            bjd[common],
+            reference["BJD_TDB"].to_numpy(float),
+            reference["Airmass"].to_numpy(float),
+        )
+        np.testing.assert_allclose(
+            curves[band]["Airmass"].to_numpy(float)[common],
+            expected,
+            atol=CROSS_BAND_AIRMASS_ATOL,
+            rtol=0,
+            err_msg=f"{band} vs {anchor}",
+        )
+
+
 def test_toi5012_z_target_matches_independent_camera_registrations(reduction):
     dataset, run, frames = reduction
     if dataset.name != "toi5012_muscat4_260802":
@@ -277,35 +421,19 @@ def test_toi5012_z_target_matches_independent_camera_registrations(reduction):
 
     # Use the actual per-band reference and exported target index. Recreate its
     # source list in detector coordinates without using a sky fit to register it.
-    refs = re.findall(r"reference (\S+\.fits): FWHM ", run.log)
-    fields = {}
-    targets = {}
-    with np.load(next(run.directory.glob("*.npz")), allow_pickle=False) as archive:
-        for band in ("g_narrow", "i_narrow", "z_narrow"):
-            names = set(frames[band].filename)
-            (filename,) = [name for name in refs if Path(name).stem in names]
-            ref = FITSImage(str(dataset.data_dir / filename))
-            rp.reference_sequence(ccd_trim_size_yx=(0, 0)).run(ref, show_progress=False)
-            coords = ref.sources.coords
-            selected = int(archive[f"{band}__target_index"])
-            assert 0 <= selected < len(coords), band
-            targets[band] = coords[selected]
-            fields[band] = np.delete(coords, selected, axis=0)
-            if band != "z_narrow":
-                sky = SkyCoord(*map(float, dataset.target_coord.split()), unit="deg")
-                assert (
-                    np.linalg.norm(targets[band] - ref.wcs.world_to_pixel(sky)) < 5
-                ), band
-
-    receiver = fields["z_narrow"]
+    bands = ("g_narrow", "i_narrow", "z_narrow")
+    targets, fields, wcs, _fwhm = _reference_fields(dataset, run, frames, bands)
+    sky = SkyCoord(*map(float, dataset.target_coord.split()), unit="deg")
     for band in ("g_narrow", "i_narrow"):
-        donor = Image()
-        donor.sources = fields[band]
-        matrix = ComputeTransformTwirl(donor, n=15).solve(receiver)
-        assert matrix is not None, band
-        projected = fields[band] @ matrix[:2, :2].T + matrix[:2, 2]
-        distance, index = cKDTree(receiver).query(projected)
-        assert np.unique(index[distance <= 2]).size >= 8, band
-        prediction = matrix[:2, :2] @ targets[band] + matrix[:2, 2]
-        residual = np.linalg.norm(prediction - targets["z_narrow"])
-        assert residual < 1.0, f"{band} predicts z_narrow target {residual:.2f} px away"
+        assert np.linalg.norm(targets[band] - wcs[band].world_to_pixel(sky)) < 5, band
+        registration = _register(
+            fields[band],
+            targets[band],
+            fields["z_narrow"],
+            targets["z_narrow"],
+            REGISTRATION_MATCH_PX,
+        )
+        assert registration.matched >= MIN_REGISTERED_STARS, band
+        assert registration.offset < TARGET_REGISTRATION_PX, (
+            f"{band} predicts z_narrow target {registration.offset:.2f} px away"
+        )

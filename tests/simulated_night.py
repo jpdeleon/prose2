@@ -13,7 +13,12 @@ recover:
 * a linear field drift plus pointing jitter, shared by every star;
 * per-frame headers: start JD with ``TIMEPIXR = 0``, ``EXPTIME``, a rising
   ``AIRMASS`` and a TAN WCS centred on the target;
-* optional bias, dark and flat frames with a vignetted flat field.
+* optional bias, dark and flat frames with a vignetted flat field;
+* optional seeing that changes through the night (total flux conserved, so
+  peaks rise as the PSF sharpens), per-star scintillation drawn from the
+  Osborn et al. (2015) model, a detector full well with an LCO-style
+  ``SATURATE`` keyword, and individual bad frames (opaque cloud, wind-shake
+  defocus, a satellite trail across a comparison star).
 
 Everything is seeded, so a scenario produces identical FITS files every run.
 """
@@ -28,6 +33,7 @@ from astropy.coordinates import SkyCoord
 from astropy.time import Time
 
 from prose import Telescope
+from prose.scintillation import scintillation_sigma
 from prose.simulations import ObservationSimulation, fits_image
 
 TELESCOPE_NAME = "prose-sim"
@@ -38,6 +44,10 @@ SKY_LEVEL = 300.0  # electrons per pixel
 BIAS_LEVEL = 500.0
 DARK_RATE = 0.5  # electrons per pixel per second
 START_JD = 2460000.70
+DEFOCUS_FACTOR = 3.0  # FWHM blow-up of a wind-shaken "defocus" bad frame
+TRAIL_PEAK = 4000.0  # electrons per pixel along a satellite trail
+TRAIL_SIGMA = 1.2  # pixels, Gaussian cross-section of the trail
+BAD_FRAME_KINDS = ("opaque", "defocus", "trail")
 
 
 @dataclass(frozen=True)
@@ -65,6 +75,20 @@ class NightSpec:
     variable_comparison: float = 0.0  # sinusoid amplitude of comparison 0
     airmass: tuple[float, float] = (1.1, 1.6)
     calibration: bool = False
+    fwhm_end: float | None = None  # FWHM drifts linearly to this by the last frame
+    scintillation: float = 0.0  # Osborn C_Y; 0 disables the injected scatter
+    saturate: float | None = None  # full well [e-]; written as SATURATE
+    bad_frames: tuple[tuple[int, str], ...] = ()  # (frame, kind in BAD_FRAME_KINDS)
+    filter_name: str = "sim"
+    site: str | None = None  # SITE keyword (an astropy site name)
+
+    def __post_init__(self):
+        for frame, kind in self.bad_frames:
+            if kind not in BAD_FRAME_KINDS:
+                raise ValueError(f"unknown bad-frame kind {kind!r}")
+            if not 0 < frame < self.n_frames:
+                # frame 0 is the positional reference and must stay clean
+                raise ValueError(f"bad frame {frame} outside 1..{self.n_frames - 1}")
 
 
 @dataclass(frozen=True)
@@ -83,6 +107,10 @@ class SimulatedNight:
     target_xy: tuple[float, float] = None
     comparison_xy: np.ndarray = None
     in_transit: np.ndarray = None
+    fwhm: np.ndarray = None  # (n_frames,) injected major-axis FWHM
+    scintillation_sigma: np.ndarray = None  # (n_frames,) relative scatter, or zeros
+    peaks: np.ndarray = None  # (n_stars, n_frames) noiseless star peak + sky [e-]
+    star_xy: np.ndarray = None  # (n_stars, 2) reference-frame positions
 
     @property
     def target_coord(self) -> SkyCoord:
@@ -158,12 +186,72 @@ def _vignetted_flat(size: int) -> np.ndarray:
     return 1.0 - 0.15 * r**2
 
 
+def _fwhm_per_frame(spec: NightSpec) -> np.ndarray:
+    end = spec.fwhm if spec.fwhm_end is None else spec.fwhm_end
+    fwhm = np.linspace(spec.fwhm, end, spec.n_frames)
+    for frame, kind in spec.bad_frames:
+        if kind == "defocus":
+            fwhm[frame] *= DEFOCUS_FACTOR
+    return fwhm
+
+
+def _scintillation_per_frame(spec, telescope, airmass) -> np.ndarray:
+    if not spec.scintillation:
+        return np.zeros(spec.n_frames)
+    return scintillation_sigma(
+        telescope.diameter / 100,
+        spec.exptime,
+        airmass,
+        telescope.altitude,
+        spec.scintillation,
+    )
+
+
+def _trail(size: int, through: np.ndarray, away_from: np.ndarray) -> np.ndarray:
+    """A satellite trail through ``through``, perpendicular to the direction
+    towards ``away_from`` so it passes the target at their full separation."""
+    y, x = np.indices((size, size))
+    direction = np.arctan2(*(through - away_from)[::-1]) + np.pi / 2
+    distance = np.abs(
+        (x - through[0]) * np.sin(direction) - (y - through[1]) * np.cos(direction)
+    )
+    return TRAIL_PEAK * np.exp(-0.5 * (distance / TRAIL_SIGMA) ** 2)
+
+
+def _frame_header(spec: NightSpec, jd: float, airmass: float) -> dict:
+    """Keywords ``fits_image`` copies from its ``header`` argument."""
+    return dict(
+        TELESCOP=TELESCOPE_NAME,
+        JD=jd,
+        EXPTIME=spec.exptime,
+        AIRMASS=airmass,
+        FILTER=spec.filter_name,
+        OBJECT="SIM-TARGET",
+        RA=TARGET_RA_DEG,
+        DEC=TARGET_DEC_DEG,
+    )
+
+
+def _extra_keywords(spec: NightSpec) -> dict:
+    """Keywords ``fits_image`` only writes when passed as keyword arguments."""
+    extra = {}
+    if spec.site is not None:
+        extra["SITE"] = spec.site
+    if spec.saturate is not None:
+        # The pipeline reads a frame's full well through the LCO keywords.
+        extra.update(SATURATE=spec.saturate, TELID="1m0a", SITEID="lsc")
+    return extra
+
+
 def simulate_night(spec: NightSpec, destination: Path) -> SimulatedNight:
     """Write the night's FITS files under ``destination`` and return the truth."""
     destination = Path(destination)
     destination.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(spec.seed)
     noise_rng = np.random.RandomState(spec.seed)
+    # Separate streams, so enabling an effect leaves the others unchanged.
+    scint_rng = np.random.default_rng(spec.seed + 2000)
+    telescope = Telescope.from_name(TELESCOPE_NAME, False)
 
     n = spec.n_frames
     start = START_JD + np.arange(n) * spec.cadence_s / 86400
@@ -171,6 +259,8 @@ def simulate_night(spec: NightSpec, destination: Path) -> SimulatedNight:
     phase = np.linspace(0, 1, n)
     in_transit = np.abs(phase - 0.5) < spec.transit_duration_frac / 2
     airmass = np.linspace(*spec.airmass, n)
+    fwhm = _fwhm_per_frame(spec)
+    scint = _scintillation_per_frame(spec, telescope, airmass)
 
     xy, amplitude = _star_layout(spec, rng)
     offsets = _offsets(spec, rng)
@@ -179,34 +269,46 @@ def simulate_night(spec: NightSpec, destination: Path) -> SimulatedNight:
     fluxes[0] *= np.where(in_transit, 1 - spec.depth, 1.0)
     if spec.variable_comparison:
         fluxes[1] *= 1 + spec.variable_comparison * np.sin(2 * np.pi * 1.5 * phase)
+    if spec.scintillation:
+        fluxes *= 1 + scint[None, :] * scint_rng.standard_normal(fluxes.shape)
+    # Amplitudes are PSF peaks; total flux scales with FWHM**2 at fixed shape.
+    fluxes *= (fwhm[0] / fwhm)[None, :] ** 2
 
-    obs = ObservationSimulation(spec.size, Telescope.from_name(TELESCOPE_NAME, False))
-    obs.set_psf((spec.fwhm / spec.psf_axis_ratio, spec.fwhm), 0, spec.beta)
+    transmission = _transmission(spec, phase)
+    trails = {}
+    for frame, kind in spec.bad_frames:
+        if kind == "opaque":
+            transmission[frame] = 0.0
+        elif kind == "trail":
+            trails[frame] = _trail(
+                spec.size, positions[2, :, frame], positions[0, :, frame]
+            )
+
+    obs = ObservationSimulation(spec.size, telescope)
+    obs.set_psf((fwhm[0] / spec.psf_axis_ratio, fwhm[0]), 0, spec.beta)
     obs.add_stars(len(xy), start, positions=positions, fluxes=fluxes, atmosphere=None)
-    obs.atmosphere = _transmission(spec, phase)
+    obs.atmosphere = transmission
 
     flat = _vignetted_flat(spec.size) if spec.calibration else 1.0
     offset = BIAS_LEVEL + DARK_RATE * spec.exptime if spec.calibration else 0.0
     science = []
     for i in range(n):
-        data = obs.image(i, SKY_LEVEL, rng=noise_rng) * flat + offset
-        path = destination / f"sim-{i:03d}.fits"
+        obs.set_psf((fwhm[i] / spec.psf_axis_ratio, fwhm[i]), 0, spec.beta)
+        data = obs.image(i, SKY_LEVEL, rng=noise_rng)
+        if i in trails:
+            data = data + trails[i]
+        data = data * flat + offset
+        if spec.saturate is not None:
+            data = np.minimum(data, spec.saturate)
+        path = destination / f"{spec.filter_name}-{i:03d}.fits"
         fits_image(
             data.astype(np.float32),
-            dict(
-                TELESCOP=TELESCOPE_NAME,
-                JD=start[i],
-                EXPTIME=spec.exptime,
-                AIRMASS=float(airmass[i]),
-                FILTER="sim",
-                OBJECT="SIM-TARGET",
-                RA=TARGET_RA_DEG,
-                DEC=TARGET_DEC_DEG,
-            ),
+            _frame_header(spec, float(start[i]), float(airmass[i])),
             str(path),
             TIMEPIXR=0.0,
             **{"DATE-OBS": Time(start[i], format="jd", scale="utc").isot},
             **_wcs_keywords(spec.size, offsets[i]),
+            **_extra_keywords(spec),
         )
         science.append(str(path))
 
@@ -220,6 +322,10 @@ def simulate_night(spec: NightSpec, destination: Path) -> SimulatedNight:
         target_xy=tuple(xy[0]),
         comparison_xy=xy[1 : 1 + len(spec.comparison_amplitudes)],
         in_transit=in_transit,
+        fwhm=fwhm,
+        scintillation_sigma=scint,
+        peaks=fluxes * transmission[None, :] + SKY_LEVEL,
+        star_xy=xy,
     )
     if spec.calibration:
         night.update(_write_calibration(spec, destination, start[0], flat))

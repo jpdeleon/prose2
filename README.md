@@ -948,6 +948,31 @@ nights. Two suites exercise the whole pipeline:
   calibration test also checks that the corrected sky is uniform in the corners.
   Paired nights with elongated stars check that the pipeline recovers a 1% transit
   and limits leakage from a resolved neighbour varying by 20% to 0.1% in flux.
+- **Simulated hazards** (`tests/test_simulated_hazards.py`, marker
+  `simulation`). Nights with the trouble real data brings, each checked
+  against the injected truth:
+  - **Bad frames:** an opaque-cloud frame is dropped. A wind-shake defocus
+    shows up in the FWHM covariate and is clipped by `--sig_fwhm`. A
+    satellite trail across a comparison star is removed by
+    `--clip_star_sigma`; without that option it would leave a false dip
+    deeper than 10σ.
+  - **Seeing and scintillation:** the seeing degrades from 3 to 6 px while
+    scintillation from the Osborn et al. (2015) model dominates the
+    scatter. The FWHM covariate must follow the seeing and the transit must
+    survive. The detector-only errors underestimate the scatter; with
+    `--scintillation` the error model matches it again.
+  - **Saturation:** comparison stars cross an LCO-style `SATURATE` limit
+    only after the seeing sharpens, which the reference-frame screen cannot
+    see. They must be excluded from the ensemble. A target that saturates
+    must be reported with the right fraction of frames.
+- **Command line** (`tests/test_simulated_cli.py`, marker `simulation`).
+  Runs `run_photometry.main()` on a directory of mixed `gp`/`rp` frames and
+  checks `band_outcomes.json` and each band's CSV: column layout, one row per
+  exposure, `GJD_UTC` at the exposure midpoints, `BJD_TDB` equal to an astropy
+  computation, airmass and transit depth. A rerun without `--overwrite` must
+  not overwrite anything. A strict `xfail` records that the BJD conversion
+  currently fails for a camera with no `SITE` keyword and no known
+  instrument site.
 - **Real nights** (`tests/test_realdata_muscat_db.py`, markers `realdata`
   and `slow`, host only). Runs `run_photometry` on the BANZAI-reduced `auto`
   datasets of `benchmarks/datasets.yaml` and checks each band's CSV against
@@ -958,6 +983,15 @@ nights. Two suites exercise the whole pipeline:
   independent astropy computation of `DATE-OBS + EXPTIME / 2` to 50 ms; the
   database is not used for timestamps because LCO's `MJD-OBS`, which it
   stores, can differ from `DATE-OBS` by ~0.4 s (MuSCAT) to ~11 s (Sinistro).
+  Multi-band nights are also checked across bands. Each camera's detected
+  field is registered onto the first band's field, with no sky solution and
+  the target left out of the fit. Every band's target must then land on the
+  first band's target, at less than a quarter of the distance to any other
+  star, and no worse than three times the field stars' median residual (with
+  a one-pixel floor). Defocused nights such as V1298 Tau (FWHM 20–26 px)
+  register to about 1.5 px; focused ones to about 0.2 px. The bands' time axes must also agree: each
+  band's airmass, interpolated onto another band's BJD_TDB, must agree to
+  0.02, which would catch a camera on a wrong clock.
   For TOI-5012, independent registrations from the g and i cameras must predict
   the selected z target within one pixel with the target excluded from each fit.
   Skipped unless `PROSE_REALDATA=1`:
