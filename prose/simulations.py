@@ -10,6 +10,7 @@ import numpy as np
 from astropy import units as u
 from astropy.io import fits
 from astropy.nddata import NDData
+from astropy.stats import gaussian_sigma_to_fwhm
 from astropy.table import Table
 from astropy.time import Time
 from photutils.psf import extract_stars
@@ -108,11 +109,14 @@ class ObservationSimulation:
             self.shape = (shape, shape)
         self.telescope = telescope
         self.n = n
-        self.x, self.y = np.indices((n, n))
+        # np.indices gives (row, column) = (y, x); the PSF models compare these
+        # grids with photutils' (x, y) cutout centres.
+        self.y, self.x = np.indices((n, n))
 
     def set_psf(self, fwhm, theta, beta, model="moffat"):
         self.beta = beta
         self.theta = theta * np.pi / 180
+        self.model = model
         self.sigma = np.array(fwhm) / self.sigma_to_fwhm
         if model == "moffat":
             self.psf_model = self.moffat_psf
@@ -130,28 +134,21 @@ class ObservationSimulation:
         return a / np.power(1 + (dx / sx) ** 2 + (dy / sy) ** 2, self.beta)
 
     def gaussian_psf(self, a, x, y):
-        dx = self.x - x
-        dy = self.y - y
+        dx_ = self.x - x
+        dy_ = self.y - y
+        dx = dx_ * np.cos(self.theta) + dy_ * np.sin(self.theta)
+        dy = -dx_ * np.sin(self.theta) + dy_ * np.cos(self.theta)
         sx, sy = self.sigma
-        a = (np.cos(self.theta) ** 2) / (2 * sx**2) + (np.sin(self.theta) ** 2) / (
-            2 * sy**2
-        )
-        b = -(np.sin(2 * self.theta)) / (4 * sx**2) + (np.sin(2 * self.theta)) / (
-            4 * sy**2
-        )
-        c = (np.sin(self.theta) ** 2) / (2 * sx**2) + (np.cos(self.theta) ** 2) / (
-            2 * sy**2
-        )
-        im = a * np.exp(-(a * dx**2 + 2 * b * dx * dy + c * dy**2))
-        return im
+        return a * np.exp(-0.5 * ((dx / sx) ** 2 + (dy / sy) ** 2))
 
     def field(self, i):
         image = np.zeros(self.shape)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             cuts = cutouts(image, self.positions[:, :, i].T, self.n)
-        fluxes = self.fluxes * self.atmosphere[np.newaxis, :]
-        for c, f in zip(cuts, fluxes[:, i]):
+        for c in cuts:
+            # photutils retains the one-based catalog ID when it drops edge cutouts.
+            f = self.fluxes[c.id_label - 1, i] * self.atmosphere[i]
             image[c.slices[0], c.slices[1]] += self.psf_model(f, *c.cutout_center)
 
         return image
@@ -163,6 +160,8 @@ class ObservationSimulation:
 
     @property
     def sigma_to_fwhm(self):
+        if self.model == "gaussian":
+            return gaussian_sigma_to_fwhm
         return 2 * np.sqrt(np.power(2, 1 / self.beta) - 1)
 
     def add_stars(
@@ -185,14 +184,13 @@ class ObservationSimulation:
         else:
             self.atmosphere = np.ones_like(self.time)
 
-    def image(self, i, sky, noise=True):
+    def image(self, i, sky, noise=True, *, rng=None):
         image = self.field(i)
-
-        background = sky + np.random.normal(scale=np.sqrt(sky), size=self.shape)
-        read_noise = np.random.normal(scale=self.telescope.read_noise, size=self.shape)
-        photon_noise = np.random.normal(scale=np.sqrt(image), size=self.shape)
-
         if noise:
+            rng = np.random if rng is None else rng
+            background = sky + rng.normal(scale=np.sqrt(sky), size=self.shape)
+            read_noise = rng.normal(scale=self.telescope.read_noise, size=self.shape)
+            photon_noise = rng.normal(scale=np.sqrt(image), size=self.shape)
             image += background + read_noise + photon_noise
 
         return image

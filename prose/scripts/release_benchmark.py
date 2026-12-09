@@ -18,11 +18,17 @@ from ``--telescopes`` (default: this checkout's ``data/``), the same files for
 both installs, so differences come from the engine, not from whatever telescope
 files a shared ``~/.prose`` happens to hold. Telescope changes between releases
 are reviewed as a diff of ``data/``.
+
+The same HOME's Gaia cone cache is seeded from ``--gaia_cones`` (default:
+``benchmarks/gaia_cones``), one gzipped cone per target, so runs never query
+Gaia: an outage would otherwise send a run down the no-Gaia path (unverified
+WCS, FWHM-only geometry, no proper motion) and change its light curves.
 """
 
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import os
 import shutil
@@ -36,6 +42,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
+from prose import gaia_cache
 from prose.precision import ptp_scatter
 from prose.utils import index_binning
 
@@ -53,6 +60,9 @@ TARGET_MARKERS = ("Target not found", "defaulting to source")
 RUN_TIMEOUT_S = 3 * 3600
 # ~/.prose files copied into each private HOME so runs never download them.
 HOME_SEED_FILES = ("centroid.h5",)
+# Gaia cones committed for the benchmark targets, gzipped cache files.
+GAIA_CONES_DIR = Path(__file__).resolve().parents[2] / "benchmarks" / "gaia_cones"
+GAIA_CONE_SUFFIX = ".gz"
 
 
 @dataclass(frozen=True)
@@ -162,7 +172,28 @@ def telescope_files(directory: Path) -> list[Path]:
     return files
 
 
-def _private_home(directory: Path, seed: Path, telescopes: list[Path]) -> Path:
+def gaia_cone_files(directory: Path) -> list[Path]:
+    """The gzipped Gaia cones to seed every private HOME's cache with.
+
+    A missing directory gives none (runs then query Gaia); a file whose name
+    the cache would not recognise is an error rather than a silent miss.
+    """
+    directory = Path(directory)
+    if not directory.is_dir():
+        return []
+    files = sorted(directory.glob(f"*{GAIA_CONE_SUFFIX}"))
+    for path in files:
+        if gaia_cache._NAME.match(path.name.removesuffix(GAIA_CONE_SUFFIX)) is None:
+            raise ValueError(f"{path.name} is not named like a Gaia cone cache file")
+    return files
+
+
+def _private_home(
+    directory: Path,
+    seed: Path,
+    telescopes: list[Path],
+    gaia_cones: list[Path] = (),
+) -> Path:
     home = directory / "home"
     (home / ".prose").mkdir(parents=True, exist_ok=True)
     for name in HOME_SEED_FILES:
@@ -170,6 +201,12 @@ def _private_home(directory: Path, seed: Path, telescopes: list[Path]) -> Path:
             shutil.copy2(seed / name, home / ".prose" / name)
     for path in telescopes:
         shutil.copy2(path, home / ".prose" / path.name)
+    cones = home / ".cache" / "prose_photometry" / gaia_cache.GAIA_CONE_SUBDIR
+    for path in gaia_cones:
+        cones.mkdir(parents=True, exist_ok=True)
+        target = cones / path.name.removesuffix(GAIA_CONE_SUFFIX)
+        with gzip.open(path, "rb") as packed, target.open("wb") as plain:
+            shutil.copyfileobj(packed, plain)
     return home
 
 
@@ -179,6 +216,7 @@ def run_photometry(
     directory: Path,
     workers: int,
     telescopes: list[Path],
+    gaia_cones: list[Path] = (),
 ) -> RunResult:
     """Run one install on one dataset in ``directory`` with a private HOME."""
     directory.mkdir(parents=True, exist_ok=True)
@@ -187,7 +225,7 @@ def run_photometry(
         shutil.copytree(
             dataset.calib_cache, directory / "calibrated", dirs_exist_ok=True
         )
-    home = _private_home(directory, Path.home() / ".prose", telescopes)
+    home = _private_home(directory, Path.home() / ".prose", telescopes, gaia_cones)
     env = {
         key: value
         for key, value in os.environ.items()
@@ -444,6 +482,12 @@ def _parse_args(argv):
         default=Path("data"),
         help="directory of *.telescope files installed for both runs",
     )
+    ap.add_argument(
+        "--gaia_cones",
+        type=Path,
+        default=GAIA_CONES_DIR,
+        help="directory of gzipped Gaia cone cache files seeded into both runs",
+    )
     return ap.parse_args(argv)
 
 
@@ -463,6 +507,7 @@ def main(argv=None) -> int:
         if not Path(python).is_file():
             raise SystemExit(f"interpreter not found: {python}")
     telescopes = telescope_files(args.telescopes)
+    gaia_cones = gaia_cone_files(args.gaia_cones)
     args.out.mkdir(parents=True, exist_ok=False)
     results, skipped = [], []
     for dataset in datasets:
@@ -482,6 +527,7 @@ def main(argv=None) -> int:
                 args.out / dataset.name / label,
                 args.workers,
                 telescopes,
+                gaia_cones,
             )
         results += evaluate(dataset, runs)
     report = render_report(results, args.baseline, args.candidate, tuple(skipped))

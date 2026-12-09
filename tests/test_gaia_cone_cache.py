@@ -177,6 +177,25 @@ def test_later_pages_skip_a_stalled_service(monkeypatch):
     assert len(esa_calls) == 1
 
 
+def test_esa_uppercase_source_id_can_page(monkeypatch):
+    monkeypatch.setattr(gc, "CONE_PAGE_ROWS", 4)
+    query = FakeGaia(_paged_catalog(10))
+
+    def esa(*args, **kwargs):
+        table = query(*args, **kwargs)
+        table.rename_column("source_id", "SOURCE_ID")
+        return table
+
+    rows = gc.gaia_cone(TARGET, 4.0, esa)
+    assert len(query.radii_arcmin) == 3
+    assert (
+        rows.source_id.tolist()
+        == query.catalog.sort_values(
+            ["phot_g_mean_mag", "source_id"]
+        ).source_id.tolist()
+    )
+
+
 def test_unrelated_files_in_the_cache_dir_are_ignored(_isolated_cache):
     folder = _isolated_cache / gc.GAIA_CONE_SUBDIR
     folder.mkdir(parents=True)

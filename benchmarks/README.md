@@ -31,6 +31,21 @@ keywords. Review telescope changes between releases as a diff of `data/`.
 `PROSE_CONFIG_FILE` and `PROSE_CONFIG_SHA256` are removed from the
 environment for the same reason.
 
+The same HOME's Gaia cone cache is seeded from `--gaia_cones` (default:
+`benchmarks/gaia_cones/`): one gzipped cone per target, as the pipeline
+caches it (Gaia DR2 at J2015.5, 7 columns), wider than the target's frames.
+Runs then never query Gaia. A run during a Gaia outage otherwise takes the
+no-Gaia path (unverified WCS, FWHM-only aperture geometry, no proper motion
+for the target) and its light curves change: on V1298 Tau 231021 `rp` a
+different comparison order and up to 1.2e-4 in flux.
+
+To add a target, run it once with Gaia reachable; its cone is written to the
+run's `home/.cache/prose_photometry/gaia_cone/v2/`. Compress it into this
+directory with `gzip -9 -c <cone>.csv > benchmarks/gaia_cones/<cone>.csv.gz`,
+keeping the name, which records the cone's centre and radius.
+`tests/test_release_benchmark.py` checks that every dataset's target has a
+cone covering its frames.
+
 ## Release procedure
 
 1. Install the release-please candidate into its own environment, next to the

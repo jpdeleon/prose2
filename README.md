@@ -520,7 +520,11 @@ only when both the aperture radii and sky annulus radii are automatic.
   catches a WCS copied from another frame of a drifting night (MuSCAT2 writes
   one astrometry.net solution into every frame), BANZAI's approximate
   `WCSERR != 0` solutions, and frames with no WCS at all. When the check
-  fails, the frame is solved against Gaia from the detections alone: every
+  fails but at least six stars match, prose first fits an affine TAN solution
+  to mutual nearest neighbours. This corrects unequal axis scales and shear.
+  At least four additional stars must independently match within 3 px, and
+  the solution must pass the original whole-frame check. Otherwise the
+  frame is solved against Gaia from the detections alone: every
   pair of bright detections is matched with every Gaia pair of the same
   length (the pixel scale is known), in both parities, and the solution must
   match at least four stars and pass the same check. Equally supported
@@ -931,3 +935,91 @@ that band's reference catalog, identification method, zero-based aperture
 index, median aperture radius in pixels, and failure reason. Unknown values
 are JSON null. An explicitly requested band with no matching frames counts as
 failed. A partial reduction exits with code 3 and keeps its usable products.
+
+## Testing
+
+`uv run pytest` runs the unit tests and the end-to-end tests on simulated
+nights. Two suites exercise the whole pipeline:
+
+- **Simulated nights** (`tests/test_simulated_night.py`, marker
+  `simulation`, about a minute, runs in CI). Seeded nights written by
+  `tests/simulated_night.py`, after the prose photometry tutorial: Moffat PSF,
+  photon, sky and read noise, a target with a known box transit, comparison
+  and field stars, transparency changes, field drift with pointing jitter,
+  rising airmass, exposure-start timestamps (`TIMEPIXR = 0`) and a TAN WCS.
+  Each scenario goes through `run_band` offline (no Gaia) and checks the kept
+  frames, the midpoint timestamps, the target identification, the airmass and
+  drift covariates against the injected values, the aperture geometry, the
+  recovered transit depth and the error model. Other scenarios cover a passing
+  cloud, a variable comparison star (it must get no weight), and the
+  tutorial's block sequence with bias, dark and vignetted flat frames. The
+  calibration test also checks that the corrected sky is uniform in the corners.
+  Paired nights with elongated stars check that the pipeline recovers a 1% transit
+  and limits leakage from a resolved neighbour varying by 20% to 0.1% in flux.
+- **Simulated hazards** (`tests/test_simulated_hazards.py`, marker
+  `simulation`). Nights with the trouble real data brings, each checked
+  against the injected truth:
+  - **Bad frames:** an opaque-cloud frame is dropped. A wind-shake defocus
+    shows up in the FWHM covariate and is clipped by `--sig_fwhm`. A
+    satellite trail across a comparison star is removed by
+    `--clip_star_sigma`; without that option it would leave a false dip
+    deeper than 10σ.
+  - **Seeing and scintillation:** the seeing degrades from 3 to 6 px while
+    scintillation from the Osborn et al. (2015) model dominates the
+    scatter. The FWHM covariate must follow the seeing and the transit must
+    survive. The detector-only errors underestimate the scatter; with
+    `--scintillation` the error model matches it again.
+  - **Saturation:** comparison stars cross an LCO-style `SATURATE` limit
+    only after the seeing sharpens, which the reference-frame screen cannot
+    see. They must be excluded from the ensemble. A target that saturates
+    must be reported with the right fraction of frames.
+- **Command line** (`tests/test_simulated_cli.py`, marker `simulation`).
+  Runs `run_photometry.main()` on a directory of mixed `gp`/`rp` frames and
+  checks `band_outcomes.json` and each band's CSV: column layout, one row per
+  exposure, `GJD_UTC` at the exposure midpoints, `BJD_TDB` equal to an astropy
+  computation, airmass and transit depth. A rerun without `--overwrite` must
+  not overwrite anything. `tests/test_bjd_without_site.py` covers a camera
+  with no `SITE` keyword and no known instrument site. Its BJD_TDB is
+  corrected at the geocentre, which is at most ~21 ms from the
+  observatory's correction, and the run logs a warning; with
+  `--use_barycorrpy`, which needs the site, it stops with a clear error.
+- **Real nights** (`tests/test_realdata_muscat_db.py`, markers `realdata`
+  and `slow`, host only). Runs `run_photometry` on the BANZAI-reduced `auto`
+  datasets of `benchmarks/datasets.yaml` and checks each band's CSV against
+  the per-frame records in muscat.db: at least 90% of science exposures must
+  survive, each CSV timestamp must match a distinct exposure, the airmass
+  agrees with that exposure's logged value, covariates are finite and the
+  point-to-point scatter agrees with the error column. BJD_TDB must match an
+  independent astropy computation of `DATE-OBS + EXPTIME / 2` to 50 ms; the
+  database is not used for timestamps because LCO's `MJD-OBS`, which it
+  stores, can differ from `DATE-OBS` by ~0.4 s (MuSCAT) to ~11 s (Sinistro).
+  Multi-band nights are also checked across bands. Each camera's detected
+  field is registered onto the first band's field, with no sky solution and
+  the target left out of the fit. Every band's target must then land on the
+  first band's target, at less than a quarter of the distance to any other
+  star, and no worse than three times the field stars' median residual (with
+  a one-pixel floor). Defocused nights such as V1298 Tau (FWHM 20–26 px)
+  register to about 1.5 px; focused ones to about 0.2 px. The bands' time axes must also agree: each
+  band's airmass, interpolated onto another band's BJD_TDB, must agree to
+  0.02, which would catch a camera on a wrong clock.
+  For TOI-5012, independent registrations from the g and i cameras must predict
+  the selected z target within one pixel with the target excluded from each fit.
+  Runs use the Gaia cones committed in `benchmarks/gaia_cones/` and never
+  query Gaia, so a Gaia outage cannot change the results; a run that queries
+  Gaia or falls back to the no-Gaia path fails
+  (`test_runs_use_the_committed_gaia_cones`).
+  Skipped unless `PROSE_REALDATA=1`:
+
+  ```bash
+  PROSE_REALDATA=1 TMPDIR=~/temp uv run pytest -m realdata tests/test_realdata_muscat_db.py
+  ```
+
+  Set `PROSE_REALDATA_FRAMES=100` to reduce the first 100 science exposures
+  per band in start-time order. Shorter bands use all available science
+  exposures. Leave it unset to reduce the full night.
+  `PROSE_REALDATA_ONLY` selects datasets by name,
+  `PROSE_REALDATA_WORKERS` sets `--workers` (default 4) and `PROSE_MUSCAT_DB`
+  points to another copy of the database.
+
+The release benchmark (`benchmarks/README.md`) compares two installs on real
+data and is separate from these tests.

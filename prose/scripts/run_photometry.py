@@ -4444,6 +4444,9 @@ def compute_bjd_tdb(
     The observatory location is resolved from the header ``SITE`` keyword
     (LCO-style) when present, otherwise from :data:`INSTRUMENT_SITES` keyed on
     *instrument* (e.g. MuSCAT/MuSCAT2 headers carry no ``SITE`` keyword).
+    With neither, the astropy correction is made at the geocentre, which is
+    off by at most one Earth radius of light travel (~21 ms); barycorrpy,
+    which needs the site's latitude and longitude, raises instead.
     """
     from astropy.coordinates import EarthLocation
 
@@ -4462,20 +4465,17 @@ def compute_bjd_tdb(
         )
     else:
         loc = None
-        logger.warning(
-            "SITE keyword not found in header; BJD correction without site location"
-        )
-    t = Time(diff.time, format="jd", scale="utc", location=loc)
 
     if use_barycorrpy:
-        from barycorrpy import utc_tdb
-
         if loc is None:
             raise ValueError(
                 "barycorrpy BJD correction requires an observatory location; "
                 "no SITE keyword and no known site for instrument "
                 f"{instrument!r}"
             )
+        from barycorrpy import utc_tdb
+
+        t = Time(diff.time, format="jd", scale="utc", location=loc)
         result = utc_tdb.JDUTC_to_BJDTDB(
             t.value,
             ra=target_coord.ra.deg,
@@ -4487,6 +4487,14 @@ def compute_bjd_tdb(
         bjd = np.asarray(result[0])
         offset = bjd - t.value
     else:
+        if loc is None:
+            logger.warning(
+                "no SITE keyword and no known site for instrument "
+                f"{instrument!r}; BJD correction at the geocentre "
+                "(up to ~21 ms from the observatory's)"
+            )
+            loc = EarthLocation.from_geocentric(0, 0, 0, unit="m")
+        t = Time(diff.time, format="jd", scale="utc", location=loc)
         lttd = t.light_travel_time(target_coord, kind="barycentric")
         bjd = (t.tdb + lttd).value
         offset = bjd - t.jd
@@ -8271,7 +8279,8 @@ def _reduce(args, records, t0, explicit_bands):
                         f"({target_pos[0]:.1f}, {target_pos[1]:.1f}) is "
                         f"{distance:.1f} px from previous inferred target position "
                         f"({inferred_pixel[0]:.1f}, {inferred_pixel[1]:.1f}); "
-                        "excluding it from no-WCS inference"
+                        "keeping this band's WCS match and excluding its detector "
+                        "coordinates from no-WCS inference"
                     )
                 else:
                     inferred_target_positions.append(target_pos)
