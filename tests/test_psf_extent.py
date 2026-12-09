@@ -47,16 +47,29 @@ def test_gaussian_stamp_radii_match_analytic(sky):
     assert ext.r99 == pytest.approx(1.289 * 5.0, abs=0.75)
 
 
-def test_elongated_star_radii_match_enclosed_pixel_flux():
+@pytest.mark.parametrize("angle", [0, 45, 90])
+@pytest.mark.parametrize("offset", [0.0, 0.5])
+def test_elongated_star_radii_match_enclosed_pixel_flux(angle, offset):
     y, x = np.indices((101, 101)) - 50
-    flux = np.exp(-0.5 * ((x / 8) ** 2 + (y / 4) ** 2))
+    x, y = x - offset, y - offset
+    theta = np.deg2rad(angle)
+    major = x * np.cos(theta) + y * np.sin(theta)
+    minor = -x * np.sin(theta) + y * np.cos(theta)
+    flux = np.exp(-0.5 * ((major / 8) ** 2 + (minor / 4) ** 2))
     r = np.hypot(x, y)
     extent = pe.enclosed_energy_radii(flux + 0.3, fwhm=6 * 2.3548)
 
     assert extent.source == "epsf"
+    # Independent sums about the injected centroid, including the full stamp.
+    # Compare on the estimator's one-pixel grid; a subpixel shift or finite
+    # integration boundary can move a percentile across a bin boundary.
+    order = np.argsort(r, axis=None)
+    cumulative = np.cumsum(flux.ravel()[order])
     for radius, fraction in [(extent.r90, 0.9), (extent.r99, 0.99)]:
-        assert flux[r < radius - 1].sum() < fraction * flux.sum()
-        assert flux[r < radius].sum() >= fraction * flux.sum()
+        pixel = order[np.searchsorted(cumulative, fraction * cumulative[-1])]
+        expected_bin = np.floor(r.flat[pixel]) + 1
+        tolerance = 0 if (angle, offset) == (0, 0) else 1
+        assert abs(radius - expected_bin) <= tolerance
 
 
 def test_donut_r99_tracks_ring_not_gaussian_fwhm():
@@ -179,11 +192,22 @@ def test_cutout_cap_does_not_turn_a_truncated_major_axis_into_a_measured_r99():
     assert pe.enclosed_energy_radii(stamp, fwhm) == pe.gaussian_extent(fwhm)
 
 
-def test_resolved_neighbour_with_overlapping_wings_preserves_target_radii():
+@pytest.mark.parametrize("separation", [21, 23, 25])
+@pytest.mark.parametrize("peak", [1, 4, 8])
+def test_resolved_neighbour_with_overlapping_wings_preserves_target_radii(
+    separation, peak
+):
     target = _donut_stamp(10.0, 151)
     y, x = np.indices(target.shape) - 75
-    neighbour = 4 * np.exp(-0.5 * (((x - 23) / 2.5) ** 2 + (y / 2.5) ** 2))
+    neighbour = peak * np.exp(-0.5 * (((x - separation) / 2.5) ** 2 + (y / 2.5) ** 2))
     isolated = pe.enclosed_energy_radii(target, 17.0)
 
     assert isolated.source == "epsf"
-    assert pe.enclosed_energy_radii(target + neighbour, 17.0) == isolated
+    measured = pe.enclosed_energy_radii(target + neighbour, 17.0)
+    assert measured.source == "epsf"
+    np.testing.assert_allclose(
+        [measured.r90, measured.r99],
+        [isolated.r90, isolated.r99],
+        atol=0 if (separation, peak) == (23, 4) else 1,
+        rtol=0,
+    )

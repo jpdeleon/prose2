@@ -157,7 +157,10 @@ def _growth_curve(
         return None
     edge = outskirts[0]
     stop = len(flux)
-    valley = edge
+    # A bright companion can start lifting the mean before the median
+    # reaches the outskirts. Keep the lowest occupied ring since the peak.
+    inner = occupied[(occupied >= k_peak) & (occupied <= edge)]
+    valley = inner[np.argmin(profile[inner])]
     for k in occupied[occupied > edge]:
         if profile[k] <= profile[valley]:
             valley = k

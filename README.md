@@ -382,7 +382,7 @@ reference star (the ePSF). This includes light along the major axis of elongated
 stars. Ring medians locate the target peak even when a brighter neighbour
 lies beyond its profile. A renewed rise in ring brightness
 beyond the target outskirts cuts the sum off at the intervening valley, even
-when the neighbour's wings keep the valley above the sky threshold. If the
+when the neighbour raises the ring mean before the median reaches the outskirts. If the
 ring mean stays elevated through the measurement boundary, the remaining
 positive ring flux beyond the median edge must fit within the 1% light
 budget for r99. Otherwise the pipeline uses the Gaussian estimate
