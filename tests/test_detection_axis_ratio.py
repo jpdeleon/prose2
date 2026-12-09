@@ -70,7 +70,11 @@ def test_rejected_detections_are_recorded_on_the_image():
     assert rejected["axis_ratio"] < 0.1
 
 
-def test_no_cut_records_no_rejections():
+def test_no_cut_records_no_rejections(monkeypatch):
+    def unexpected_ratio(region):
+        pytest.fail("disabled cut evaluated the axis ratio")
+
+    monkeypatch.setattr("prose.blocks.detection._axis_ratio", unexpected_ratio)
     image = _star_and_trail()
     PointSourceDetection().run(image)
     assert image.computed["axis_ratio_rejected"] == []

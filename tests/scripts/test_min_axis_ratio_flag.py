@@ -17,9 +17,10 @@ def _detection_blocks(sequence):
     return [b for b in sequence.blocks if isinstance(b, PointSourceDetection)]
 
 
-def test_default_is_0_1():
-    assert rp.MIN_AXIS_RATIO == 0.1
-    assert rp.parse_args(BASE_ARGS).min_axis_ratio == 0.1
+def test_axis_ratio_cut_is_disabled_by_default():
+    assert rp.parse_args(BASE_ARGS).min_axis_ratio == 0.0
+    (block,) = _detection_blocks(rp.reference_sequence())
+    assert block.min_axis_ratio == 0.0
 
 
 @pytest.mark.parametrize("flag", ["--min_axis_ratio", "--min-axis-ratio"])

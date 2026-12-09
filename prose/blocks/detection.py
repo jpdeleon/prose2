@@ -222,6 +222,9 @@ class _SourceDetection(Block):
             for r in regions
             if r.area >= self.min_area and r.axis_major_length >= self.minor_length
         ]
+        if self.min_axis_ratio == 0:
+            self._record_axis_ratio_rejections(image, [], len(regions))
+            return regions
         kept = [r for r in regions if _axis_ratio(r) >= self.min_axis_ratio]
         rejected = [r for r in regions if _axis_ratio(r) < self.min_axis_ratio]
         self._record_axis_ratio_rejections(image, rejected, len(regions))

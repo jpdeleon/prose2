@@ -289,7 +289,7 @@ _HEADER_SCORE_WEIGHTS = {
 }
 CCD_TRIM_SIZE_YX = (0, 0)  # trim image edges [pix]
 MIN_STAR_AREA = 20  # min detected-source area [pix]
-MIN_AXIS_RATIO = 0.1  # min minor/major axis ratio of detections (0 = off)
+MIN_AXIS_RATIO = 0.0  # min minor/major axis ratio of detections (0 = off)
 AXIS_RATIO_LOG_MAX = 5  # brightest axis-ratio rejections listed in the log
 MIN_STAR_SEPARATION = 10  # min separation between sources [pix]
 ALIGN_DISCARD_TOLERANCE = 0.4  # cross-filter alignments can share <50% top sources
