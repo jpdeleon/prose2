@@ -946,6 +946,8 @@ nights. Two suites exercise the whole pipeline:
   cloud, a variable comparison star (it must get no weight), and the
   tutorial's block sequence with bias, dark and vignetted flat frames. The
   calibration test also checks that the corrected sky is uniform in the corners.
+  Paired nights with elongated stars check that the pipeline recovers a 1% transit
+  and limits leakage from a resolved neighbour varying by 20% to 0.1% in flux.
 - **Real nights** (`tests/test_realdata_muscat_db.py`, markers `realdata`
   and `slow`, host only). Runs `run_photometry` on the BANZAI-reduced `auto`
   datasets of `benchmarks/datasets.yaml` and checks each band's CSV against
@@ -956,6 +958,8 @@ nights. Two suites exercise the whole pipeline:
   independent astropy computation of `DATE-OBS + EXPTIME / 2` to 50 ms; the
   database is not used for timestamps because LCO's `MJD-OBS`, which it
   stores, can differ from `DATE-OBS` by ~0.4 s (MuSCAT) to ~11 s (Sinistro).
+  For TOI-5012, independent registrations from the g and i cameras must predict
+  the selected z target within one pixel with the target excluded from each fit.
   Skipped unless `PROSE_REALDATA=1`:
 
   ```bash

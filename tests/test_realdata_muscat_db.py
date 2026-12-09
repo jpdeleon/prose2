@@ -40,9 +40,13 @@ from astropy import units as u
 from astropy.coordinates import EarthLocation, SkyCoord
 from astropy.io import fits
 from astropy.time import Time
+from scipy.spatial import cKDTree
 
+from prose import FITSImage, Image
+from prose.blocks.geometry import ComputeTransformTwirl
 from prose.precision import ptp_scatter
 from prose.scripts import release_benchmark as rb
+from prose.scripts import run_photometry as rp
 
 pytestmark = [pytest.mark.realdata, pytest.mark.slow]
 
@@ -264,3 +268,44 @@ def test_error_model_describes_the_scatter(reduction):
 def test_target_was_located(reduction):
     _dataset, run, _ = reduction
     assert not rb._target_problems(run.log), rb._target_problems(run.log)
+
+
+def test_toi5012_z_target_matches_independent_camera_registrations(reduction):
+    dataset, run, frames = reduction
+    if dataset.name != "toi5012_muscat4_260802":
+        pytest.skip("specific to the TOI-5012 MuSCAT4 camera registration")
+
+    # Use the actual per-band reference and exported target index. Recreate its
+    # source list in detector coordinates without using a sky fit to register it.
+    refs = re.findall(r"reference (\S+\.fits): FWHM ", run.log)
+    fields = {}
+    targets = {}
+    with np.load(next(run.directory.glob("*.npz")), allow_pickle=False) as archive:
+        for band in ("g_narrow", "i_narrow", "z_narrow"):
+            names = set(frames[band].filename)
+            (filename,) = [name for name in refs if Path(name).stem in names]
+            ref = FITSImage(str(dataset.data_dir / filename))
+            rp.reference_sequence(ccd_trim_size_yx=(0, 0)).run(ref, show_progress=False)
+            coords = ref.sources.coords
+            selected = int(archive[f"{band}__target_index"])
+            assert 0 <= selected < len(coords), band
+            targets[band] = coords[selected]
+            fields[band] = np.delete(coords, selected, axis=0)
+            if band != "z_narrow":
+                sky = SkyCoord(*map(float, dataset.target_coord.split()), unit="deg")
+                assert (
+                    np.linalg.norm(targets[band] - ref.wcs.world_to_pixel(sky)) < 5
+                ), band
+
+    receiver = fields["z_narrow"]
+    for band in ("g_narrow", "i_narrow"):
+        donor = Image()
+        donor.sources = fields[band]
+        matrix = ComputeTransformTwirl(donor, n=15).solve(receiver)
+        assert matrix is not None, band
+        projected = fields[band] @ matrix[:2, :2].T + matrix[:2, 2]
+        distance, index = cKDTree(receiver).query(projected)
+        assert np.unique(index[distance <= 2]).size >= 8, band
+        prediction = matrix[:2, :2] @ targets[band] + matrix[:2, 2]
+        residual = np.linalg.norm(prediction - targets["z_narrow"])
+        assert residual < 1.0, f"{band} predicts z_narrow target {residual:.2f} px away"

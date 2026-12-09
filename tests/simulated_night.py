@@ -50,6 +50,8 @@ class NightSpec:
     exptime: float = 60.0
     cadence_s: float = 240.0
     fwhm: float = 4.0
+    psf_axis_ratio: float = 1.0  # minor / major FWHM
+    neighbour_distance: float | None = None  # put comparison 0 this far from target
     beta: float = 4.0
     target_amplitude: float = 20000.0
     comparison_amplitudes: tuple[float, ...] = (24000, 18000, 15000, 22000, 12000)
@@ -114,6 +116,8 @@ def _star_layout(spec: NightSpec, rng: np.random.Generator):
     angles = 2 * np.pi * (np.arange(n_comp) + 0.3) / n_comp
     radius = 0.3 * spec.size
     comps = centre + radius * np.column_stack([np.cos(angles), np.sin(angles)])
+    if spec.neighbour_distance is not None:
+        comps[0] = centre + [0, spec.neighbour_distance]
     margin = 0.12 * spec.size
     field_xy = []
     while len(field_xy) < spec.n_field_stars:
@@ -177,7 +181,7 @@ def simulate_night(spec: NightSpec, destination: Path) -> SimulatedNight:
         fluxes[1] *= 1 + spec.variable_comparison * np.sin(2 * np.pi * 1.5 * phase)
 
     obs = ObservationSimulation(spec.size, Telescope.from_name(TELESCOPE_NAME, False))
-    obs.set_psf((spec.fwhm, spec.fwhm), 0, spec.beta)
+    obs.set_psf((spec.fwhm / spec.psf_axis_ratio, spec.fwhm), 0, spec.beta)
     obs.add_stars(len(xy), start, positions=positions, fluxes=fluxes, atmosphere=None)
     obs.atmosphere = _transmission(spec, phase)
 

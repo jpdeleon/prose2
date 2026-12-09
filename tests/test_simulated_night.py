@@ -13,6 +13,8 @@ bias, dark and flat frames, to cover calibration as well.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 from astropy.io import fits
@@ -158,6 +160,43 @@ def test_error_model_matches_the_scatter(transit):
     budget = result["noise_budget"]
     assert budget is not None
     assert NOISE_RATIO_BOUNDS[0] < budget["ratio"] < NOISE_RATIO_BOUNDS[1]
+
+
+def test_elongated_target_transit_with_variable_resolved_neighbour(offline, tmp_path):
+    spec = NightSpec(
+        seed=11,
+        depth=DEPTH,
+        psf_axis_ratio=0.6,
+        neighbour_distance=18.0,
+        comparison_amplitudes=(9000, 18000, 15000, 22000, 12000),
+    )
+    curves = []
+    neighbour_curves = []
+    for label, amplitude in [("constant", 0.0), ("variable", 0.20)]:
+        night = simulate_night(
+            replace(spec, variable_comparison=amplitude), tmp_path / label
+        )
+        result = _reduce(night)
+        diff = result["diff"]
+        np.testing.assert_allclose(diff.time, night.midpoint_jd, rtol=0, atol=1e-8)
+        coords = result["ref"].sources.coords
+        assert np.linalg.norm(coords[result["target_index"]] - night.target_xy) < 1
+        distances = np.linalg.norm(coords - night.comparison_xy[0], axis=1)
+        neighbour = np.argmin(distances)
+        assert distances[neighbour] < 1
+        neighbour_curves.append(result["fluxes"].fluxes[0, neighbour])
+        flux = np.asarray(diff.flux)
+        depth, _ = _depth(flux, night.in_transit)
+        assert depth == pytest.approx(DEPTH, abs=0.002)
+        curves.append(flux)
+
+    # Paired exposures isolate the response at the neighbour's injected frequency.
+    phase = np.linspace(0, 1, spec.n_frames)
+    template = np.sin(2 * np.pi * 1.5 * phase)
+    modulation, _ = np.polyfit(template, neighbour_curves[1] / neighbour_curves[0], 1)
+    assert modulation == pytest.approx(0.20, abs=0.025)
+    imprint, _ = np.polyfit(template, curves[1] - curves[0], 1)
+    assert abs(imprint) < 0.001  # less than one tenth of the injected transit depth
 
 
 # ----------------------------------------------------------- flat targets
