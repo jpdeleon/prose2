@@ -220,6 +220,8 @@ def test_muscatdb_warning_only_on_aperture_fallback(
 ):
     ref = _gaia_ref(tmp_path)
     gaia, _ = _field()
+    # An isolated target leaves room for the sky ring in the catalog-success case.
+    gaia = gaia.loc[gaia.source_id == "target"]
     monkeypatch.setattr(
         rp, "_frame_gaia_rows", lambda *args: gaia if available else None
     )

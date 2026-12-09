@@ -436,7 +436,7 @@ class Image:
                     _s.coords = _s.coords - [x0, y0] + new_image.origin_cutout
                     new_sources.append(_s)
 
-        image = Image(new_image.data, deepcopy(self.metadata), deepcopy(self.computed))
+        image = Image(new_image.data, metadata=deepcopy(self.metadata))
         image._sources = Sources(new_sources)
         image.wcs = new_image.wcs
         image.origin = tuple(np.array(new_image.bbox_original).T[0][::-1])

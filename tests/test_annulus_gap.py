@@ -37,9 +37,9 @@ def test_contaminant_limited_ring_still_honours_gap():
 
 def test_gap_is_reduced_when_neighbour_leaves_no_room():
     # With a 5 px gap the ring cannot clear the neighbour; a smaller one can.
-    radii, rin, rout = _geometry(5.0, [16.0], 5.0)
+    radii, rin, rout = _geometry(5.0, [20.0], 5.0)
 
-    assert rout <= 16.0 - rp.CONTAM_MARGIN_PIX
+    assert rout <= 20.0 - rp.CONTAM_MARGIN_PIX
     np.testing.assert_array_equal(radii, [5.0])
     assert rp.APER_STEP_PIX <= rin - radii.max() < 5.0
 

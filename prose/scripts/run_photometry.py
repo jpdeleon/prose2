@@ -2069,8 +2069,7 @@ def _auto_geometry_pix(
     ``CONTAM_MARGIN_PIX`` inside the nearest contaminant. When it does not fit,
     the largest apertures are dropped first, then the sky-area requirement is
     relaxed to the minimum width, and finally a single r90 aperture is used
-    with the gap reduced (``_sky_annulus_pix``), which raises when even that is
-    contaminated.
+    with the gap reduced. Raises when even that ring cannot fit.
 
     Returns ``(aper_radii, rin, rout)``.
     """
@@ -2085,9 +2084,14 @@ def _auto_geometry_pix(
             rin, rout = _auto_ring_pix(rap_max, gap, full_area=full_area)
             if rout <= limit:
                 return grid[grid <= rap_max], rin, rout
-    nominal = _auto_ring_pix(r_min, gap, full_area=False)
-    rin, rout = _sky_annulus_pix(r_min, seps, annulus_pix=nominal, gap=gap)
-    return np.array([r_min]), rin, rout
+    rin = limit - MIN_ANNULUS_WIDTH_PIX
+    if rin < r_min + min(gap, APER_STEP_PIX):
+        raise ValueError(
+            f"cannot place an uncontaminated sky annulus outside r90={r_min:g} px "
+            f"before the neighbour at {seps.min():g} px; "
+            "supply an inspected --aper_radii/--annulus grid or use neighbour modeling"
+        )
+    return np.array([r_min]), rin, limit
 
 
 def _warn_if_edge_aperture(band: str, diff) -> bool:

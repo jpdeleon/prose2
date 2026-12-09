@@ -47,6 +47,31 @@ def test_gaussian_stamp_radii_match_analytic(sky):
     assert ext.r99 == pytest.approx(1.289 * 5.0, abs=0.75)
 
 
+@pytest.mark.parametrize("angle", [0, 45, 90])
+@pytest.mark.parametrize("offset", [0.0, 0.5])
+def test_elongated_star_radii_match_enclosed_pixel_flux(angle, offset):
+    y, x = np.indices((101, 101)) - 50
+    x, y = x - offset, y - offset
+    theta = np.deg2rad(angle)
+    major = x * np.cos(theta) + y * np.sin(theta)
+    minor = -x * np.sin(theta) + y * np.cos(theta)
+    flux = np.exp(-0.5 * ((major / 8) ** 2 + (minor / 4) ** 2))
+    r = np.hypot(x, y)
+    extent = pe.enclosed_energy_radii(flux + 0.3, fwhm=6 * 2.3548)
+
+    assert extent.source == "epsf"
+    # Independent sums about the injected centroid, including the full stamp.
+    # Compare on the estimator's one-pixel grid; a subpixel shift or finite
+    # integration boundary can move a percentile across a bin boundary.
+    order = np.argsort(r, axis=None)
+    cumulative = np.cumsum(flux.ravel()[order])
+    for radius, fraction in [(extent.r90, 0.9), (extent.r99, 0.99)]:
+        pixel = order[np.searchsorted(cumulative, fraction * cumulative[-1])]
+        expected_bin = np.floor(r.flat[pixel]) + 1
+        tolerance = 0 if (angle, offset) == (0, 0) else 1
+        assert abs(radius - expected_bin) <= tolerance
+
+
 def test_donut_r99_tracks_ring_not_gaussian_fwhm():
     # Gaussian fit to this ring gives FWHM ~17 px (r99 ~22 px if Gaussian).
     ext = pe.enclosed_energy_radii(_donut_stamp(10.0, 81), fwhm=17.0)
@@ -103,6 +128,14 @@ def test_required_cutout_size_invalid_fwhm_keeps_default(fwhm):
     assert pe.required_cutout_size(fwhm) == pe.MIN_CUTOUT_SIZE
 
 
+def test_neighbour_beyond_profile_edge_is_excluded():
+    stamp = _donut_stamp(10.0, 101)
+    isolated = pe.enclosed_energy_radii(stamp, fwhm=17.0)
+    assert isolated.source == "epsf"
+    stamp[50, 79:82] += 0.8
+    assert pe.enclosed_energy_radii(stamp, fwhm=17.0) == isolated
+
+
 def test_neighbours_beyond_light_radius_do_not_inflate_r99():
     stamp = _donut_stamp(20.0, 201)
     stamp[100, 175:185] += 5.0  # neighbour ~80 px out, well past 2 FWHM
@@ -117,3 +150,64 @@ def test_invalid_fwhm_with_stamp_falls_back(fwhm):
     ext = pe.enclosed_energy_radii(_gaussian_stamp(5.0), fwhm=fwhm)
 
     assert ext.source == "gaussian"
+
+
+def test_bright_resolved_neighbour_does_not_define_the_profile_peak():
+    target = _donut_stamp(10.0, 101)
+    y, x = np.indices(target.shape)
+    neighbour = 50 * np.exp(-0.5 * ((x - 78) ** 2 + (y - 50) ** 2) / 1.5**2)
+    extent = pe.enclosed_energy_radii(target, 17.0)
+    assert extent.source == "epsf"
+    assert pe.enclosed_energy_radii(target + neighbour, 17.0) == extent
+
+
+def test_faint_asymmetric_tail_within_r99_budget_keeps_measured_extent():
+    # Real MuSCAT3 ePSFs (TOI-3884, 2023-06-05) keep the ring *mean* above the
+    # edge level out to the light radius because of asymmetric light, while
+    # the ring median reaches it. That must not be mistaken for truncation and
+    # replaced by a smaller Gaussian estimate.
+    fwhm, size = 7.6, 41
+    stamp = _gaussian_stamp(fwhm, size)
+    r_light, _ = pe._measurement_radii(stamp.shape, fwhm)
+    y, x = np.indices(stamp.shape)
+    c = (size - 1) / 2
+    # A faint wing over one quadrant inside the light radius: it lifts each
+    # ring's mean above the edge level but leaves the ring median alone.
+    wing = (x > c) & (y > c) & (_radius(size) < r_light)
+    stamp[wing] += 0.012
+
+    extent = pe.enclosed_energy_radii(stamp, fwhm)
+
+    assert extent.source == "epsf"
+    assert extent.r99 >= pe.gaussian_extent(fwhm).r99
+
+
+def test_cutout_cap_does_not_turn_a_truncated_major_axis_into_a_measured_r99():
+    sigma_x, sigma_y = 32, 6
+    fwhm = 2.3548 * (sigma_x + sigma_y) / 2
+    size = pe.required_cutout_size(fwhm)
+    y, x = np.indices((size, size)) - size // 2
+    stamp = np.exp(-0.5 * ((x / sigma_x) ** 2 + (y / sigma_y) ** 2))
+
+    assert pe.enclosed_energy_radii(stamp, fwhm) == pe.gaussian_extent(fwhm)
+
+
+@pytest.mark.parametrize("separation", [21, 23, 25])
+@pytest.mark.parametrize("peak", [1, 4, 8])
+def test_resolved_neighbour_with_overlapping_wings_preserves_target_radii(
+    separation, peak
+):
+    target = _donut_stamp(10.0, 151)
+    y, x = np.indices(target.shape) - 75
+    neighbour = peak * np.exp(-0.5 * (((x - separation) / 2.5) ** 2 + (y / 2.5) ** 2))
+    isolated = pe.enclosed_energy_radii(target, 17.0)
+
+    assert isolated.source == "epsf"
+    measured = pe.enclosed_energy_radii(target + neighbour, 17.0)
+    assert measured.source == "epsf"
+    np.testing.assert_allclose(
+        [measured.r90, measured.r99],
+        [isolated.r90, isolated.r99],
+        atol=0 if (separation, peak) == (23, 4) else 1,
+        rtol=0,
+    )
