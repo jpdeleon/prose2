@@ -280,6 +280,7 @@ existing text such as star IDs, and the panel edge
 | Detection / PSF / alignment | `--min_star_separation`, `--min_star_area`, `--max_num_stars`, `--n_stars_align`, `--cutout_size`, `--centroid_method`, `--ccd_trim` |
 | Time & plots | `--use_barycorrpy`, `--bin_size_minutes`, `--plot_gaia_sources`, `--gif`, `--gif_stride` |
 | Light-curve cleaning | `--sig_bkg`, `--sig_fwhm`, `--sig_dx`, `--sig_dy`, `--sig_flux`, `--flux_poly_deg` |
+| Flux errors | `--scintillation [C_Y]` (see [Scintillation](#scintillation)) |
 | Comparison ensemble & aperture | `--comp_ensemble`, `--comp_criterion`, `--comp_min_flux_frac`, `--clip_star_sigma`, `--clip_star_window` (see [Precision options](#precision-options-for-faint-targets)) |
 | MuSCAT raw calibration | `--calib_dir` |
 | Run control | `--test_run`, `--test_run_frames`, `--verbose` |
@@ -289,7 +290,10 @@ and `--max_num_stars` must allow at least three. Each frame is registered by the
 first of these that succeeds:
 
 1. Twirl quad matching, which needs at least four alignment stars and five
-   detections in the frame.
+   detections in the frame. Up to 15 stars per catalog seed the search. The
+   fitted transform must match distinct stars within 2 science-frame pixels
+   across at least 40% of the smaller full catalog, with a minimum of five
+   matches (four when the smaller catalog has only four stars).
 2. Celestial WCS, when both the reference and the frame have one and the
    frame's stars agree with it (at least two within 2 px of reference stars).
    MuSCAT and MuSCAT2 calibration solves one WCS per band and writes it into
@@ -394,6 +398,12 @@ For example, an in-focus star with FWHM 4 px gives apertures 4–12 px and a
 apertures that 1–3 FWHM would give. The gap keeps stellar wings out of the sky
 estimate, and the area ratio keeps sky noise small next to the aperture's.
 
+After photometry, the run checks the automatic pixel annulus against the science
+frames. If the 90th-percentile FWHM exceeds the reference FWHM by a factor
+greater than `rin / r99`, the log reports the band and fraction of measured
+frames above that margin. This estimates when stellar wings could enter the
+sky annulus, assuming r99 grows in proportion to FWHM. The check only warns.
+
 **Star cutouts.** The ePSF is a median of square cutouts around the detected
 stars. A fixed 35 px cutout clips any star wider than about 17 px in radius,
 and the PSF fit is then wrong. By default (`--cutout_size` not given) the
@@ -401,7 +411,9 @@ cutout starts at 35 px and is resized to span ±2.5 FWHM (odd, 35–201 px). The
 reference stars are re-cut and refit until the size settles (at most 4 rounds),
 and the final size is used for all frames, the plots and the default
 `--edge_margin`. An explicit `--cutout_size` is kept as given, with a warning
-when it is likely to clip the stars.
+when it is likely to clip the stars. Each image's fitted ePSF model keeps its
+original pixel grid, so its profile can be plotted after the fitter is reused
+on a different cutout size.
 
 The whole ring must stay 2 px inside the nearest Gaia source contributing ≥10%
 of the target flux (Δmag < 2.5). When a neighbour is in the way, the pipeline
@@ -713,10 +725,10 @@ CCD noise model (`GetFluxes.get_error` in `prose/blocks/utils.py`): aperture
 Poisson noise, sky Poisson noise, read noise, and a digitization term, summed
 in quadrature over the aperture area, then combined with the Broeg (2005)
 artificial-comparison-curve error in quadrature during differential
-photometry. **No scintillation term is applied** — an optional one exists on
-`Telescope.error()` but is not wired into the production pipeline — so name
-that caveat explicitly if a paper states uncertainties are "analytically
-propagated."
+photometry. **No scintillation term is applied by default.** With
+`--scintillation` the pipeline adds one per star and frame (Osborn et al.
+2015, see [Scintillation](#scintillation)); without it, name that caveat
+explicitly if a paper states uncertainties are "analytically propagated."
 
 ```bibtex
 @ARTICLE{Garcia2022,
@@ -866,7 +878,17 @@ Automatic differential photometry supports a single valid comparison, including 
 
 ### Detector and sky uncertainty units
 
-Aperture errors use source-plus-sky Poisson variance in input count units and read noise converted from electrons by the gain. Sky subtraction adds the estimated variance of the sigma-clipped annulus median (Gaussian approximation). Correlated pixels, calibration-master uncertainty, scintillation, and input variance-plane ingestion are not yet modeled.
+Aperture errors use source-plus-sky Poisson variance in input count units and read noise converted from electrons by the gain. Sky subtraction adds the estimated variance of the sigma-clipped annulus median (Gaussian approximation). Correlated pixels, calibration-master uncertainty, and input variance-plane ingestion are not yet modeled; scintillation is added only with `--scintillation`.
+
+### Scintillation
+
+For bright stars in clear frames, atmospheric scintillation dominates the noise, so detector-only errors underestimate the real scatter. `--scintillation` adds it to every star's flux variance, frame by frame, using the modified Young approximation of Osborn et al. (2015, MNRAS 452, 1707, eq. 7):
+
+σ² = 10⁻⁵ C_Y² D^(-4/3) t⁻¹ X³ exp(−2h / 8000 m)
+
+with telescope diameter D [m] and site altitude h [m] from the telescope file, each frame's exposure time t [s] (`keyword_exposure_time`, normally `EXPTIME`) and airmass X (`keyword_airmass`). A frame without a valid airmass or exposure time takes the night's median. `C_Y` is the empirical correction: `--scintillation` alone uses 1.5, the median of the observatories Osborn et al. studied; site values range from about 1.3 to 1.8, e.g. `--scintillation 1.3`. Scintillation is largely uncorrelated between stars more than about an arcminute apart, so the term is per star and does not cancel in the comparison ensemble.
+
+The larger errors feed the light-curve error column, `--clip_star_sigma`, and `--comp_criterion check` (the target's predicted scatter). The run log reports the median term, and the noise budget uses the median over the exposures retained in the light curve and lists it as `scintillation` next to photon, sky and read noise. The term is off by default while it is compared with real nights; the log warns when the telescope's diameter and altitude are generic defaults.
 
 ### Differential flux uncertainties
 
