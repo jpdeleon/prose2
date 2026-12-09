@@ -34,6 +34,26 @@ def test_rejects_value_outside_unit_interval(value):
         rp.parse_args(BASE_ARGS + ["--min_axis_ratio", value])
 
 
+@pytest.mark.parametrize(
+    "helper, positional_count, last_parameter",
+    [
+        (rp.reference_sequence, 9, "require_alignment"),
+        (rp.build_reference, 23, "require_alignment"),
+        (rp.photometry_sequence, 17, "centroid_sample_files"),
+        (rp.run_band, 36, "outcome"),
+        (rp.plot_alignment, 13, "cmap"),
+    ],
+)
+def test_legacy_positional_call_preserves_last_argument(
+    helper, positional_count, last_parameter
+):
+    sentinel = object()
+    bound = inspect.signature(helper).bind(*([None] * (positional_count - 1)), sentinel)
+    bound.apply_defaults()
+    assert bound.arguments[last_parameter] is sentinel
+    assert bound.arguments["min_axis_ratio"] == 0.0
+
+
 def test_reference_sequence_forwards_ratio():
     (block,) = _detection_blocks(rp.reference_sequence(min_axis_ratio=0.2))
     assert block.min_axis_ratio == 0.2

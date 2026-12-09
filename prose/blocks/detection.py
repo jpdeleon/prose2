@@ -78,7 +78,7 @@ class _SourceDetection(Block):
             minimum minor/major axis ratio (in [0, 1]) of the thresholded region;
             rejects elongated detections such as meteor, satellite or airplane
             streaks (streaks measured b/a 0.08-0.09; real stars smeared by poor
-            tracking went down to 0.20). run_photometry uses 0.1. The ratio is
+            tracking went down to 0.20). The ratio is
             measured on the thresholded region, not the true PSF, so keep it
             low for defocused data, where a faint donut may pass threshold only
             as a partial arc. Removed regions are stored in

@@ -1146,11 +1146,11 @@ def reference_sequence(
     min_star_separation: float = MIN_STAR_SEPARATION,
     cutout_size: int = CUTOUT_SIZE,
     min_area: int = MIN_STAR_AREA,
-    min_axis_ratio: float = MIN_AXIS_RATIO,
     bad_pixel_map: np.ndarray | None = None,
     centroid_method: str = CENTROID_METHOD,
     source_indices: list[int] | None = None,
     require_alignment: bool = False,
+    min_axis_ratio: float = MIN_AXIS_RATIO,
 ) -> Sequence:
     """Calibration sequence run on the per-band reference frame.
 
@@ -2821,7 +2821,6 @@ def build_reference(
     target_pixel_override: np.ndarray | tuple[float, float] | None = None,
     target_pixel_fallback: np.ndarray | tuple[float, float] | None = None,
     min_area: int = MIN_STAR_AREA,
-    min_axis_ratio: float = MIN_AXIS_RATIO,
     plot_gaia_sources: bool = False,
     edge_margin: int | None = EDGE_MARGIN_PIX,
     avoid_nearby_star: float | str | None = None,
@@ -2831,6 +2830,7 @@ def build_reference(
     centroid_method: str = CENTROID_METHOD,
     source_indices: list[int] | None = None,
     require_alignment: bool = False,
+    min_axis_ratio: float = MIN_AXIS_RATIO,
 ):
     """Build the reference image, target index and aperture geometry.
 
@@ -3120,12 +3120,12 @@ def photometry_sequence(
     n_stars_align: int | None = None,
     target_index: int = 0,
     min_area: int = MIN_STAR_AREA,
-    min_axis_ratio: float = MIN_AXIS_RATIO,
     bad_pixel_map: np.ndarray | None = None,
     centroid_method: str = CENTROID_METHOD,
     workers: int | None = None,
     chunksize: int = 1,
     centroid_sample_files=(),
+    min_axis_ratio: float = MIN_AXIS_RATIO,
 ) -> SequenceParallel:
     """Parallel per-image photometry sequence (mirrors the notebook).
 
@@ -3605,7 +3605,6 @@ def run_band(
     avoid_cids: list[int] | None = None,
     ref_source_positions: np.ndarray | None = None,
     min_area: int = MIN_STAR_AREA,
-    min_axis_ratio: float = MIN_AXIS_RATIO,
     plot_gaia_sources: bool = False,
     edge_margin: int | None = EDGE_MARGIN_PIX,
     avoid_nearby_star: float | str | None = None,
@@ -3622,6 +3621,7 @@ def run_band(
     keep_datacube: bool = False,
     precision: PrecisionOptions | None = None,
     outcome: dict | None = None,
+    min_axis_ratio: float = MIN_AXIS_RATIO,
 ):
     """Full reduction for a single band. Returns a result dict or ``None``.
     PIXSCALE and saturation are read from the reference image header
@@ -4996,8 +4996,8 @@ def plot_alignment(
     min_star_separation: float = MIN_STAR_SEPARATION,
     n_stars_align: int | None = None,
     min_area: int = MIN_STAR_AREA,
-    min_axis_ratio: float = MIN_AXIS_RATIO,
     cmap: str = "Greys",
+    min_axis_ratio: float = MIN_AXIS_RATIO,
 ) -> None:
     """Overlay the reference image with an aligned later frame (best effort)."""
     if n_stars_align is None:
