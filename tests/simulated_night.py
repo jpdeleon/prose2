@@ -18,7 +18,9 @@ recover:
   peaks rise as the PSF sharpens), per-star scintillation drawn from the
   Osborn et al. (2015) model, a detector full well with an LCO-style
   ``SATURATE`` keyword, and individual bad frames (opaque cloud, wind-shake
-  defocus, a satellite trail across a comparison star).
+  defocus, a satellite trail across a comparison star);
+* optional cosmic-ray hits, random or planted on chosen stars, and a stellar
+  flare on the target (a real brightening that must survive rejection).
 
 Everything is seeded, so a scenario produces identical FITS files every run.
 """
@@ -48,6 +50,12 @@ DEFOCUS_FACTOR = 3.0  # FWHM blow-up of a wind-shaken "defocus" bad frame
 TRAIL_PEAK = 4000.0  # electrons per pixel along a satellite trail
 TRAIL_SIGMA = 1.2  # pixels, Gaussian cross-section of the trail
 BAD_FRAME_KINDS = ("opaque", "defocus", "trail")
+# Single-pixel cosmic-ray deposits [e-], about 1-2 hits per cm^2 per minute.
+COSMIC_RAY_RANGE = (2000.0, 20000.0)
+# A planted hit sits inside the photometric aperture but outside the stellar
+# core, where a hit is indistinguishable from starlight in a single image.
+PLANTED_HIT_OFFSET = (3.0, 2.0)
+FLARE_DECAY_FRAMES = 2.0
 
 
 @dataclass(frozen=True)
@@ -81,6 +89,9 @@ class NightSpec:
     bad_frames: tuple[tuple[int, str], ...] = ()  # (frame, kind in BAD_FRAME_KINDS)
     filter_name: str = "sim"
     site: str | None = None  # SITE keyword (an astropy site name)
+    cosmic_rays: int = 0  # random single-pixel hits per frame
+    planted_hits: tuple[tuple[int, int, float], ...] = ()  # (frame, star, e-)
+    flare: tuple[int, float] | None = None  # (peak frame, fractional amplitude)
 
     def __post_init__(self):
         for frame, kind in self.bad_frames:
@@ -111,6 +122,7 @@ class SimulatedNight:
     scintillation_sigma: np.ndarray = None  # (n_frames,) relative scatter, or zeros
     peaks: np.ndarray = None  # (n_stars, n_frames) noiseless star peak + sky [e-]
     star_xy: np.ndarray = None  # (n_stars, 2) reference-frame positions
+    hits: np.ndarray = None  # (n_hits, 4): frame, x, y, deposit [e-]
 
     @property
     def target_coord(self) -> SkyCoord:
@@ -218,6 +230,33 @@ def _trail(size: int, through: np.ndarray, away_from: np.ndarray) -> np.ndarray:
     return TRAIL_PEAK * np.exp(-0.5 * (distance / TRAIL_SIGMA) ** 2)
 
 
+def _flare_profile(spec: NightSpec, n: int) -> np.ndarray:
+    """Instant rise at the peak frame, exponential decay afterwards."""
+    peak, amplitude = spec.flare
+    after = np.arange(n) - peak
+    return np.where(after >= 0, amplitude * np.exp(-after / FLARE_DECAY_FRAMES), 0.0)
+
+
+def _cosmic_ray_hits(spec, positions, rng) -> np.ndarray:
+    """Random and planted hits as rows of (frame, x, y, deposit)."""
+    rows = []
+    for frame in range(spec.n_frames):
+        xy = rng.integers(0, spec.size, (spec.cosmic_rays, 2))
+        deposit = rng.uniform(*COSMIC_RAY_RANGE, spec.cosmic_rays)
+        rows += [(frame, x, y, e) for (x, y), e in zip(xy, deposit)]
+    for frame, star, deposit in spec.planted_hits:
+        x, y = np.round(positions[star, :, frame] + PLANTED_HIT_OFFSET)
+        rows.append((frame, x, y, deposit))
+    return np.array(rows, dtype=float).reshape(-1, 4)
+
+
+def _deposit(size: int, hits: np.ndarray) -> np.ndarray:
+    image = np.zeros((size, size))
+    x, y = hits[:, 1].astype(int), hits[:, 2].astype(int)
+    np.add.at(image, (y, x), hits[:, 3])
+    return image
+
+
 def _frame_header(spec: NightSpec, jd: float, airmass: float) -> dict:
     """Keywords ``fits_image`` copies from its ``header`` argument."""
     return dict(
@@ -271,6 +310,8 @@ def simulate_night(spec: NightSpec, destination: Path) -> SimulatedNight:
         fluxes[1] *= 1 + spec.variable_comparison * np.sin(2 * np.pi * 1.5 * phase)
     if spec.scintillation:
         fluxes *= 1 + scint[None, :] * scint_rng.standard_normal(fluxes.shape)
+    if spec.flare is not None:
+        fluxes[0] *= 1 + _flare_profile(spec, n)
     # Amplitudes are PSF peaks; total flux scales with FWHM**2 at fixed shape.
     fluxes *= (fwhm[0] / fwhm)[None, :] ** 2
 
@@ -284,6 +325,7 @@ def simulate_night(spec: NightSpec, destination: Path) -> SimulatedNight:
                 spec.size, positions[2, :, frame], positions[0, :, frame]
             )
 
+    hits = _cosmic_ray_hits(spec, positions, np.random.default_rng(spec.seed + 3000))
     obs = ObservationSimulation(spec.size, telescope)
     obs.set_psf((fwhm[0] / spec.psf_axis_ratio, fwhm[0]), 0, spec.beta)
     obs.add_stars(len(xy), start, positions=positions, fluxes=fluxes, atmosphere=None)
@@ -297,6 +339,7 @@ def simulate_night(spec: NightSpec, destination: Path) -> SimulatedNight:
         data = obs.image(i, SKY_LEVEL, rng=noise_rng)
         if i in trails:
             data = data + trails[i]
+        data = data + _deposit(spec.size, hits[hits[:, 0] == i])
         data = data * flat + offset
         if spec.saturate is not None:
             data = np.minimum(data, spec.saturate)
@@ -326,6 +369,7 @@ def simulate_night(spec: NightSpec, destination: Path) -> SimulatedNight:
         scintillation_sigma=scint,
         peaks=fluxes * transmission[None, :] + SKY_LEVEL,
         star_xy=xy,
+        hits=hits,
     )
     if spec.calibration:
         night.update(_write_calibration(spec, destination, start[0], flat))

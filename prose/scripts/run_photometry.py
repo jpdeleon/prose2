@@ -91,6 +91,7 @@ from rich.progress import track
 
 from prose import FITSImage, Fluxes, Image, Sequence, blocks, datacube
 from prose import __version__ as _PROSE_VERSION
+from prose import cosmic
 from prose.core.block import Block
 from prose.core.image import banzai_wcs_solved
 from prose.core.source import PointSource, Sources
@@ -198,6 +199,8 @@ CURVE_LABEL_HEADROOM_FRAC = 0.06  # y-range fraction reserved above top label
 
 # reference-image / detection defaults (mirror the template notebook)
 MAX_NUM_STARS = 20  # nth brightest stars to keep
+# Stamps for cosmic-ray detection allow FWHM-scaled radii to grow by this (#129).
+COSMIC_SCALED_RADIUS_MARGIN = 1.5
 # Exit code when some, but not all, bands were reduced. 1 means nothing was
 # reduced (or bad input) and 2 is argparse's usage error.
 EXIT_PARTIAL_FAILURE = 3
@@ -945,6 +948,19 @@ class MeasurePeaks(blocks.Peaks):
 
     def __init__(self, radius: float, scale: bool = False, name=None):
         super().__init__(radius=radius, scale=scale, name=name)
+
+
+class StarStamps(Block):
+    """Keep a stamp around every aperture for cosmic-ray detection (#129)."""
+
+    def __init__(self, half: int, name=None):
+        super().__init__(name=name)
+        self.half = int(half)
+
+    def run(self, image):
+        coords = np.asarray(image.sources.coords, dtype=float)
+        image.computed["stamps"] = cosmic.star_stamps(image.data, coords, self.half)
+        image.computed["stamp_xy"] = coords
 
 
 class FilterPointSources(Block):
@@ -3088,6 +3104,7 @@ def photometry_sequence(
     workers: int | None = None,
     chunksize: int = 1,
     centroid_sample_files=(),
+    stamp_half: int | None = None,
 ) -> SequenceParallel:
     """Parallel per-image photometry sequence (mirrors the notebook).
 
@@ -3096,6 +3113,9 @@ def photometry_sequence(
     bad_pixel_map : np.ndarray, optional
         Boolean array marking bad pixels (True = bad). Applied to all frames
         to mask detector defects before photometry.
+    stamp_half : int, optional
+        Keep ``2 stamp_half + 1`` pixel stamps around every aperture, for
+        cosmic-ray detection across exposures (#129).
     """
     requested = len(ref.sources) if n_stars_align is None else n_stars_align
     n_stars_align = min(requested, len(ref.sources), max_num_stars)
@@ -3135,8 +3155,15 @@ def photometry_sequence(
         blocks.AperturePhotometry(aper_radii, scale=scale),
         blocks.AnnulusBackground(rin=rin, rout=rout, scale=scale),
         MeasurePeaks(radius=float(np.max(aper_radii)), scale=scale),
-        blocks.Del("data", "cutouts"),
     ]
+    stamp_getters = {}
+    if stamp_half is not None:
+        blocks_list.append(StarStamps(stamp_half))
+        stamp_getters = dict(
+            _stamps=lambda im: im.computed["stamps"],
+            _stamp_xy=lambda im: im.computed["stamp_xy"],
+        )
+    blocks_list.append(blocks.Del("data", "cutouts"))
 
     # Resolve the airmass header keyword from the telescope config so the header
     # keyword takes precedence over a hardcoded name (e.g. MuSCAT writes SECZ, not
@@ -3184,6 +3211,7 @@ def photometry_sequence(
                 # exposure time per frame, for the optional scintillation
                 # term in the per-star errors (#116)
                 _exptime=lambda im: _header_float(im.header, exposure_keyword),
+                **stamp_getters,
             ),
         ],
     )
@@ -3798,6 +3826,7 @@ def run_band(
         min_area=min_area,
         bad_pixel_map=bad_pixel_map,
         centroid_method=centroid_method,
+        stamp_half=_cosmic_stamp_half(reference, ref, precision),
     )
 
     if shared_reference:
@@ -3867,6 +3896,10 @@ def run_band(
             band, fluxes, phot, ref.telescope, precision.scintillation
         )
 
+    cosmic_flags = None
+    if precision is not None and precision.cosmic_rays:
+        cosmic_flags = _cosmic_ray_flags(band, fluxes, phot, ref, workers=workers)
+
     diff = differential_photometry(
         fluxes,
         target_index,
@@ -3875,6 +3908,7 @@ def run_band(
         nan_imputation_method=nan_imputation_method,
         keep_datacube=keep_datacube,
         precision=precision,
+        hits=cosmic_flags,
     )
     if diff is None:
         logger.warning(f"[{band}] no valid frames after cleaning; skipping")
@@ -4143,6 +4177,7 @@ def differential_photometry(
     nan_imputation_method: str = "linear",
     keep_datacube: bool = False,
     precision: PrecisionOptions | None = None,
+    hits: np.ndarray | None = None,
 ):
     """Clean NaN comparison stars, sigma-clip, and run differential photometry.
 
@@ -4165,6 +4200,12 @@ def differential_photometry(
     precision : PrecisionOptions, optional
         Comparison ensemble, aperture criterion and per-star clipping (see
         :mod:`prose.precision`). ``None`` keeps prose's own behaviour.
+    hits : np.ndarray, optional
+        ``(aperture, star, time)`` mask of samples hit by a cosmic ray
+        (:func:`prose.cosmic.flag_cosmic_rays`). Hit samples are filled in
+        while the ensemble and aperture are chosen; at the chosen aperture,
+        hit comparison samples are then left out of their frame's ensemble
+        and frames with a hit target are dropped (#129).
     """
     precision = precision or PrecisionOptions()
     if target_index in (avoid_cids or []):
@@ -4178,6 +4219,14 @@ def differential_photometry(
     # A missing target sample is not an observation. Drop its frame across
     # every aperture and covariate before any comparison interpolation.
     valid_target = np.all(np.isfinite(fluxes.fluxes[:, target_index, :]), axis=0)
+    if hits is not None:
+        hits = np.asarray(hits, dtype=bool)
+        if hits.shape != fluxes.fluxes.shape:
+            raise ValueError(
+                f"cosmic mask shape {hits.shape} does not match fluxes "
+                f"{fluxes.fluxes.shape}"
+            )
+        hits = hits[..., valid_target]
     if not np.any(valid_target):
         logger.warning("no frames have finite target measurements; skipping band")
         return None
@@ -4202,6 +4251,10 @@ def differential_photometry(
         # The filled-in fluxes only steer ensemble and aperture selection;
         # the light curve itself is differenced from the measured fluxes.
         fluxes, clip_mask = _clip_comparison_outliers(fluxes, pool, precision)
+    if hits is not None and hits.any():
+        # like clipped samples, hit samples only steer the selection
+        fluxes = fluxes.copy()
+        fluxes.fluxes = cosmic.fill_flagged(fluxes.fluxes, hits, pool)
     if cids is not None:
         valid_cids = [c for c in cids if 0 <= c < n_sources]
         dropped = [c for c in cids if c not in valid_cids]
@@ -4293,7 +4346,19 @@ def differential_photometry(
     else:
         diff = _precision_autodiff(fluxes, target_index, precision)
         _log_auto_comparisons(diff, keep, target_index)
-    if clip_mask.any():
+    if hits is not None:
+        diff = _difference_without_hits(
+            diff,
+            fluxes,
+            measured,
+            clip_mask,
+            hits,
+            target_index,
+            refit_aperture=precision.criterion != "check",
+        )
+        if diff is None:
+            return None
+    elif clip_mask.any():
         diff = _difference_without_clipped(
             diff,
             fluxes,
@@ -4342,6 +4407,119 @@ def _difference_without_clipped(
     if refit_aperture:
         out.aperture = out.best_aperture_index()
     return out
+
+
+def _difference_without_hits(
+    diff: Fluxes,
+    selected: Fluxes,
+    measured: Fluxes,
+    clipped: np.ndarray,
+    hits: np.ndarray,
+    target_index: int,
+    refit_aperture: bool,
+) -> Fluxes | None:
+    """Re-difference without cosmic-ray hits (#129), then drop hit target frames.
+
+    In each aperture, weighted comparisons leave their frame's ensemble where
+    they are hit or clipped (as in :func:`_difference_without_clipped`).
+    Under the ``target`` criterion the aperture is re-chosen; frames where
+    the target is hit at the final aperture are then dropped. Returns
+    ``None`` when no frame is left.
+    """
+    frames = np.isin(measured.time, selected.time)
+    hits = hits[..., frames]
+    clip = clipped[:, frames]
+    weights = np.asarray(diff.weights, dtype=float)
+    weighted = weights > 0
+    restore = clip & weighted.any(axis=0)[:, None]
+    values = np.where(restore[None], measured.fluxes[..., frames], selected.fluxes)
+    errors = selected.errors
+    out_fluxes = np.empty_like(values)
+    out_errors = None if errors is None else np.empty_like(values)
+    for k in range(values.shape[0]):
+        excluded = (clip | hits[k]) & weighted[k][:, None]
+        f_k, e_k = ensemble_diff(
+            values[k : k + 1],
+            weights[k : k + 1],
+            None if errors is None else errors[k : k + 1],
+            excluded,
+        )
+        out_fluxes[k] = f_k[0]
+        if out_errors is not None:
+            out_errors[k] = e_k[0]
+    out = diff.copy()
+    out.fluxes, out.errors = out_fluxes, out_errors
+    if refit_aperture:
+        out.aperture = out.best_aperture_index()
+    a = int(out.aperture)
+    target_hit = hits[a, target_index]
+    n_comparison = int((hits[a] & weighted[a][:, None]).sum())
+    logger.info(
+        f"cosmic rays (#129): {int(target_hit.sum())} / {target_hit.size} frames "
+        f"with a hit target dropped; {n_comparison} hit comparison sample(s) "
+        f"left out of their frame's ensemble (aperture index {a})"
+    )
+    out.metadata["cosmic_rays"] = {
+        "target_frames": int(target_hit.sum()),
+        "comparison_samples": n_comparison,
+    }
+    if target_hit.mean() > cosmic.MAX_TARGET_HIT_FRACTION:
+        logger.warning(
+            f"cosmic rays: the target is flagged in {target_hit.mean():.0%} of "
+            f"frames, more than cosmic rays can explain "
+            f"({cosmic.MAX_TARGET_HIT_FRACTION:.0%}); its frames are kept. The "
+            "star profiles change too much between exposures (undersampled "
+            "or unstable PSF) for hits to be told apart."
+        )
+        out.metadata["cosmic_rays"]["target_frames"] = 0
+        return out
+    return out.mask(~target_hit) if target_hit.any() else out
+
+
+def _cosmic_stamp_half(reference: dict, ref, precision) -> int | None:
+    """Stamp half width for cosmic-ray detection, or ``None`` when off."""
+    if precision is None or not precision.cosmic_rays:
+        return None
+    radius = float(np.max(reference["aper_radii"]))
+    if reference["scale"]:
+        # radii follow each frame's FWHM; leave room for worse seeing
+        radius *= float(ref.fwhm) * COSMIC_SCALED_RADIUS_MARGIN
+    return cosmic.stamp_half_size(radius)
+
+
+def _cosmic_ray_flags(
+    band: str, fluxes: Fluxes, phot, ref, workers: int | None = 1
+) -> np.ndarray | None:
+    """``(aperture, star, time)`` cosmic-ray flags from the kept stamps."""
+    fwhm = np.nanmedian(np.asarray(fluxes.data.get("fwhm", [np.nan]), dtype=float))
+    if fwhm < cosmic.MIN_FWHM_PIX:
+        logger.warning(
+            f"[{band}] cosmic rays: median FWHM {fwhm:.1f} px is below "
+            f"{cosmic.MIN_FWHM_PIX:g} px; undersampled stars may have good "
+            "frames flagged"
+        )
+    values = getattr(phot.data[0], "values", None) or {}
+    stamps = values.pop("_stamps", None)
+    xy = values.pop("_stamp_xy", None)
+    sky = values.get("_bkg")
+    if stamps is None or xy is None or sky is None or len(stamps) == 0:
+        logger.warning(f"[{band}] cosmic rays: no stamps kept; not rejected")
+        return None
+    flags = cosmic.flag_cosmic_rays(
+        np.asarray(stamps),
+        np.asarray(xy, dtype=float),
+        np.asarray(sky, dtype=float),
+        np.asarray(fluxes.apertures, dtype=float),
+        np.asarray(fluxes.errors, dtype=float),
+        gain=float(ref.gain),
+        read_noise=float(ref.read_noise),
+        workers=workers,
+    )
+    logger.info(
+        f"[{band}] cosmic rays: {int(flags.any(axis=0).sum())} star-frame "
+        f"sample(s) hit in at least one aperture"
+    )
+    return flags
 
 
 def _clip_comparison_outliers(
@@ -6693,6 +6871,19 @@ def _add_precision_args(ap: argparse.ArgumentParser) -> None:
         "the median site; about 1.3-1.8). Off by default. Affects the error "
         "column, --clip_star_sigma and --comp_criterion check.",
     )
+    ap.add_argument(
+        "--reject_cosmic_rays",
+        "--reject-cosmic-rays",
+        dest="reject_cosmic_rays",
+        action="store_true",
+        help="Find cosmic-ray hits inside the photometric apertures by "
+        "comparing each star with its own profile in neighbouring exposures "
+        "(#129). A hit comparison sample leaves that frame's comparison "
+        "ensemble; a frame whose target aperture is hit is dropped. Real "
+        "flares are kept: they brighten the whole profile. Off by default. "
+        "Costs up to about a second per frame with defocused stars (large "
+        "apertures); see the README.",
+    )
 
 
 def precision_options_from_args(args: argparse.Namespace) -> PrecisionOptions:
@@ -6704,6 +6895,7 @@ def precision_options_from_args(args: argparse.Namespace) -> PrecisionOptions:
         clip_sigma=args.clip_star_sigma,
         clip_window=args.clip_star_window,
         scintillation=args.scintillation,
+        cosmic_rays=args.reject_cosmic_rays,
     )
 
 
