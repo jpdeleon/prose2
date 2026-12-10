@@ -169,3 +169,15 @@ def test_a_band_that_disagrees_with_the_registered_target_is_not_offered():
         donors, "i", _ref(_to_other_camera(field, rotation_deg=0)), wrong
     )
     assert [d.band for d in donors] == ["g", "z"]
+
+
+def test_conflicting_donors_do_not_select_a_star_at_the_midpoint():
+    rng = np.random.default_rng(441)
+    a, b = rng.uniform(60, 960, (2, 7, 2))
+    a[0], b[0] = [200, 200], [600, 600]
+    donors = [_donor(a, "g")]
+    assert rp._add_target_donor(donors, "i", _ref(b), b[0])
+    ref = _ref(np.vstack([a, b, [400, 400]]))
+    with pytest.raises(rp.TargetNotFoundError, match="disagree"):
+        rp._donor_target_pixel(ref, donors, [400, 400])
+    assert not rp._add_target_donor(donors, "z", ref, a[0])

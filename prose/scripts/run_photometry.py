@@ -2480,9 +2480,14 @@ def _donor_target_pixel(ref, target_donors, raw_pixel: np.ndarray) -> np.ndarray
     """
     if target_donors:
         coords = np.array([s.coords for s in ref.sources], dtype=float)
-        found = cross_band.target_pixel_from_donors(
-            target_donors, coords, getattr(ref, "fwhm", np.nan)
-        )
+        try:
+            found = cross_band.target_pixel_from_donors(
+                target_donors, coords, getattr(ref, "fwhm", np.nan)
+            )
+        except cross_band.ConflictingTargetsError as exc:
+            error = TargetNotFoundError(f"{exc}; set --tID to choose the target")
+            error.ref = ref
+            raise error from exc
         if found is not None:
             pixel, bands = found
             logger.info(
@@ -2499,7 +2504,7 @@ def _donor_target_pixel(ref, target_donors, raw_pixel: np.ndarray) -> np.ndarray
 
 def _add_target_donor(
     donors: list[cross_band.TargetDonor], band: str, ref, target_pos: np.ndarray
-) -> None:
+) -> bool:
     """Offer a band's WCS-located target to bands that cannot locate theirs.
 
     Registering the earlier donors onto this band must agree with its own
@@ -2509,7 +2514,11 @@ def _add_target_donor(
     """
     field = np.array([s.coords for s in ref.sources], dtype=float)
     fwhm = getattr(ref, "fwhm", np.nan)
-    found = cross_band.target_pixel_from_donors(donors, field, fwhm)
+    try:
+        found = cross_band.target_pixel_from_donors(donors, field, fwhm)
+    except cross_band.ConflictingTargetsError as exc:
+        logger.warning(f"[{band}] {exc}; not offering its target")
+        return False
     if found is not None:
         expected, bands = found
         distance = float(np.linalg.norm(target_pos - expected))
@@ -2520,12 +2529,13 @@ def _add_target_donor(
                 f"{','.join(bands)}-band target registered onto this band; "
                 "not offering it to other bands"
             )
-            return
+            return False
         logger.info(
             f"[{band}] WCS-located target agrees with the {','.join(bands)}-band "
             f"target registered onto this band ({distance:.1f} px)"
         )
     donors.append(cross_band.TargetDonor(band, target_pos, field))
+    return True
 
 
 def _target_pixel_override_for_band(
@@ -2846,7 +2856,6 @@ def build_reference(
     target_index_override: int | Literal["append"] | None = None,
     target_pixel_override: np.ndarray | tuple[float, float] | None = None,
     target_pixel_fallback: np.ndarray | tuple[float, float] | None = None,
-    target_donors: list[cross_band.TargetDonor] | None = None,
     min_area: int = MIN_STAR_AREA,
     plot_gaia_sources: bool = False,
     edge_margin: int | None = EDGE_MARGIN_PIX,
@@ -2857,6 +2866,7 @@ def build_reference(
     centroid_method: str = CENTROID_METHOD,
     source_indices: list[int] | None = None,
     require_alignment: bool = False,
+    target_donors: list[cross_band.TargetDonor] | None = None,
 ):
     """Build the reference image, target index and aperture geometry.
 
@@ -3622,7 +3632,6 @@ def run_band(
     target_index_override: int | Literal["append"] | None = None,
     target_pixel_override: np.ndarray | tuple[float, float] | None = None,
     target_pixel_fallback: np.ndarray | tuple[float, float] | None = None,
-    target_donors: list[cross_band.TargetDonor] | None = None,
     cids: list[int] | None = None,
     avoid_cids: list[int] | None = None,
     ref_source_positions: np.ndarray | None = None,
@@ -3643,6 +3652,7 @@ def run_band(
     keep_datacube: bool = False,
     precision: PrecisionOptions | None = None,
     outcome: dict | None = None,
+    target_donors: list[cross_band.TargetDonor] | None = None,
 ):
     """Full reduction for a single band. Returns a result dict or ``None``.
     PIXSCALE and saturation are read from the reference image header
@@ -8340,7 +8350,8 @@ def _reduce(args, records, t0, explicit_bands):
             target_pos = np.asarray(
                 res["ref"].sources[int(res["target_index"])].coords, dtype=float
             )
-            _add_target_donor(target_donors, band, res["ref"], target_pos)
+            if not _add_target_donor(target_donors, band, res["ref"], target_pos):
+                continue
             if not inferred_target_positions:
                 inferred_target_positions.append(target_pos)
                 inferred_target_bands.append(band)

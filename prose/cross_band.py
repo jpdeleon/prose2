@@ -21,6 +21,7 @@ from types import SimpleNamespace
 
 import numpy as np
 from scipy.spatial import cKDTree
+from scipy.spatial.distance import pdist
 
 #: field stars that must land on a detection for a registration to count
 MIN_REGISTERED_STARS = 6
@@ -32,6 +33,10 @@ MATCH_TOLERANCE_FWHM = 0.25
 TWIRL_STARS = 15
 #: twirl needs four stars for a quad and a fifth to confirm it
 MIN_DETECTIONS = 5
+
+
+class ConflictingTargetsError(ValueError):
+    """Registered donors identify different positions on the receiving camera."""
 
 
 @dataclass(frozen=True)
@@ -96,4 +101,8 @@ def target_pixel_from_donors(
             bands.append(donor.band)
     if not predictions:
         return None
+    if np.any(pdist(predictions) > 2 * match_tolerance(fwhm)):
+        raise ConflictingTargetsError(
+            f"registered target positions from {', '.join(bands)} disagree"
+        )
     return np.median(np.asarray(predictions), axis=0), tuple(bands)

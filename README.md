@@ -548,7 +548,8 @@ only when both the aperture radii and sky annulus radii are automatic.
   band's detections (twirl quad matching, at least 6 agreeing stars) and their
   target is carried through that transform (#126); their raw pixel is used
   only when no field registers. A band whose WCS match disagrees with the
-  registered target is not offered to other bands. If that also fails, or
+  registered target is excluded from both forms of inference. If registered donors
+  disagree on this camera, the band requires an independent target identification. If that also fails, or
   no band located the target, the band fails with an error naming the nearest
   source and its separation. The pipeline no longer reduces the brightest
   source in its place. Pass `--tID` to choose the target.
