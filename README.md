@@ -279,7 +279,7 @@ existing text such as star IDs, and the panel edge
 | Apertures | `--annulus_gap`, `--annulus_pix`, `--aper_radii`, `--annulus`, `--aper_unit` (see below) |
 | Detection / PSF / alignment | `--min_star_separation`, `--min_star_area`, `--max_num_stars`, `--n_stars_align`, `--cutout_size`, `--centroid_method`, `--ccd_trim` |
 | Time & plots | `--use_barycorrpy`, `--bin_size_minutes`, `--plot_gaia_sources`, `--gif`, `--gif_stride` |
-| Light-curve cleaning | `--sig_bkg`, `--sig_fwhm`, `--sig_dx`, `--sig_dy`, `--sig_flux`, `--flux_poly_deg` |
+| Light-curve cleaning | `--sig_bkg`, `--sig_fwhm`, `--sig_dx`, `--sig_dy`, `--sig_flux`, `--flux_poly_deg`, `--reject_cosmic_rays` (see [Cosmic-ray rejection](#cosmic-ray-rejection)) |
 | Flux errors | `--scintillation [C_Y]` (see [Scintillation](#scintillation)) |
 | Comparison ensemble & aperture | `--comp_ensemble`, `--comp_criterion`, `--comp_min_flux_frac`, `--clip_star_sigma`, `--clip_star_window` (see [Precision options](#precision-options-for-faint-targets)) |
 | MuSCAT raw calibration | `--calib_dir` |
@@ -856,6 +856,78 @@ The options combine, e.g.
 `rediff_lightcurves` leaves clipped samples out of their frames the same way,
 so `--info` and the rebuilt default curve still match the pipeline CSV.
 
+### Cosmic-ray rejection
+
+A cosmic-ray hit inside an aperture adds flux to one star in one frame.
+`--reject_cosmic_rays` finds these hits and removes them from the light curve
+(#129). It is off by default.
+
+Hits are found by comparing exposures, as in multi-exposure rejection (HST
+CR-SPLIT, IRAF `crreject`), not in single images. A single-image detector
+(L.A.Cosmic, via astroscrappy) flags the cores of bright compact stars and
+the rims of defocused ones: on V1298 Tau it flagged 61 to 313 pixels per
+bright star in every frame, where an 8 s exposure collects about 2 real hits
+across the whole detector. Across exposures a star looks the same and a hit
+does not:
+
+1. Each frame keeps a stamp around every aperture.
+2. For each star and frame, the reference is a least-squares combination of
+   the star's own profile in up to 10 other frames. Those frames are picked,
+   among the 30 nearest in time, for a profile width closest to the frame's
+   own. The fit also has the Laplacian and gradients of their median, so it
+   follows flux (a flare), seeing, focus, elongation and registration.
+3. A pixel is hit when its residual is above 5σ both on its own and against
+   its 3×3 median. Smooth profile changes are neither; the residual's median
+   in each 1 px ring about the star is subtracted first, to remove what a
+   width change leaves.
+4. A sample is flagged when its hit pixels add more than 2× the aperture's
+   flux error. A small hit on a bright star does not change its photometry
+   and is ignored.
+
+Flagged samples are filled in while the ensemble and aperture are chosen, as
+`--clip_star_sigma` does for its spikes. At the chosen aperture, a hit
+comparison sample then leaves its frame's ensemble, and a frame whose target
+aperture is hit is dropped. A hit that leaves no clean comparison also drops
+that exposure. Saved datacubes carry the retained timestamps and each
+aperture's cosmic-ray mask for re-differencing. The log reports both counts, and `diff.metadata["cosmic_rays"]` holds
+them.
+
+Results:
+
+| Night | Without | With `--reject_cosmic_rays` |
+|---|---|---|
+| Simulated, 1% transit, 30 hits per frame | 15.1 ppt scatter | 2.0 ppt; 1.55 ppt with `--clip_star_sigma 5` (1.54 ppt without hits) |
+| Simulated, no hits | 1.54 ppt | identical light curve |
+| V1298 Tau MuSCAT3 (defocused), 4 bands × 40 frames | | no target frame dropped, no comparison sample left out |
+| TOI-5012 MuSCAT4, 4 bands × 40 frames | | no target frame dropped, no comparison sample left out; 2 samples flagged, both real single-pixel hits (6,800 and 8,700 e⁻) on stars outside the ensemble |
+
+On V1298 Tau the light curves are identical in `rp` and `ip` and differ by at
+most 2.5e-5 in `gp` and `zs` (filling the flagged samples shifts the comparison
+weights slightly); the scatter is unchanged. Filling the two TOI-5012 hits
+changed the `Na_D` ensemble selection (1.19 to 1.22 ppt).
+
+Limits:
+
+- Stars must be sampled: below a FWHM of about 3 px a sub-pixel shift cannot
+  be modelled, and the brightest stars' sharpest frames start to be flagged
+  (about 1 frame in 15 at 2 px for a 10⁶ e⁻ star, none at 3 px). The log
+  warns when the band's median FWHM is below 3 px.
+- If more than 20% of target frames are flagged, the flags are not cosmic
+  rays (even 300 s exposures put a hit in only a few per cent of target
+  apertures): the measured target fluxes are kept, with a warning.
+- Scaled apertures get larger stamps when the seeing worsens. A pixel needs
+  coverage in at least three reference exposures to test for a hit.
+- A hit on the stellar core of a frame with a unique profile (the night's
+  sharpest seeing, say) may be missed.
+- Cost grows with the stamp size, set by the largest aperture. For 20 stars
+  it is about 0.07 s per frame with focused stars (25 px stamps) and 0.7 to
+  1.3 s per frame with defocused ones (85 px stamps), on 4 to 1 `--workers`
+  (stars are processed in parallel threads). Each frame keeps one stamp per
+  star (at most `--max_num_stars`).
+
+Combined with `--clip_star_sigma`, which catches what remains on comparison
+stars, the simulated light curve matches a night without hits.
+
 ### Photometry worker controls
 
 Use `--workers N --chunksize M` to tune science-frame multiprocessing. Defaults preserve CPU-count workers and one frame per task. Benchmark representative nights against RAM and storage throughput; for process-parallel runs, set numerical-library thread limits such as `OPENBLAS_NUM_THREADS=1` before starting Python. These flags control science photometry, not reference-quality candidate selection.
@@ -991,6 +1063,17 @@ nights. Two suites exercise the whole pipeline:
     only after the seeing sharpens, which the reference-frame screen cannot
     see. They must be excluded from the ensemble. A target that saturates
     must be reported with the right fraction of frames.
+- **Cosmic rays** (`tests/test_simulated_cosmic_rays.py`, marker
+  `simulation`). The 1% transit night with 30 single-pixel hits per frame,
+  plus hits planted in the target aperture and in each comparison's. Without
+  rejection the scatter more than triples. With `--reject_cosmic_rays` the
+  scatter, error model and depth match a night without hits, the planted
+  target frame is dropped, and every dropped frame has a real hit in the
+  target aperture. A clean night and a night of changing seeing are left
+  unchanged, and a 5% flare on the target is kept at its full height.
+  `tests/test_cosmic.py` tests the detector on stamps: hits on the wings and
+  on the core, bright stars on a non-uniform detector, seeing changes of
+  round and 2:1 stars, a seeing-blurred defocused ring and flares.
 - **Command line** (`tests/test_simulated_cli.py`, marker `simulation`).
   Runs `run_photometry.main()` on a directory of mixed `gp`/`rp` frames and
   checks `band_outcomes.json` and each band's CSV: column layout, one row per

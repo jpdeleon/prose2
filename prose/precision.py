@@ -56,6 +56,9 @@ class PrecisionOptions:
     no star clipping, no scintillation term). ``scintillation`` is the
     coefficient C_Y of :func:`prose.scintillation.scintillation_sigma`;
     ``None`` leaves scintillation out of the per-star errors.
+    ``cosmic_rays`` finds cosmic-ray hits in the apertures by comparing
+    exposures (:mod:`prose.cosmic`, #129): hit comparison samples leave their
+    frame's ensemble and frames with a hit target are dropped.
     """
 
     ensemble: str = "greedy"
@@ -65,6 +68,7 @@ class PrecisionOptions:
     clip_sigma: float | None = None
     clip_window: int = DEFAULT_CLIP_WINDOW
     scintillation: float | None = None
+    cosmic_rays: bool = False
 
     def __post_init__(self):
         if self.ensemble not in ENSEMBLES:
