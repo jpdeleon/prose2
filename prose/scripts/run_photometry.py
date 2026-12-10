@@ -144,6 +144,7 @@ from prose.utils import (
     read_filename_per_band,
     z_scale,
 )
+from prose import cross_band
 from prose.gaia_cache import cached_gaia_cone, gaia_cone
 
 # --------------------------- constants / defaults ---------------------------
@@ -2468,6 +2469,65 @@ def _nearest_source_index(
     return nearest, distance
 
 
+def _donor_target_pixel(ref, target_donors, raw_pixel: np.ndarray) -> np.ndarray:
+    """Target pixel carried over from other bands (#126).
+
+    Each camera of a multi-camera instrument has its own detector, so another
+    band's target pixel can be tens of pixels off here (67 px for MuSCAT4
+    z_narrow). Register the other bands' detected fields onto this band's
+    detections and follow their target; only when no field registers is
+    their raw detector pixel (``raw_pixel``) used.
+    """
+    if target_donors:
+        coords = np.array([s.coords for s in ref.sources], dtype=float)
+        found = cross_band.target_pixel_from_donors(
+            target_donors, coords, getattr(ref, "fwhm", np.nan)
+        )
+        if found is not None:
+            pixel, bands = found
+            logger.info(
+                f"target pixel ({pixel[0]:.1f}, {pixel[1]:.1f}) registered from "
+                f"the {','.join(bands)}-band field(s)"
+            )
+            return pixel
+        logger.warning(
+            "other bands' fields do not register onto this band; using their "
+            "detector pixel, which differs between cameras"
+        )
+    return raw_pixel
+
+
+def _add_target_donor(
+    donors: list[cross_band.TargetDonor], band: str, ref, target_pos: np.ndarray
+) -> None:
+    """Offer a band's WCS-located target to bands that cannot locate theirs.
+
+    Registering the earlier donors onto this band must agree with its own
+    WCS match; a band that disagrees is kept but not offered, so one wrong
+    WCS match cannot steer other bands. Fields that do not register are
+    offered on their own WCS match alone.
+    """
+    field = np.array([s.coords for s in ref.sources], dtype=float)
+    fwhm = getattr(ref, "fwhm", np.nan)
+    found = cross_band.target_pixel_from_donors(donors, field, fwhm)
+    if found is not None:
+        expected, bands = found
+        distance = float(np.linalg.norm(target_pos - expected))
+        if distance > _TARGET_PIXEL_INFERENCE_TOLERANCE_PX:
+            logger.warning(
+                f"[{band}] WCS-located target ({target_pos[0]:.1f}, "
+                f"{target_pos[1]:.1f}) is {distance:.1f} px from the "
+                f"{','.join(bands)}-band target registered onto this band; "
+                "not offering it to other bands"
+            )
+            return
+        logger.info(
+            f"[{band}] WCS-located target agrees with the {','.join(bands)}-band "
+            f"target registered onto this band ({distance:.1f} px)"
+        )
+    donors.append(cross_band.TargetDonor(band, target_pos, field))
+
+
 def _target_pixel_override_for_band(
     manual_target_index: int | None,
     self_reference: bool,
@@ -2786,6 +2846,7 @@ def build_reference(
     target_index_override: int | Literal["append"] | None = None,
     target_pixel_override: np.ndarray | tuple[float, float] | None = None,
     target_pixel_fallback: np.ndarray | tuple[float, float] | None = None,
+    target_donors: list[cross_band.TargetDonor] | None = None,
     min_area: int = MIN_STAR_AREA,
     plot_gaia_sources: bool = False,
     edge_margin: int | None = EDGE_MARGIN_PIX,
@@ -2818,6 +2879,12 @@ def build_reference(
     particular frame. Rather than failing the band, the nearest detected
     source to ``target_pixel_fallback`` (typically the median target pixel
     already located by other bands) is used instead.
+
+    ``target_donors`` are the bands whose target was located. When given,
+    the override and fallback pixels are replaced by the donors' target
+    carried through a registration of their fields onto this band's
+    detections (:func:`_donor_target_pixel`), since cameras do not share
+    detector pixels.
 
     When neither the astrometric match nor a fallback locates the target,
     :class:`TargetNotFoundError` is raised; no source is guessed.
@@ -2910,6 +2977,9 @@ def build_reference(
             target_index = target_index_override
     elif target_pixel_override is not None:
         method = "other_band_pixel"
+        target_pixel_override = _donor_target_pixel(
+            ref, target_donors, target_pixel_override
+        )
         target_index, target_pixel_distance = _nearest_source_index(
             ref, target_pixel_override
         )
@@ -2931,6 +3001,9 @@ def build_reference(
     elif target_pixel_fallback is not None and (
         rejected_wcs or not _target_wcs_match_found(ref, target_coord)
     ):
+        target_pixel_fallback = _donor_target_pixel(
+            ref, target_donors, target_pixel_fallback
+        )
         try:
             target_index, fallback_distance = _nearest_source_index(
                 ref, target_pixel_fallback
@@ -3549,6 +3622,7 @@ def run_band(
     target_index_override: int | Literal["append"] | None = None,
     target_pixel_override: np.ndarray | tuple[float, float] | None = None,
     target_pixel_fallback: np.ndarray | tuple[float, float] | None = None,
+    target_donors: list[cross_band.TargetDonor] | None = None,
     cids: list[int] | None = None,
     avoid_cids: list[int] | None = None,
     ref_source_positions: np.ndarray | None = None,
@@ -3602,6 +3676,7 @@ def run_band(
         target_index_override=target_index_override,
         target_pixel_override=target_pixel_override,
         target_pixel_fallback=target_pixel_fallback,
+        target_donors=target_donors,
         min_area=min_area,
         plot_gaia_sources=plot_gaia_sources,
         edge_margin=edge_margin,
@@ -7898,6 +7973,9 @@ def _reduce(args, records, t0, explicit_bands):
     ref_source_positions: np.ndarray | None = None
     inferred_target_positions: list[np.ndarray] = []
     inferred_target_bands: list[str] = []
+    # bands whose own WCS located the target, with their detected fields, so
+    # other cameras can register onto them (#126)
+    target_donors: list[cross_band.TargetDonor] = []
 
     # Load bad pixel map if provided
     bad_pixel_map = None
@@ -8105,7 +8183,7 @@ def _reduce(args, records, t0, explicit_bands):
     alternate_references = {}
     while pending:
         band = pending.pop(0)
-        if band in deferred and not inferred_target_positions:
+        if band in deferred and not (inferred_target_positions or target_donors):
             logger.error(f"[{band}] reduction failed: {deferred[band]}")
             failures[band] = TARGET_NOT_LOCATED_REASON
             continue
@@ -8162,6 +8240,7 @@ def _reduce(args, records, t0, explicit_bands):
                 target_index_override=target_index_override,
                 target_pixel_override=target_pixel_override,
                 target_pixel_fallback=target_pixel_fallback,
+                target_donors=target_donors,
                 cids=args.cID,
                 avoid_cids=args.avoid_cids,
                 ref_source_positions=ref_source_positions,
@@ -8261,6 +8340,7 @@ def _reduce(args, records, t0, explicit_bands):
             target_pos = np.asarray(
                 res["ref"].sources[int(res["target_index"])].coords, dtype=float
             )
+            _add_target_donor(target_donors, band, res["ref"], target_pos)
             if not inferred_target_positions:
                 inferred_target_positions.append(target_pos)
                 inferred_target_bands.append(band)

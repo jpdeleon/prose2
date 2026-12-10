@@ -542,7 +542,13 @@ only when both the aperture radii and sky annulus radii are automatic.
   Without a trusted on-chip position, a self-referenced band is retried after the other
   bands, using a target pixel they independently matched with their header
   WCS or a Gaia refit. A successful refit can supply that pixel even on a
-  night where all reference headers lack WCS. If that also fails, or
+  night where all reference headers lack WCS. Cameras do not share detector
+  pixels (on TOI-5012 MuSCAT4 the z_narrow camera puts the target 67 px from
+  the others), so the other bands' detected fields are registered onto this
+  band's detections (twirl quad matching, at least 6 agreeing stars) and their
+  target is carried through that transform (#126); their raw pixel is used
+  only when no field registers. A band whose WCS match disagrees with the
+  registered target is not offered to other bands. If that also fails, or
   no band located the target, the band fails with an error naming the nearest
   source and its separation. The pipeline no longer reduces the brightest
   source in its place. Pass `--tID` to choose the target.
