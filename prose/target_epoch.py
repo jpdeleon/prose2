@@ -205,10 +205,14 @@ def select_gaia_target(
     if gaia is None or not len(gaia):
         return None
     row_epochs = gaia_epochs(gaia)
-    catalogue = Time(float(np.median(row_epochs.jyear)), format="jyear")
-    epochs = [RESOLVER_EPOCH, catalogue, obs_time]
-    start = Time(min(e.jyear for e in epochs), format="jyear")
-    end = Time(max(e.jyear for e in epochs), format="jyear")
+    start = Time(
+        np.minimum(row_epochs.jyear, min(RESOLVER_EPOCH.jyear, obs_time.jyear)),
+        format="jyear",
+    )
+    end = Time(
+        np.maximum(row_epochs.jyear, max(RESOLVER_EPOCH.jyear, obs_time.jyear)),
+        format="jyear",
+    )
     track = track_separation_arcsec(target, gaia, start, end)
     gate = np.isfinite(track) & (track <= max_sep_arcsec)
     if not gate.any():
@@ -219,7 +223,7 @@ def select_gaia_target(
             target.separation(
                 propagate_linear(coords, gaia["pmra"], gaia["pmdec"], row_epochs, e)
             ).arcsec
-            for e in epochs
+            for e in (RESOLVER_EPOCH, row_epochs, obs_time)
         ],
         axis=0,
     )

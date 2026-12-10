@@ -144,7 +144,7 @@ from prose.utils import (
     read_filename_per_band,
     z_scale,
 )
-from prose.gaia_cache import cached_gaia_cone, gaia_cone
+from prose.gaia_cache import cached_gaia_cone, cached_legacy_gaia_cone, gaia_cone
 
 # --------------------------- constants / defaults ---------------------------
 # ignore if using BANZAI-reduced fits files
@@ -6400,13 +6400,22 @@ def resolve_target_at_epoch(target_coord: SkyCoord, obs_time: Time | None) -> Sk
         rows = cached_gaia_cone(target_coord, radius)
         live_query = rows is None
         if live_query:
-            rows = gaia_query(
-                target_coord,
-                2 * TARGET_GAIA_SEARCH_ARCSEC / 3600.0,
-                "*",
-                limit=TARGET_GAIA_QUERY_LIMIT,
-            ).to_pandas()
-        else:
+            try:
+                rows = gaia_query(
+                    target_coord,
+                    2 * TARGET_GAIA_SEARCH_ARCSEC / 3600.0,
+                    "*",
+                    limit=TARGET_GAIA_QUERY_LIMIT,
+                ).to_pandas()
+            except Exception as exc:
+                rows = cached_legacy_gaia_cone(target_coord, radius)
+                if rows is None:
+                    raise
+                live_query = False
+                logger.warning(
+                    f"Gaia query unavailable ({exc}); using a cached Gaia DR2 cone"
+                )
+        if not live_query:
             rows = _rows_within(rows, target_coord, radius)
         gaia = normalize_gaia_columns(rows)
     except Exception as exc:  # noqa: BLE001 - network/catalog errors degrade

@@ -235,6 +235,11 @@ def cached_gaia_cone(center: SkyCoord, radius_arcmin: float):
     return _covering(current_cones(), center, radius_arcmin)
 
 
+def cached_legacy_gaia_cone(center: SkyCoord, radius_arcmin: float):
+    """Read a complete legacy cone after an online lookup has failed."""
+    return _covering(legacy_cones(), center, radius_arcmin)
+
+
 def _best_partial(cones, center, radius_arcmin, exc) -> pd.DataFrame | None:
     """Offline fallback: the cone covering the most of the request."""
     overlapping = [c for c in cones if c.margin_arcmin(center) > 0]
@@ -273,7 +278,7 @@ def gaia_cone(
         try:
             df, release = _query(center, wide, query)
         except Exception as exc:  # noqa: BLE001 - every Gaia service failed
-            df = _covering(legacy_cones(), center, radius_arcmin)
+            df = cached_legacy_gaia_cone(center, radius_arcmin)
             if df is not None:
                 logger.warning(
                     f"Gaia query unavailable ({exc}); using a cached Gaia DR2 cone"

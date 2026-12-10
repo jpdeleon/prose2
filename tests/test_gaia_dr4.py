@@ -184,3 +184,48 @@ def test_a_dr2_named_file_in_v3_is_not_a_dr4_cone(_isolated_cache):
     name = gc.cone_path(folder, TARGET, 20.0).name.replace("gaiadr4", "gaiadr2")
     _rows(2015.5).to_csv(folder / name, index=False)
     assert gc.cached_gaia_cone(TARGET, 5.0) is None
+
+
+def test_catalogue_epoch_ranking_uses_the_epoch_of_each_row():
+    rows = _rows(2017.5, n_field=2)
+    rows.loc[1:, "ref_epoch"] = 2015.5
+    target = SkyCoord(rows.ra[0], rows.dec[0], unit="deg")
+    rows.loc[1, ["ra", "dec"]] = [target.ra.deg, _north(target, 0.5).dec.deg]
+    assert select_gaia_target(target, rows, OBS).source_id == str(SOURCE_ID)
+
+
+@pytest.mark.gaia_resolution
+def test_offline_target_uses_covering_legacy_cone(_isolated_cache, monkeypatch):
+    from prose.scripts import run_photometry as rp
+
+    _legacy_cone(_isolated_cache, _rows(2015.5))
+
+    def offline(*args, **kwargs):
+        raise TimeoutError("offline")
+
+    monkeypatch.setattr(rp, "gaia_query", offline)
+    result = rp.resolve_target_at_epoch(TARGET, OBS)
+    assert result.separation(_north(TARGET, OBS.jyear - 2000)).arcsec < 0.01
+
+
+def test_epoch_only_vizier_projection(monkeypatch):
+    def tap(url, query):
+        assert " Source from " in query
+        return Table({"Source": [1, 2]})
+
+    monkeypatch.setattr(pu, "_query_tap", tap)
+    table = pu.gaia_query(TARGET, 0.1, "REF_EPOCH", prefer="VizieR")
+    assert table.colnames == ["ref_epoch"]
+    assert list(table["ref_epoch"]) == [2015.5, 2015.5]
+
+
+def test_missing_epochs_in_dr4_answer_take_the_release_default():
+    from astropy.table import MaskedColumn
+
+    table = Table(
+        {"ref_epoch": MaskedColumn([2018.0, np.nan, 0.0], mask=[False, False, True])}
+    )
+    pu._with_release(table, "DR4")
+    np.testing.assert_array_equal(
+        table["ref_epoch"].filled(np.nan), [2018.0, 2017.5, 2017.5]
+    )

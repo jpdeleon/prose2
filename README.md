@@ -568,8 +568,9 @@ only when both the aperture radii and sky annulus radii are automatic.
   names the release and the full source ID (`target = Gaia DR4
   5967316205475394432`); DR4 IDs differ from the DR2 IDs used by TIC v8 and
   ExoFOP. Cached Gaia cones hold catalogue-epoch rows and are propagated to
-  each frame's date at run time, so one cone serves every epoch. If Gaia is
-  unreachable, the frame has no date, or no source matches, the input
+  each frame's date at run time. If the target lookup fails online, a covering
+  legacy DR2 cone also supplies the target proper motion. If no Gaia data are
+  available, the frame has no date, or no source matches, the input
   coordinate is used unchanged with a warning. Where a step needs the target's
   Gaia row (annulus contamination, the nearby-stars table, the cutout
   overlay), it accepts only a row within 2 arcsec of the target, never just

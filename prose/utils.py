@@ -965,6 +965,11 @@ def _with_release(table, release):
             table.rename_column(name, "ref_epoch")
     if "ref_epoch" not in table.colnames:
         table["ref_epoch"] = np.full(len(table), GAIA_EPOCH_JYEAR[release])
+    else:
+        epochs = np.ma.asarray(table["ref_epoch"], dtype=float)
+        missing = ~np.isfinite(epochs.filled(np.nan))
+        if missing.any():
+            table["ref_epoch"][missing] = GAIA_EPOCH_JYEAR[release]
     return table
 
 
@@ -1050,13 +1055,18 @@ def gaia_query(
         )
 
     def _vizier():
-        projection = ",".join(
-            _VIZIER_GAIA_COLUMNS.get(field.strip().lower(), field)
+        # VizieR has no epoch column. For an epoch-only request, select
+        # the source ID to preserve the number of rows, then drop it.
+        requested = [
+            field.strip()
             for field in fields.split(",")
-        )
-        # VizieR's DR2 has no ref_epoch column; _with_release supplies it
-        projection = ",".join(
-            dict.fromkeys(f for f in projection.split(",") if f != "ref_epoch")
+            if field.strip().lower() != "ref_epoch"
+        ]
+        projection = (
+            ",".join(
+                _VIZIER_GAIA_COLUMNS.get(field.lower(), field) for field in requested
+            )
+            or "Source"
         )
         query = _adql(
             VIZIER_GAIA_TABLE, projection, "RA_ICRS", "DE_ICRS", "Gmag", "Source"
@@ -1065,7 +1075,8 @@ def gaia_query(
         for canonical, native in _VIZIER_GAIA_COLUMNS.items():
             if native in table.colnames:
                 table.rename_column(native, canonical)
-        return _with_release(table, VIZIER_GAIA_RELEASE)
+        table = _with_release(table, VIZIER_GAIA_RELEASE)
+        return table if requested else table[["ref_epoch"]]
 
     official_query = _adql(
         GAIA_TABLE, fields, "ra", "dec", "phot_g_mean_mag", "source_id"
