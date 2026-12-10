@@ -1011,6 +1011,10 @@ nights. Two suites exercise the whole pipeline:
   0.02, which would catch a camera on a wrong clock.
   For TOI-5012, independent registrations from the g and i cameras must predict
   the selected z target within one pixel with the target excluded from each fit.
+  A second reduction of the same MuSCAT4 exposures disables only the z-camera
+  Gaia refit. The raw donor pixel misses every z detection by over 60 pixels.
+  The cross-camera fallback must recover the control target, agree within one
+  pixel with each donor's independent prediction, and retain the same exposures.
   Runs use the Gaia cones committed in `benchmarks/gaia_cones/` and never
   query Gaia, so a Gaia outage cannot change the results; a run that queries
   Gaia or falls back to the no-Gaia path fails
@@ -1019,6 +1023,13 @@ nights. Two suites exercise the whole pipeline:
 
   ```bash
   PROSE_REALDATA=1 TMPDIR=~/temp uv run pytest -m realdata tests/test_realdata_muscat_db.py
+  ```
+
+  To run just the TOI-5012 fallback regression on the first 40 science exposures per camera:
+
+  ```bash
+  PROSE_REALDATA=1 PROSE_REALDATA_ONLY=toi5012_muscat4_260802 PROSE_REALDATA_FRAMES=40 \
+    uv run pytest -q tests/test_realdata_muscat_db.py::test_toi5012_recovers_z_target_when_gaia_refit_fails
   ```
 
   Set `PROSE_REALDATA_FRAMES=100` to reduce the first 100 science exposures
