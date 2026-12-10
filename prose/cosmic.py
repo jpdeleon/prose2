@@ -87,6 +87,19 @@ def star_stamps(data: np.ndarray, xy: np.ndarray, half: int) -> np.ndarray:
     return out
 
 
+def stack_stamps(stamps):
+    """Align variable-width stamps on their central pixel; pad missing data."""
+    size = max(stamp.shape[-1] for stamp in stamps)
+    out = np.full(
+        (len(stamps), stamps[0].shape[0], size, size), np.nan, dtype=np.float32
+    )
+    for t, stamp in enumerate(stamps):
+        width = stamp.shape[-1]
+        start = (size - width) // 2
+        out[t, :, start : start + width, start : start + width] = stamp
+    return out
+
+
 def flag_cosmic_rays(
     stamps: np.ndarray,
     xy: np.ndarray,
@@ -232,7 +245,13 @@ def _hit_pixels(
     stays. None of these terms is local, so none can reproduce a hit.
     """
     rings = np.maximum(np.round(distance).astype(int), 1)  # r < 1.5 pooled
-    usable = np.isfinite(signal) & np.all(np.isfinite(references), axis=0)
+    finite = np.isfinite(references)
+    usable = np.isfinite(signal) & (finite.sum(axis=0) >= MIN_REFERENCE_FRAMES)
+    if not finite.all():
+        # Broader frames can have larger stamps. A shorter neighbouring
+        # stamp should not veto the other measured profiles at this pixel.
+        typical = np.ma.median(np.ma.array(references, mask=~finite), axis=0).filled(0)
+        references = np.where(finite, references, typical)
     s = np.where(usable, signal, 0.0)
     refs = np.where(usable, references, 0.0)
     median = np.median(refs, axis=0)

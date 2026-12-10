@@ -869,8 +869,9 @@ does not:
 Flagged samples are filled in while the ensemble and aperture are chosen, as
 `--clip_star_sigma` does for its spikes. At the chosen aperture, a hit
 comparison sample then leaves its frame's ensemble, and a frame whose target
-aperture is hit is dropped. Flux values are never repaired in the light
-curve. The log reports both counts, and `diff.metadata["cosmic_rays"]` holds
+aperture is hit is dropped. A hit that leaves no clean comparison also drops
+that exposure. Saved datacubes carry the retained timestamps and each
+aperture's cosmic-ray mask for re-differencing. The log reports both counts, and `diff.metadata["cosmic_rays"]` holds
 them.
 
 Results:
@@ -895,7 +896,9 @@ Limits:
   warns when the band's median FWHM is below 3 px.
 - If more than 20% of target frames are flagged, the flags are not cosmic
   rays (even 300 s exposures put a hit in only a few per cent of target
-  apertures): the frames are kept, with a warning.
+  apertures): the measured target fluxes are kept, with a warning.
+- Scaled apertures get larger stamps when the seeing worsens. A pixel needs
+  coverage in at least three reference exposures to test for a hit.
 - A hit on the stellar core of a frame with a unique profile (the night's
   sharpest seeing, say) may be missed.
 - Cost grows with the stamp size, set by the largest aperture. For 20 stars

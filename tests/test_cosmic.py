@@ -250,3 +250,33 @@ def test_fill_flagged_replaces_only_flagged_samples():
 
     np.testing.assert_array_equal(filled[~flagged], hit[~flagged])
     assert filled[0, 0, 7] == pytest.approx(1000.0 * level[7], rel=0.01)
+
+
+def test_stamp_grows_to_cover_measured_frame_aperture():
+    from types import SimpleNamespace
+    from prose.scripts.run_photometry import StarStamps
+
+    frame = SimpleNamespace(
+        data=np.ones((61, 61)),
+        sources=SimpleNamespace(coords=[[30, 30]]),
+        aperture={"radii": [12.0]},
+        computed={},
+    )
+    StarStamps(5).run(frame)
+    large = frame.computed["stamps"]
+    assert large.shape == (1, 29, 29)
+    stacked = cosmic.stack_stamps([large[:, 9:20, 9:20], large])
+    assert stacked.shape == (2, 1, 29, 29)
+    assert np.isfinite(stacked[1, 0, 14, 26])
+    assert np.isnan(stacked[0, 0, 14, 26])
+
+
+def test_three_covering_neighbours_can_flag_an_outer_pixel():
+    y, x = np.indices((25, 25)) - 12
+    r = np.hypot(x, y)
+    signal = 500 * np.exp(-(r**2) / 18)
+    refs = np.repeat(signal[None], 4, axis=0)
+    refs[0, :, 19:] = np.nan
+    signal[12, 20] += 5000
+    hit, _ = cosmic._hit_pixels(signal, refs, r, 100.0, 1.0, 3.0, 4, 5.0)
+    assert hit[12, 20]

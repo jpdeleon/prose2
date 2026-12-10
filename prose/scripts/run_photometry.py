@@ -959,7 +959,11 @@ class StarStamps(Block):
 
     def run(self, image):
         coords = np.asarray(image.sources.coords, dtype=float)
-        image.computed["stamps"] = cosmic.star_stamps(image.data, coords, self.half)
+        image.computed["stamps"] = cosmic.star_stamps(
+            image.data,
+            coords,
+            max(self.half, cosmic.stamp_half_size(np.max(image.aperture["radii"]))),
+        )
         image.computed["stamp_xy"] = coords
 
 
@@ -3156,12 +3160,15 @@ def photometry_sequence(
         blocks.AnnulusBackground(rin=rin, rout=rout, scale=scale),
         MeasurePeaks(radius=float(np.max(aper_radii)), scale=scale),
     ]
-    stamp_getters = {}
+    stamp_collectors = []
     if stamp_half is not None:
         blocks_list.append(StarStamps(stamp_half))
-        stamp_getters = dict(
-            _stamps=lambda im: im.computed["stamps"],
-            _stamp_xy=lambda im: im.computed["stamp_xy"],
+        stamp_collectors.append(
+            blocks.Get(
+                arrays=False,
+                _stamps=lambda im: im.computed["stamps"],
+                _stamp_xy=lambda im: im.computed["stamp_xy"],
+            )
         )
     blocks_list.append(blocks.Del("data", "cutouts"))
 
@@ -3211,8 +3218,8 @@ def photometry_sequence(
                 # exposure time per frame, for the optional scintillation
                 # term in the per-star errors (#116)
                 _exptime=lambda im: _header_float(im.header, exposure_keyword),
-                **stamp_getters,
             ),
+            *stamp_collectors,
         ],
     )
 
@@ -4375,7 +4382,7 @@ def differential_photometry(
     )
     if keep_datacube:
         diff.metadata["flux_datacube"] = datacube.capture(
-            measured, fluxes, pool, clipped=clip_mask
+            measured, diff, pool, clipped=clip_mask, hits=hits
         )
     return diff
 
@@ -4431,49 +4438,64 @@ def _difference_without_hits(
     clip = clipped[:, frames]
     weights = np.asarray(diff.weights, dtype=float)
     weighted = weights > 0
-    restore = clip & weighted.any(axis=0)[:, None]
-    values = np.where(restore[None], measured.fluxes[..., frames], selected.fluxes)
-    errors = selected.errors
-    out_fluxes = np.empty_like(values)
-    out_errors = None if errors is None else np.empty_like(values)
-    for k in range(values.shape[0]):
-        excluded = (clip | hits[k]) & weighted[k][:, None]
-        f_k, e_k = ensemble_diff(
-            values[k : k + 1],
-            weights[k : k + 1],
-            None if errors is None else errors[k : k + 1],
-            excluded,
-        )
-        out_fluxes[k] = f_k[0]
-        if out_errors is not None:
-            out_errors[k] = e_k[0]
+    excluded = (clip[None] | hits) & weighted[:, :, None]
+
+    def redifference(values, errors, masks, output):
+        for k, mask in enumerate(masks):
+            flux, err = ensemble_diff(
+                values[k : k + 1],
+                weights[k : k + 1],
+                None if errors is None else errors[k : k + 1],
+                mask,
+            )
+            output.fluxes[k] = flux[0]
+            if err is not None:
+                output.errors[k] = err[0]
+
+    raw = measured.fluxes[..., frames]
+    # Selection may interpolate the target. Only the final pass writes the
+    # measured target flux and normalizes it over the retained exposures.
+    values = np.where(excluded, raw, selected.fluxes)
     out = diff.copy()
-    out.fluxes, out.errors = out_fluxes, out_errors
     if refit_aperture:
+        redifference(values, selected.errors, excluded, out)
         out.aperture = out.best_aperture_index()
     a = int(out.aperture)
     target_hit = hits[a, target_index]
-    n_comparison = int((hits[a] & weighted[a][:, None]).sum())
+    if target_hit.mean() > cosmic.MAX_TARGET_HIT_FRACTION:
+        logger.warning(
+            f"cosmic rays: the target is flagged in {target_hit.mean():.0%} of "
+            "frames, more than cosmic rays can explain; keeping measured target flux"
+        )
+        target_hit = np.zeros_like(target_hit)
+    # With a hit on the sole remaining comparison there is no measured
+    # denominator for this exposure.
+    no_comparison = (hits[a] & weighted[a, :, None]).any(axis=0) & ~(
+        weighted[a, :, None] & ~excluded[a]
+    ).any(axis=0)
+    keep = ~(target_hit | no_comparison)
+    if not keep.any():
+        logger.warning("cosmic rays: no usable differential exposures remain")
+        return None
+    out = out.mask(keep)
+    values[:, target_index] = raw[:, target_index]
+    redifference(
+        values[..., keep],
+        None if selected.errors is None else selected.errors[..., keep],
+        excluded[..., keep],
+        out,
+    )
+    n_comparison = int((hits[a] & weighted[a, :, None]).sum())
     logger.info(
-        f"cosmic rays (#129): {int(target_hit.sum())} / {target_hit.size} frames "
-        f"with a hit target dropped; {n_comparison} hit comparison sample(s) "
-        f"left out of their frame's ensemble (aperture index {a})"
+        f"cosmic rays: dropped {target_hit.sum()} target-hit exposures and "
+        f"{(no_comparison & ~target_hit).sum()} without a clean comparison; "
+        f"excluded {n_comparison} comparison samples"
     )
     out.metadata["cosmic_rays"] = {
         "target_frames": int(target_hit.sum()),
         "comparison_samples": n_comparison,
     }
-    if target_hit.mean() > cosmic.MAX_TARGET_HIT_FRACTION:
-        logger.warning(
-            f"cosmic rays: the target is flagged in {target_hit.mean():.0%} of "
-            f"frames, more than cosmic rays can explain "
-            f"({cosmic.MAX_TARGET_HIT_FRACTION:.0%}); its frames are kept. The "
-            "star profiles change too much between exposures (undersampled "
-            "or unstable PSF) for hits to be told apart."
-        )
-        out.metadata["cosmic_rays"]["target_frames"] = 0
-        return out
-    return out.mask(~target_hit) if target_hit.any() else out
+    return out
 
 
 def _cosmic_stamp_half(reference: dict, ref, precision) -> int | None:
@@ -4499,14 +4521,14 @@ def _cosmic_ray_flags(
             "frames flagged"
         )
     values = getattr(phot.data[0], "values", None) or {}
-    stamps = values.pop("_stamps", None)
-    xy = values.pop("_stamp_xy", None)
+    stamps = phot.data[1].values.pop("_stamps")
+    xy = phot.data[1].values.pop("_stamp_xy")
     sky = values.get("_bkg")
     if stamps is None or xy is None or sky is None or len(stamps) == 0:
         logger.warning(f"[{band}] cosmic rays: no stamps kept; not rejected")
         return None
     flags = cosmic.flag_cosmic_rays(
-        np.asarray(stamps),
+        cosmic.stack_stamps(stamps),
         np.asarray(xy, dtype=float),
         np.asarray(sky, dtype=float),
         np.asarray(fluxes.apertures, dtype=float),

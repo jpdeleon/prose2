@@ -103,3 +103,45 @@ def test_cosmic_ray_rejection_is_off_by_default():
 def test_cosmic_ray_rejection_flag_turns_it_on():
     for flag in ("--reject_cosmic_rays", "--reject-cosmic-rays"):
         assert rp.precision_options_from_args(_parse(flag)).cosmic_rays is True
+
+
+def test_guard_keeps_measured_target_variation():
+    f = _fluxes(seed=3)
+    hits = _no_hits(f)
+    hits[:, TARGET, 100:200] = True
+    f.fluxes[:, TARGET, 100:200] *= 1.25
+    plain = rp.differential_photometry(f, TARGET, precision=OPTIONS)
+    guarded = rp.differential_photometry(f, TARGET, precision=OPTIONS, hits=hits)
+    np.testing.assert_allclose(guarded.flux, plain.flux, rtol=1e-12)
+
+
+def test_saved_cube_reproduces_the_retained_exposures_and_comparison_mask(tmp_path):
+    from prose import datacube
+
+    f = _fluxes(seed=3)
+    hits = _no_hits(f)
+    hits[:, TARGET, 150] = True
+    hits[:, COMPARISON, 180] = True
+    f.fluxes[:, COMPARISON, 180] *= 1.3
+    d = rp.differential_photometry(
+        f, TARGET, precision=OPTIONS, hits=hits, keep_datacube=True
+    )
+    cube = datacube.band_cube_from_reduction(
+        "g", d, d.time, np.arange(len(d.weights)), "pix", TARGET
+    )
+    path = tmp_path / "cube.npz"
+    datacube.save_datacube(path, [cube])
+    cube = datacube.load_datacube(path).bands["g"]
+    np.testing.assert_array_equal(cube.time, d.time)
+    flux, errors = datacube.default_lightcurve(cube)
+    np.testing.assert_allclose(flux, d.flux, rtol=2e-7)
+    np.testing.assert_allclose(errors, d.error, rtol=2e-7)
+
+
+def test_sole_hit_comparison_drops_its_exposure():
+    f = _fluxes(seed=3)
+    hits = _no_hits(f)
+    hits[:, COMPARISON, HIT_FRAME] = True
+    d = rp.differential_photometry(f, TARGET, cids=[COMPARISON], hits=hits)
+    assert f.time[HIT_FRAME] not in d.time
+    assert len(d.time) == N - 1
