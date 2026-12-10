@@ -30,6 +30,7 @@ Optional environment:
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sqlite3
@@ -192,17 +193,20 @@ def reduction(request, tmp_path_factory):
             for band, frames in frames_by_band.items()
         }
         to_run = _linked_subset(dataset, frames_by_band, workdir / "data")
-    workers = int(os.environ.get("PROSE_REALDATA_WORKERS", "4"))
+    return to_run, _run_night(to_run, workdir / "results"), frames_by_band
+
+
+def _run_night(dataset, results):
     run = rb.run_photometry(
         sys.executable,
-        to_run,
-        workdir / "results",
-        workers,
+        dataset,
+        results,
+        int(os.environ.get("PROSE_REALDATA_WORKERS", "4")),
         rb.telescope_files(ROOT / "data"),
         rb.gaia_cone_files(rb.GAIA_CONES_DIR),
     )
     assert run.returncode == 0, run.log[-3000:]
-    return dataset, run, frames_by_band
+    return run
 
 
 # Log lines meaning a run did not use the committed Gaia cones: a live query
@@ -458,3 +462,52 @@ def test_toi5012_z_target_matches_independent_camera_registrations(reduction):
         assert registration.offset < TARGET_REGISTRATION_PX, (
             f"{band} predicts z_narrow target {registration.offset:.2f} px away"
         )
+
+
+def test_toi5012_recovers_z_target_when_gaia_refit_fails(
+    reduction, tmp_path, monkeypatch
+):
+    dataset, control, frames = reduction
+    if dataset.name != "toi5012_muscat4_260802":
+        pytest.skip("specific to the TOI-5012 MuSCAT4 camera registration")
+
+    build_command = rb.build_command
+
+    def without_z_refit(*args):
+        command = build_command(*args)
+        entry = command.index("-m")
+        assert command[entry + 1] == "prose.scripts.run_photometry"
+        command[entry : entry + 2] = [
+            str(Path(__file__).with_name("run_without_z_refit.py"))
+        ]
+        return command
+
+    monkeypatch.setattr(rb, "build_command", without_z_refit)
+    fallback = _run_night(dataset, tmp_path / "fallback")
+    assert not any(marker in fallback.log for marker in GAIA_UNSEEDED_MARKERS)
+
+    def outcomes(run):
+        return json.loads((run.directory / "band_outcomes.json").read_text())["bands"]
+
+    z = "z_narrow"
+    expected, actual = outcomes(control), outcomes(fallback)
+    assert expected[z]["identification_method"] == "wcs_match"
+    assert actual[z]["identification_method"] == "other_band_pixel"
+    for band in dataset.bands:
+        assert actual[band]["outcome"] == "usable", band
+        assert actual[band]["target_index"] == expected[band]["target_index"], band
+        before, _ = rb.band_outputs(control.directory, band)
+        after, _ = rb.band_outputs(fallback.directory, band)
+        np.testing.assert_array_equal(after["BJD_TDB"], before["BJD_TDB"], err_msg=band)
+
+    targets, fields, _, _ = _reference_fields(dataset, fallback, frames, dataset.bands)
+    donors = [band for band in dataset.bands if band != z]
+    raw_pixel = np.median([targets[band] for band in donors], axis=0)
+    z_detections = np.vstack([targets[z], fields[z]])
+    assert cKDTree(z_detections).query(raw_pixel)[0] > 60  # raw pixels miss every star
+    for band in donors:
+        registration = _register(
+            fields[band], targets[band], fields[z], targets[z], REGISTRATION_MATCH_PX
+        )
+        registration.check(f"{band} onto {z}")
+        assert registration.offset < TARGET_REGISTRATION_PX, band
