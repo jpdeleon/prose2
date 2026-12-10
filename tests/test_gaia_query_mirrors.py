@@ -244,3 +244,21 @@ def test_gaia_catalog_accepts_mirror_results(services, down):
     table = GaiaCatalog().get_catalog(image)
 
     assert list(table["id"]) == ["Gaia DR2 1"]
+
+
+def test_esa_uses_public_tap_without_importing_gaia_status_client(monkeypatch, capsys):
+    monkeypatch.setitem(sys.modules, "astroquery.gaia", None)
+    calls = []
+
+    def query_tap(url, query):
+        calls.append((url, query))
+        return _result()
+
+    monkeypatch.setattr(utils, "_query_tap", query_tap)
+    table = utils.gaia_query(CENTER, 0.1, "*")
+    assert table.meta["gaia_service"] == "ESA"
+    assert len(calls) == 1
+    url, query = calls[0]
+    assert url == "https://gea.esac.esa.int/tap-server/tap"
+    assert "gaiadr4.gaia_source" in query
+    assert capsys.readouterr().out == ""
