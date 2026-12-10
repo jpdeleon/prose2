@@ -123,7 +123,7 @@ from prose.reference_wcs import WcsVerdict, has_celestial_wcs, verify_reference_
 from prose.scripts.solve_wcs_astrometry import logger as _wcs_logger
 from prose.scripts.solve_wcs_astrometry import inject_wcs_into_file, load_wcs_fits
 from prose.target_epoch import (
-    GAIA_DR2_EPOCH,
+    gaia_epochs,
     TARGET_GAIA_MATCH_ARCSEC,
     gaia_target_row,
     normalize_gaia_columns,
@@ -145,7 +145,7 @@ from prose.utils import (
     z_scale,
 )
 from prose import cross_band
-from prose.gaia_cache import cached_gaia_cone, gaia_cone
+from prose.gaia_cache import cached_gaia_cone, cached_legacy_gaia_cone, gaia_cone
 
 # --------------------------- constants / defaults ---------------------------
 # ignore if using BANZAI-reduced fits files
@@ -2134,7 +2134,7 @@ def _frame_diagonal_arcmin(ref, pixel_scale: float) -> float:
 
 
 def _frame_gaia_rows(ref, center: SkyCoord, pixel_scale: float):
-    """Raw (J2015.5) Gaia rows of the cached cone covering the frame (#105)."""
+    """Raw (catalogue-epoch) Gaia rows of the cached cone covering the frame (#105)."""
     radius = GAIA_CONE_RADIUS_DIAGONALS * _frame_diagonal_arcmin(ref, pixel_scale)
     return gaia_cone(center, radius, gaia_query)
 
@@ -6445,18 +6445,24 @@ def _observation_time(source) -> Time | None:
 def _gaia_df_at_epoch(df: pd.DataFrame, obs_time: Time | None) -> pd.DataFrame:
     """Copy of a raw ``gaia_query`` frame with ``ra``/``dec`` moved to ``obs_time``."""
     if obs_time is None:
-        logger.warning("observation date unknown; Gaia positions left at J2015.5")
+        logger.warning(
+            "observation date unknown; Gaia positions left at the catalogue epoch"
+        )
         return df
     canon = normalize_gaia_columns(df)
     coords = SkyCoord(canon.ra.to_numpy(), canon.dec.to_numpy(), unit="deg")
-    moved = propagate_linear(coords, canon.pmra, canon.pmdec, GAIA_DR2_EPOCH, obs_time)
-    return df.assign(ra=moved.ra.deg, dec=moved.dec.deg)
+    moved = propagate_linear(
+        coords, canon.pmra, canon.pmdec, gaia_epochs(canon), obs_time
+    )
+    # the rows are now at obs_time: a later propagation from ``ref_epoch``
+    # must not move them again
+    return df.assign(ra=moved.ra.deg, dec=moved.dec.deg, ref_epoch=obs_time.jyear)
 
 
 def resolve_target_at_epoch(target_coord: SkyCoord, obs_time: Time | None) -> SkyCoord:
     """Target position on the observing night (#55 A1).
 
-    Identifies the target as the Gaia DR2 source whose proper-motion track
+    Identifies the target as the Gaia source whose proper-motion track
     passes within ``TARGET_GAIA_MATCH_ARCSEC`` of ``target_coord`` and returns
     its position at ``obs_time``. Every later match (detected sources, Gaia
     aperture sizing, nearby-star screening) compares against frames and Gaia
@@ -6481,13 +6487,22 @@ def resolve_target_at_epoch(target_coord: SkyCoord, obs_time: Time | None) -> Sk
         rows = cached_gaia_cone(target_coord, radius)
         live_query = rows is None
         if live_query:
-            rows = gaia_query(
-                target_coord,
-                2 * TARGET_GAIA_SEARCH_ARCSEC / 3600.0,
-                "*",
-                limit=TARGET_GAIA_QUERY_LIMIT,
-            ).to_pandas()
-        else:
+            try:
+                rows = gaia_query(
+                    target_coord,
+                    2 * TARGET_GAIA_SEARCH_ARCSEC / 3600.0,
+                    "*",
+                    limit=TARGET_GAIA_QUERY_LIMIT,
+                ).to_pandas()
+            except Exception as exc:
+                rows = cached_legacy_gaia_cone(target_coord, radius)
+                if rows is None:
+                    raise
+                live_query = False
+                logger.warning(
+                    f"Gaia query unavailable ({exc}); using a cached Gaia DR2 cone"
+                )
+        if not live_query:
             rows = _rows_within(rows, target_coord, radius)
         gaia = normalize_gaia_columns(rows)
     except Exception as exc:  # noqa: BLE001 - network/catalog errors degrade
@@ -6504,7 +6519,7 @@ def resolve_target_at_epoch(target_coord: SkyCoord, obs_time: Time | None) -> Sk
     match = select_gaia_target(target_coord, gaia, obs_time)
     if match is None:
         logger.warning(
-            f"no Gaia DR2 source passes within {TARGET_GAIA_MATCH_ARCSEC:g} arcsec "
+            f"no Gaia source passes within {TARGET_GAIA_MATCH_ARCSEC:g} arcsec "
             f"of the target coordinate ({len(gaia)} searched within "
             f"{TARGET_GAIA_SEARCH_ARCSEC:g} arcsec); using it without "
             "proper-motion propagation"
@@ -6513,7 +6528,7 @@ def resolve_target_at_epoch(target_coord: SkyCoord, obs_time: Time | None) -> Sk
     coord = match.at(obs_time)
     shift = float(target_coord.separation(coord).arcsec)
     logger.info(
-        f"target = Gaia DR2 {match.source_id} (G={match.g_mag:.2f}, "
+        f"target = Gaia {match.release} {match.source_id} (G={match.g_mag:.2f}, "
         f"pm={match.pm_total_masyr:.1f} mas/yr); position on "
         f"{obs_time.datetime.date()} is {shift:.2f} arcsec from the input coordinate"
     )
@@ -6521,7 +6536,8 @@ def resolve_target_at_epoch(target_coord: SkyCoord, obs_time: Time | None) -> Sk
         logger.warning(
             f"{match.n_candidates} Gaia sources pass within "
             f"{TARGET_GAIA_MATCH_ARCSEC:g} arcsec of the target coordinate; chose "
-            f"{match.source_id} (closest at J2000, J2015.5 or the observing date). "
+            f"{match.source_id} (closest at J2000, the Gaia epoch or the observing "
+            "date). "
             "Check the target on the _ref plot or set --tID"
         )
     return coord
@@ -8547,7 +8563,7 @@ def _reduce(args, records, t0, explicit_bands):
                     )
                     if table is not None and len(table) > 0:
                         table.rename_column("DESIGNATION", "id")
-                        # gaia_query returns J2015.5 positions; the target
+                        # gaia_query returns catalogue-epoch positions; the target
                         # coordinate is at the observation epoch (#55 A1).
                         gaia_df = _gaia_df_at_epoch(
                             table.to_pandas(), _observation_time(ref)

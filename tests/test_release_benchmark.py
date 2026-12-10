@@ -305,7 +305,7 @@ def _cone_frame():
     return pd.DataFrame(
         {"designation": ["Gaia DR2 1"], "source_id": [1], "ra": [10.0],
          "dec": [20.0], "pmra": [1.0], "pmdec": [-1.0],
-         "phot_g_mean_mag": [12.0]}
+         "phot_g_mean_mag": [12.0], "ref_epoch": [2017.5]}
     )  # fmt: skip
 
 
@@ -316,7 +316,7 @@ def test_private_home_seeds_the_gaia_cone_cache(tmp_path, monkeypatch):
 
     from prose import gaia_cache, utils
 
-    packed = tmp_path / "cones" / "ra10.00000_dec+20.00000_gaiadr2_r15.0am.csv.gz"
+    packed = tmp_path / "cones" / "ra10.00000_dec+20.00000_gaiadr4_r15.0am.csv.gz"
     packed.parent.mkdir()
     with gzip.open(packed, "wt") as handle:
         _cone_frame().to_csv(handle, index=False)

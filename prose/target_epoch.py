@@ -23,6 +23,9 @@ from astropy.time import Time
 
 __all__ = [
     "GAIA_DR2_EPOCH",
+    "GAIA_DR4_EPOCH",
+    "GAIA_RELEASE_EPOCHS",
+    "gaia_epochs",
     "RESOLVER_EPOCH",
     "TARGET_GAIA_MATCH_ARCSEC",
     "GaiaTarget",
@@ -33,9 +36,17 @@ __all__ = [
     "track_separation_arcsec",
 ]
 
-# ``prose.utils.gaia_query`` reads Gaia DR2 (official archive, or the ARI or
-# VizieR mirror), whose reference epoch is J2015.5.
-GAIA_DR2_EPOCH = Time(2015.5, format="jyear")
+# ``prose.utils.gaia_query`` reads Gaia DR4 (J2017.5) from the official
+# archive or the ARI mirror, and DR2 (J2015.5) from VizieR as a last resort
+# (#131). Every row carries its own ``ref_epoch``; a row without one comes
+# from a DR2-era table or cache and is at J2015.5.
+#: reference epoch [Julian years] of each Gaia release: the single source for
+#: ``prose.utils`` and ``prose.gaia_cache``
+GAIA_RELEASE_EPOCHS = {"DR2": 2015.5, "DR3": 2016.0, "DR4": 2017.5}
+GAIA_DR2_EPOCH = Time(GAIA_RELEASE_EPOCHS["DR2"], format="jyear")
+GAIA_DR4_EPOCH = Time(GAIA_RELEASE_EPOCHS["DR4"], format="jyear")
+# epochs closer than this [yr] name the same release
+_RELEASE_EPOCH_TOLERANCE_YR = 0.01
 # Epoch of the positions returned by MAST/SIMBAD name resolution.
 RESOLVER_EPOCH = Time(2000.0, format="jyear")
 # A Gaia source is the target only if it passes this close to the input
@@ -50,6 +61,7 @@ _COLUMN_ALIASES = {
     "pmra": ("pmra", "pmRA"),
     "pmdec": ("pmdec", "pmDE"),
     "phot_g_mean_mag": ("phot_g_mean_mag", "Gmag"),
+    "ref_epoch": ("ref_epoch", "REF_EPOCH", "Epoch"),
 }
 _REQUIRED = ("ra", "dec")
 
@@ -69,12 +81,26 @@ def normalize_gaia_columns(df: pd.DataFrame) -> pd.DataFrame:
             raise ValueError(f"Gaia table has no {canon!r} column ({list(df.columns)})")
         elif canon == "source_id":
             out[canon] = np.arange(len(df))
+        elif canon == "ref_epoch":
+            out[canon] = np.full(len(df), GAIA_DR2_EPOCH.jyear)
         else:
             out[canon] = np.full(len(df), np.nan)
     result = pd.DataFrame(out)
-    for col in ("ra", "dec", "pmra", "pmdec", "phot_g_mean_mag"):
+    for col in ("ra", "dec", "pmra", "pmdec", "phot_g_mean_mag", "ref_epoch"):
         result[col] = pd.to_numeric(result[col], errors="coerce").astype(float)
+    result["ref_epoch"] = result["ref_epoch"].fillna(GAIA_DR2_EPOCH.jyear)
     return result
+
+
+def gaia_epochs(gaia: pd.DataFrame) -> Time:
+    """Reference epoch of each Gaia row: its ``ref_epoch`` (Julian years), or
+    J2015.5 for rows without one (DR2-era tables and caches)."""
+    if "ref_epoch" in gaia.columns:
+        years = pd.to_numeric(gaia["ref_epoch"], errors="coerce").to_numpy(float)
+        years = np.where(np.isfinite(years), years, GAIA_DR2_EPOCH.jyear)
+    else:
+        years = np.full(len(gaia), GAIA_DR2_EPOCH.jyear)
+    return Time(years, format="jyear")
 
 
 def _finite_or_zero(values) -> np.ndarray:
@@ -115,8 +141,9 @@ def track_separation_arcsec(
     interval without the caller having to know which epoch it is.
     """
     coords = SkyCoord(gaia["ra"].to_numpy(), gaia["dec"].to_numpy(), unit="deg")
-    p0 = propagate_linear(coords, gaia["pmra"], gaia["pmdec"], GAIA_DR2_EPOCH, start)
-    p1 = propagate_linear(coords, gaia["pmra"], gaia["pmdec"], GAIA_DR2_EPOCH, end)
+    epochs = gaia_epochs(gaia)
+    p0 = propagate_linear(coords, gaia["pmra"], gaia["pmdec"], epochs, start)
+    p1 = propagate_linear(coords, gaia["pmra"], gaia["pmdec"], epochs, end)
     x0, y0 = (a.to_value(u.arcsec) for a in target.spherical_offsets_to(p0))
     x1, y1 = (a.to_value(u.arcsec) for a in target.spherical_offsets_to(p1))
     dx, dy = x1 - x0, y1 - y0
@@ -139,6 +166,18 @@ class GaiaTarget:
     coord_gaia_epoch: SkyCoord
     # Gaia sources whose track passed the match gate (1 = unambiguous).
     n_candidates: int = 1
+    # catalogue epoch of ``coord_gaia_epoch``
+    epoch: Time = GAIA_DR2_EPOCH
+
+    @property
+    def release(self) -> str:
+        """Gaia data release the row came from, by its reference epoch, or
+        ``J<epoch>`` for an epoch no release uses."""
+        jyear = float(self.epoch.jyear)
+        for release, epoch in GAIA_RELEASE_EPOCHS.items():
+            if abs(jyear - epoch) < _RELEASE_EPOCH_TOLERANCE_YR:
+                return release
+        return f"J{jyear:.1f}"
 
     @property
     def pm_total_masyr(self) -> float:
@@ -150,7 +189,7 @@ class GaiaTarget:
             self.coord_gaia_epoch,
             self.pmra_masyr,
             self.pmdec_masyr,
-            GAIA_DR2_EPOCH,
+            self.epoch,
             time,
         )
 
@@ -163,12 +202,13 @@ def select_gaia_target(
 ) -> GaiaTarget | None:
     """Gaia source identified as ``target``, or ``None``.
 
-    The input coordinate may be at J2000.0 (name resolvers), J2015.5 (Gaia),
-    or the observation epoch (a user-measured position). A source is a
-    candidate when its track between those epochs passes within
-    ``max_sep_arcsec`` of ``target``. Candidates are ranked by their
-    separation at whichever of the three epochs is closest, not by the track's
-    closest approach: a fast mover that merely crossed the coordinate in, say,
+    The input coordinate may be at J2000.0 (name resolvers), J2015.5 (Gaia
+    DR2-based catalogues such as NExScI, whatever release the rows are from),
+    the rows' own catalogue epoch (J2017.5 for DR4), or the observation epoch
+    (a user-measured position). A source is a candidate when its track between
+    those epochs passes within ``max_sep_arcsec`` of ``target``. Candidates
+    are ranked by their separation at whichever of these epochs is closest,
+    not by the track's closest approach: a fast mover that merely crossed the coordinate in, say,
     2008 must not beat a star that sits on it at one of the likely epochs.
     ``n_candidates`` reports ambiguity; the caller must not fall back to the
     nearest row when ``None`` is returned. ``gaia`` must use canonical column
@@ -176,9 +216,15 @@ def select_gaia_target(
     """
     if gaia is None or not len(gaia):
         return None
-    epochs = [RESOLVER_EPOCH, GAIA_DR2_EPOCH, obs_time]
-    start = Time(min(e.jyear for e in epochs), format="jyear")
-    end = Time(max(e.jyear for e in epochs), format="jyear")
+    row_epochs = gaia_epochs(gaia)
+    start = Time(
+        np.minimum(row_epochs.jyear, min(RESOLVER_EPOCH.jyear, obs_time.jyear)),
+        format="jyear",
+    )
+    end = Time(
+        np.maximum(row_epochs.jyear, max(RESOLVER_EPOCH.jyear, obs_time.jyear)),
+        format="jyear",
+    )
     track = track_separation_arcsec(target, gaia, start, end)
     gate = np.isfinite(track) & (track <= max_sep_arcsec)
     if not gate.any():
@@ -187,22 +233,28 @@ def select_gaia_target(
     at_epochs = np.min(
         [
             target.separation(
-                propagate_linear(coords, gaia["pmra"], gaia["pmdec"], GAIA_DR2_EPOCH, e)
+                propagate_linear(coords, gaia["pmra"], gaia["pmdec"], row_epochs, e)
             ).arcsec
-            for e in epochs
+            for e in (RESOLVER_EPOCH, GAIA_DR2_EPOCH, row_epochs, obs_time)
         ],
         axis=0,
     )
     best = int(np.nanargmin(np.where(gate, at_epochs, np.inf)))
-    row = gaia.iloc[best]
+
+    def cell(column):
+        # read one column at a time: a whole row of mixed int/float columns is
+        # upcast to float, which rounds a 19-digit source_id
+        return gaia[column].iloc[best]
+
     return GaiaTarget(
-        source_id=str(row["source_id"]),
-        g_mag=float(row["phot_g_mean_mag"]),
-        pmra_masyr=float(_finite_or_zero(row["pmra"])),
-        pmdec_masyr=float(_finite_or_zero(row["pmdec"])),
+        source_id=str(cell("source_id")),
+        g_mag=float(cell("phot_g_mean_mag")),
+        pmra_masyr=float(_finite_or_zero(cell("pmra"))),
+        pmdec_masyr=float(_finite_or_zero(cell("pmdec"))),
         track_sep_arcsec=float(track[best]),
-        coord_gaia_epoch=SkyCoord(row["ra"], row["dec"], unit="deg"),
+        coord_gaia_epoch=SkyCoord(cell("ra"), cell("dec"), unit="deg"),
         n_candidates=int(gate.sum()),
+        epoch=row_epochs[best],
     )
 
 

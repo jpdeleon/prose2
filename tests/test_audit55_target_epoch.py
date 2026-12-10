@@ -122,6 +122,7 @@ def test_normalize_accepts_vizier_column_names():
         "pmra": 3.0,
         "pmdec": 4.0,
         "phot_g_mean_mag": 5.0,
+        "ref_epoch": 2015.5,  # VizieR DR2 rows carry no epoch column
     }
 
 

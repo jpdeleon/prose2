@@ -24,7 +24,8 @@ SCALE_ARCSEC = 1.0
 
 
 def _catalog(n=400, radius_deg=0.5, seed=0):
-    """Fake J2015.5 Gaia rows around TARGET, brightest first."""
+    """Fake Gaia rows around TARGET, brightest first, each carrying its
+    reference epoch (J2015.5 here, so the propagation tests read naturally)."""
     rng = np.random.default_rng(seed)
     sep = radius_deg * np.sqrt(rng.uniform(0, 1, n))
     pa = rng.uniform(0, 360, n)
@@ -39,6 +40,7 @@ def _catalog(n=400, radius_deg=0.5, seed=0):
             "pmdec": rng.normal(0, 5, n),
             "parallax": rng.uniform(0.1, 5, n),
             "phot_g_mean_mag": np.sort(rng.uniform(8, 20, n)),
+            "ref_epoch": np.full(n, 2015.5),
         }
     )
     df.loc[0, ["ra", "dec"]] = TARGET.ra.deg, TARGET.dec.deg  # the target
