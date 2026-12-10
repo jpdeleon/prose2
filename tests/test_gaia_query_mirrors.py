@@ -192,7 +192,10 @@ def test_vizier_box_and_selected_fields(services):
         "RA_ICRS BETWEEN 149.75 AND 150.25 AND DE_ICRS BETWEEN 19.75 AND 20.25 "
         "order by Gmag"
     )
-    assert table.colnames == ["source_id", "phot_g_mean_mag"]
+    # VizieR serves DR2: its rows carry the DR2 epoch (#131)
+    assert table.colnames == ["source_id", "phot_g_mean_mag", "ref_epoch"]
+    assert table.meta["gaia_release"] == "DR2"
+    assert list(table["ref_epoch"]) == [2015.5]
     assert table["source_id"][0] == 1
     assert table["phot_g_mean_mag"].quantity[0] == 12 * u.mag
 
@@ -215,7 +218,7 @@ def test_ari_runs_the_official_query(services):
 
     (_, esa_query), (_, ari_query) = services.calls
     assert ari_query == esa_query
-    assert "from gaiadr2.gaia_source " in ari_query
+    assert "from gaiadr4.gaia_source " in ari_query
 
 
 @pytest.mark.parametrize("spelling", ["designation", "DESIGNATION"])

@@ -182,9 +182,16 @@ def gaia_cone_files(directory: Path) -> list[Path]:
     if not directory.is_dir():
         return []
     files = sorted(directory.glob(f"*{GAIA_CONE_SUFFIX}"))
+    release = gaia_cache.CACHED_RELEASE.lower()
     for path in files:
-        if gaia_cache._NAME.match(path.name.removesuffix(GAIA_CONE_SUFFIX)) is None:
+        match = gaia_cache._NAME.match(path.name.removesuffix(GAIA_CONE_SUFFIX))
+        if match is None:
             raise ValueError(f"{path.name} is not named like a Gaia cone cache file")
+        if match["release"] != release:
+            raise ValueError(
+                f"{path.name} is a Gaia {match['release'].upper()} cone; the cache "
+                f"reads only {gaia_cache.CACHED_RELEASE} cones"
+            )
     return files
 
 

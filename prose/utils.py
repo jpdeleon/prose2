@@ -922,6 +922,15 @@ def _run_with_timeout(func, timeout):
 
 ARI_TAP_URL = "https://gaia.ari.uni-heidelberg.de/tap"
 VIZIER_TAP_URL = "https://tapvizier.u-strasbg.fr/TAPVizieR/tap"
+#: Gaia release read from the official archive and the ARI mirror (#131); ARI
+#: no longer serves DR2 or DR3
+GAIA_RELEASE = "DR4"
+GAIA_TABLE = "gaiadr4.gaia_source"
+#: VizieR's Gaia catalogue, a DR2 last resort until a DR4 one is confirmed
+VIZIER_GAIA_RELEASE = "DR2"
+VIZIER_GAIA_TABLE = '"I/345/gaia2"'
+#: reference epoch of each release [Julian years]
+GAIA_EPOCH_JYEAR = {"DR2": 2015.5, "DR4": 2017.5}
 # Gaia archive names and their counterparts in VizieR I/345/gaia2.
 _VIZIER_GAIA_COLUMNS = {
     "designation": "DR2Name",
@@ -947,6 +956,18 @@ def _query_tap(url, query):
     return TapPlus(url=url).launch_job(query).get_results()
 
 
+def _with_release(table, release):
+    """Record the Gaia release and give every row its reference epoch, so a
+    caller can propagate rows from any service to its own date."""
+    table.meta["gaia_release"] = release
+    for name in table.colnames:
+        if name.lower() == "ref_epoch" and name != "ref_epoch":
+            table.rename_column(name, "ref_epoch")
+    if "ref_epoch" not in table.colnames:
+        table["ref_epoch"] = np.full(len(table), GAIA_EPOCH_JYEAR[release])
+    return table
+
+
 def _with_designation_column(table):
     """Spell the designation column ``DESIGNATION``, whichever service answered
     (ARI returns it in lowercase and column names are case-sensitive)."""
@@ -966,7 +987,12 @@ def gaia_query(
     after_source_id=None,
     prefer=None,
 ):
-    """Query Gaia DR2 around *center*, brightest sources first.
+    """Query Gaia around *center*, brightest sources first.
+
+    The official archive and the ARI mirror serve Gaia DR4 (J2017.5); VizieR,
+    the last resort, serves DR2 (J2015.5). Every table has a ``ref_epoch``
+    column and ``table.meta["gaia_release"]``, so rows can be propagated
+    from their own epoch whichever service answered (#131).
 
     With *after_source_id* the rows are instead those with a larger
     ``source_id``, in ``source_id`` order, so a large cone can be read in
@@ -1028,21 +1054,30 @@ def gaia_query(
             _VIZIER_GAIA_COLUMNS.get(field.strip().lower(), field)
             for field in fields.split(",")
         )
+        # VizieR's DR2 has no ref_epoch column; _with_release supplies it
+        projection = ",".join(
+            dict.fromkeys(f for f in projection.split(",") if f != "ref_epoch")
+        )
         query = _adql(
-            '"I/345/gaia2"', projection, "RA_ICRS", "DE_ICRS", "Gmag", "Source"
+            VIZIER_GAIA_TABLE, projection, "RA_ICRS", "DE_ICRS", "Gmag", "Source"
         )
         table = _query_tap(VIZIER_TAP_URL, query)
         for canonical, native in _VIZIER_GAIA_COLUMNS.items():
             if native in table.colnames:
                 table.rename_column(native, canonical)
-        return table
+        return _with_release(table, VIZIER_GAIA_RELEASE)
 
     official_query = _adql(
-        "gaiadr2.gaia_source", fields, "ra", "dec", "phot_g_mean_mag", "source_id"
+        GAIA_TABLE, fields, "ra", "dec", "phot_g_mean_mag", "source_id"
     )
     services = (
-        ("ESA", lambda: _query_esa(official_query)),
-        ("ARI", lambda: _query_tap(ARI_TAP_URL, official_query)),
+        ("ESA", lambda: _with_release(_query_esa(official_query), GAIA_RELEASE)),
+        (
+            "ARI",
+            lambda: _with_release(
+                _query_tap(ARI_TAP_URL, official_query), GAIA_RELEASE
+            ),
+        ),
         ("VizieR", _vizier),
     )
     # stable sort: the preferred service first, the others in their usual order

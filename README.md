@@ -432,9 +432,10 @@ If the selected aperture is the largest in the grid, the log warns that the
 optimum probably lies outside the grid; inspect the field or pass a wider
 `--aper_radii`/`--annulus` grid.
 
-Gaia rows are cached as raw J2015.5 cones under
-`~/.cache/prose_photometry/gaia_cone/v2/`, named by center and radius (e.g.
-`ra243.94088_dec+17.02390_gaiadr2_r23.9am.csv`; the radius is rounded down, so
+Gaia rows are cached as raw Gaia DR4 cones (J2017.5, each row's `ref_epoch`)
+under `~/.cache/prose_photometry/gaia_cone/v3/`, named by center, release and
+radius (e.g. `ra243.94088_dec+17.02390_gaiadr4_r23.9am.csv`; the radius is
+rounded down, so
 a name never claims more sky than was queried). A frame needs a cone of one
 frame diagonal around the target, and any cached cone containing it is reused,
 whatever the instrument or observing date. The rows are then propagated to the
@@ -479,11 +480,16 @@ only when both the aperture radii and sky annulus radii are automatic.
   BJD service) is bounded by a wall-clock timeout
   (`prose.utils.NETWORK_TIMEOUT_S`, 30 s) so an unreachable service degrades to
   a cached result or skips astrometry rather than hanging the run.
-- **Gaia mirrors.** Gaia DR2 lookups try the ESA archive, then the
-  [ARI Heidelberg mirror](https://gaia.ari.uni-heidelberg.de/), then VizieR,
-  each with its own timeout. VizieR queries use the catalog's native field
-  names and return the Gaia column names used by the photometry pipeline.
-  Every failed service is logged as a warning.
+- **Gaia mirrors.** Gaia lookups read DR4 (J2017.5) from the ESA archive,
+  then the [ARI Heidelberg mirror](https://gaia.ari.uni-heidelberg.de/), which
+  no longer serves DR2 or DR3 (#131). VizieR is the last resort and still
+  serves DR2 (J2015.5), with the catalog's native field names mapped to the
+  Gaia ones. Each service has its own timeout, and every failed one is logged
+  as a warning. Every row carries its `ref_epoch`, so rows from either release
+  are propagated from their own epoch. A cone is never assembled from pages of
+  two releases, a DR2 answer is used for the run but not cached, and DR2 cones
+  cached by earlier versions (`gaia_cone/v2`) are read only when every service
+  fails.
 - **astrometry.net solves.** The solve log now includes the nova submission id
   and status URL, and says whether the solver failed or timed out. If the first
   calibrated frame of a band does not solve, the middle and last frames are
@@ -552,15 +558,17 @@ only when both the aperture radii and sky annulus radii are automatic.
 - **Proper motion.** Name resolvers (MAST, SIMBAD) return J2000 positions, so a
   star moving faster than ~0.2 arcsec/yr is more than 5 arcsec from that
   position by now. Before any matching, the target is identified as the Gaia
-  DR2 source whose proper-motion track passes within 2 arcsec of the input
-  coordinate (J2000, Gaia J2015.5, or the observing night all match), and its
+  source whose proper-motion track passes within 2 arcsec of the input
+  coordinate (J2000, the Gaia epoch, or the observing night all match), and its
   position on the night of the first frame is used everywhere: source
   matching, Gaia aperture sizing, nearby-star screening, plots and BJD. The log
   names the Gaia source, its proper motion, and how far it moved. When several
-  sources pass, the one closest to the coordinate at J2000, J2015.5 or the
-  observing date wins, and a warning asks you to check the target. Cached
-  Gaia cones hold J2015.5 rows and are propagated to each frame's date at run
-  time, so one cone serves every epoch. If Gaia is
+  sources pass, the one closest to the coordinate at J2000, the Gaia epoch or
+  the observing date wins, and a warning asks you to check the target. The log
+  names the release and the full source ID (`target = Gaia DR4
+  5967316205475394432`); DR4 IDs differ from the DR2 IDs used by TIC v8 and
+  ExoFOP. Cached Gaia cones hold catalogue-epoch rows and are propagated to
+  each frame's date at run time, so one cone serves every epoch. If Gaia is
   unreachable, the frame has no date, or no source matches, the input
   coordinate is used unchanged with a warning. Where a step needs the target's
   Gaia row (annulus contamination, the nearby-stars table, the cutout

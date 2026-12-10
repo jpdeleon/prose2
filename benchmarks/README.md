@@ -33,14 +33,15 @@ environment for the same reason.
 
 The same HOME's Gaia cone cache is seeded from `--gaia_cones` (default:
 `benchmarks/gaia_cones/`): one gzipped cone per target, as the pipeline
-caches it (Gaia DR2 at J2015.5, 7 columns), wider than the target's frames.
+caches it (Gaia DR4 at J2017.5, 8 columns including `ref_epoch`), wider than
+the target's frames. Only DR4 cones are accepted.
 Runs then never query Gaia. A run during a Gaia outage otherwise takes the
 no-Gaia path (unverified WCS, FWHM-only aperture geometry, no proper motion
 for the target) and its light curves change: on V1298 Tau 231021 `rp` a
 different comparison order and up to 1.2e-4 in flux.
 
 To add a target, run it once with Gaia reachable; its cone is written to the
-run's `home/.cache/prose_photometry/gaia_cone/v2/`. Compress it into this
+run's `home/.cache/prose_photometry/gaia_cone/v3/`. Compress it into this
 directory with `gzip -9 -c <cone>.csv > benchmarks/gaia_cones/<cone>.csv.gz`,
 keeping the name, which records the cone's centre and radius.
 `tests/test_release_benchmark.py` checks that every dataset's target has a

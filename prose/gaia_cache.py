@@ -1,12 +1,16 @@
-"""On-disk cache of raw Gaia DR2 cones, shared by every run of a target (#105).
+"""On-disk cache of raw Gaia DR4 cones, shared by every run of a target (#105).
 
 A cone file holds the rows of one ``gaia_query`` at the catalog epoch
-(J2015.5), unpropagated and untrimmed, so it serves any instrument, field and
-observing date: callers propagate the rows to their frame's date and project
-and trim them with the frame's WCS. The file name records the queried center
-and radius::
+(J2017.5, in each row's ``ref_epoch``), unpropagated and untrimmed, so it
+serves any instrument, field and observing date: callers propagate the rows to
+their frame's date and project and trim them with the frame's WCS. The file
+name records the queried center, release and radius::
 
-    CACHE_DIR/gaia_cone/v2/ra243.94088_dec+17.02390_gaiadr2_r23.9am.csv
+    CACHE_DIR/gaia_cone/v3/ra243.94088_dec+17.02390_gaiadr4_r23.9am.csv
+
+DR2 cones cached before #131 (``gaia_cone/v2``, J2015.5) are read only when
+every Gaia service fails; a DR2 answer from the VizieR fallback is used but
+not cached, so the cache never mixes releases.
 
 A request is served by any cached cone that contains it (center separation
 plus requested radius within the cone radius), so a slightly different
@@ -35,7 +39,13 @@ from prose import utils
 
 logger = logging.getLogger("prose_run_photometry")
 
-GAIA_CONE_SUBDIR = "gaia_cone/v2"  # older sync cones can be silently truncated
+GAIA_CONE_SUBDIR = "gaia_cone/v3"  # Gaia DR4 (#131)
+#: DR2 cones of earlier versions, an offline fallback only
+LEGACY_CONE_SUBDIRS = ("gaia_cone/v2",)
+#: release written to new cones; ``gaia_query`` answers with others are not cached
+CACHED_RELEASE = "DR4"
+#: reference epoch [Julian years] of a cone file without a ``ref_epoch`` column
+_RELEASE_EPOCH = {"dr2": 2015.5, "dr4": 2017.5}
 #: columns kept in a cone: what frame catalogs, WCS checks and target
 #: identification read, all available from ESA, ARI and VizieR
 CONE_COLUMNS = (
@@ -46,6 +56,7 @@ CONE_COLUMNS = (
     "pmra",
     "pmdec",
     "phot_g_mean_mag",
+    "ref_epoch",
 )
 #: a cone is downloaded in pages of this many rows, keyed on ``source_id``,
 #: each page bounded by its own timeout, so dense fields arrive complete
@@ -59,7 +70,8 @@ QUERY_MARGIN_ARCMIN = 1.0
 _CONTAIN_TOLERANCE_ARCMIN = 1e-3
 
 _NAME = re.compile(
-    r"^ra(?P<ra>\d+\.\d+)_dec(?P<dec>[+-]\d+\.\d+)_gaiadr2_r(?P<r>\d+\.\d+)am\.csv$"
+    r"^ra(?P<ra>\d+\.\d+)_dec(?P<dec>[+-]\d+\.\d+)_gaia(?P<release>dr2|dr4)"
+    r"_r(?P<r>\d+\.\d+)am\.csv$"
 )
 
 #: per-process results, keyed by request, including failed queries (``None``)
@@ -74,6 +86,7 @@ class Cone:
     center: SkyCoord
     radius_arcmin: float
     path: Path
+    release: str = "dr4"
 
     def margin_arcmin(self, center: SkyCoord) -> float:
         """Radius this cone covers around ``center`` (negative when outside)."""
@@ -88,12 +101,29 @@ def cone_dir() -> Path:
     return Path(utils.CACHE_DIR) / GAIA_CONE_SUBDIR
 
 
+def current_cones(folder: Path | None = None) -> list[Cone]:
+    """Cached cones of the current release; others are ignored."""
+    folder = cone_dir() if folder is None else folder
+    release = CACHED_RELEASE.lower()
+    return [cone for cone in list_cones(folder) if cone.release == release]
+
+
+def legacy_cones() -> list[Cone]:
+    """DR2 cones of earlier versions, for use only when Gaia is unreachable."""
+    return [
+        cone
+        for sub in LEGACY_CONE_SUBDIRS
+        for cone in list_cones(Path(utils.CACHE_DIR) / sub)
+    ]
+
+
 def cone_path(folder: Path, center: SkyCoord, radius_arcmin: float) -> Path:
     """File for a cone; the radius is rounded down so the name never claims
     coverage beyond what was queried."""
     recorded = math.floor(round(radius_arcmin * 10, 6)) / 10
     name = (
-        f"ra{center.ra.deg:.5f}_dec{center.dec.deg:+.5f}_gaiadr2_r{recorded:.1f}am.csv"
+        f"ra{center.ra.deg:.5f}_dec{center.dec.deg:+.5f}_gaia"
+        f"{CACHED_RELEASE.lower()}_r{recorded:.1f}am.csv"
     )
     return folder / name
 
@@ -108,7 +138,7 @@ def list_cones(folder: Path) -> list[Cone]:
         if match is None:
             continue
         center = SkyCoord(float(match["ra"]), float(match["dec"]), unit="deg")
-        cones.append(Cone(center, float(match["r"]), path))
+        cones.append(Cone(center, float(match["r"]), path, match["release"]))
     return cones
 
 
@@ -132,18 +162,26 @@ def _write_atomic(path: Path, df: pd.DataFrame) -> bool:
 
 def _read(cone: Cone) -> pd.DataFrame | None:
     try:
-        return pd.read_csv(cone.path)
+        df = pd.read_csv(cone.path)
     except (OSError, ValueError, pd.errors.ParserError) as exc:
         logger.warning(f"unreadable Gaia cone {cone.path.name} ({exc}); ignoring it")
         return None
+    if "ref_epoch" not in df.columns:
+        df["ref_epoch"] = _RELEASE_EPOCH[cone.release]
+    return df
 
 
-def _query(center: SkyCoord, radius_arcmin: float, query: Callable) -> pd.DataFrame:
-    """Every Gaia row of the cone, brightest first, read page by page."""
+def _query(
+    center: SkyCoord, radius_arcmin: float, query: Callable
+) -> tuple[pd.DataFrame, str | None]:
+    """Every Gaia row of the cone, brightest first, read page by page, and the
+    release they come from. Pages from different releases cannot be joined
+    (their ``source_id`` keys differ), so a release change is an error."""
     diameter = (2 * radius_arcmin * u.arcmin).to(u.deg)
     pages = []
     after = -1
     service = None  # later pages start with the service that answered last
+    release = None
     while True:
         table = query(
             center,
@@ -154,7 +192,15 @@ def _query(center: SkyCoord, radius_arcmin: float, query: Callable) -> pd.DataFr
             after_source_id=after,
             prefer=service,
         )
-        service = getattr(table, "meta", {}).get("gaia_service", service)
+        meta = getattr(table, "meta", {})
+        service = meta.get("gaia_service", service)
+        page_release = meta.get("gaia_release")
+        if release is not None and page_release != release:
+            raise ValueError(
+                f"Gaia cone pages came from {release} and {page_release}; "
+                "they cannot be joined"
+            )
+        release = page_release
         # The ESA TAP service returns SOURCE_ID even when ADQL asks for source_id.
         page = table.to_pandas().rename(columns={"SOURCE_ID": "source_id"})
         pages.append(page)
@@ -165,9 +211,13 @@ def _query(center: SkyCoord, radius_arcmin: float, query: Callable) -> pd.DataFr
             raise ValueError(f"Gaia page did not advance past source_id {after}")
         after = last
     df = pd.concat(pages, ignore_index=True)
-    return df.sort_values(
+    if "ref_epoch" not in df.columns:
+        # gaia_query always supplies it; a bare table is the current release
+        df["ref_epoch"] = _RELEASE_EPOCH[(release or CACHED_RELEASE).lower()]
+    df = df.sort_values(
         ["phot_g_mean_mag", "source_id"], kind="stable", na_position="last"
     ).reset_index(drop=True)
+    return df, release
 
 
 def _covering(cones: list[Cone], center: SkyCoord, radius_arcmin: float):
@@ -182,7 +232,7 @@ def _covering(cones: list[Cone], center: SkyCoord, radius_arcmin: float):
 
 def cached_gaia_cone(center: SkyCoord, radius_arcmin: float):
     """Read a complete covering cone without issuing a query."""
-    return _covering(list_cones(cone_dir()), center, radius_arcmin)
+    return _covering(current_cones(), center, radius_arcmin)
 
 
 def _best_partial(cones, center, radius_arcmin, exc) -> pd.DataFrame | None:
@@ -204,7 +254,7 @@ def _best_partial(cones, center, radius_arcmin, exc) -> pd.DataFrame | None:
 def gaia_cone(
     center: SkyCoord, radius_arcmin: float, query: Callable
 ) -> pd.DataFrame | None:
-    """Raw Gaia DR2 rows (J2015.5, brightest first) covering a cone.
+    """Raw Gaia rows (DR4 at J2017.5, brightest first) covering a cone.
 
     Served from a cached cone containing the request when there is one;
     otherwise ``query`` (``gaia_query``'s signature) fetches a cone
@@ -216,17 +266,29 @@ def gaia_cone(
     if key in _memory:
         return _memory[key]
     folder = cone_dir()
-    cones = list_cones(folder)
+    cones = current_cones(folder)
     df = _covering(cones, center, radius_arcmin)
     if df is None:
         wide = radius_arcmin * (1 + QUERY_MARGIN_FRACTION) + QUERY_MARGIN_ARCMIN
         try:
-            df = _query(center, wide, query)
+            df, release = _query(center, wide, query)
         except Exception as exc:  # noqa: BLE001 - every Gaia service failed
-            df = _best_partial(cones, center, radius_arcmin, exc)
+            df = _covering(legacy_cones(), center, radius_arcmin)
+            if df is not None:
+                logger.warning(
+                    f"Gaia query unavailable ({exc}); using a cached Gaia DR2 cone"
+                )
+            else:
+                df = _best_partial(cones + legacy_cones(), center, radius_arcmin, exc)
         else:
-            path = cone_path(folder, center, wide)
-            if _write_atomic(path, df):
-                logger.info(f"cached Gaia cone -> {path}")
+            if release not in (None, CACHED_RELEASE):
+                logger.warning(
+                    f"Gaia cone served from {release} (fallback service); "
+                    "used for this run but not cached"
+                )
+            else:
+                path = cone_path(folder, center, wide)
+                if _write_atomic(path, df):
+                    logger.info(f"cached Gaia cone -> {path}")
     _memory[key] = df
     return df
