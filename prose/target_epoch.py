@@ -191,11 +191,12 @@ def select_gaia_target(
 ) -> GaiaTarget | None:
     """Gaia source identified as ``target``, or ``None``.
 
-    The input coordinate may be at J2000.0 (name resolvers), the Gaia
-    catalogue epoch (J2017.5 for DR4, J2015.5 for DR2), or the observation epoch (a user-measured position). A source is a
-    candidate when its track between those epochs passes within
-    ``max_sep_arcsec`` of ``target``. Candidates are ranked by their
-    separation at whichever of the three epochs is closest, not by the track's
+    The input coordinate may be at J2000.0 (name resolvers), J2015.5 (Gaia
+    DR2-based catalogues such as NExScI, whatever release the rows are from),
+    the rows' own catalogue epoch (J2017.5 for DR4), or the observation epoch
+    (a user-measured position). A source is a candidate when its track between
+    those epochs passes within ``max_sep_arcsec`` of ``target``. Candidates are
+    ranked by their separation at whichever of these epochs is closest, not by the track's
     closest approach: a fast mover that merely crossed the coordinate in, say,
     2008 must not beat a star that sits on it at one of the likely epochs.
     ``n_candidates`` reports ambiguity; the caller must not fall back to the
@@ -223,7 +224,7 @@ def select_gaia_target(
             target.separation(
                 propagate_linear(coords, gaia["pmra"], gaia["pmdec"], row_epochs, e)
             ).arcsec
-            for e in (RESOLVER_EPOCH, row_epochs, obs_time)
+            for e in (RESOLVER_EPOCH, GAIA_DR2_EPOCH, row_epochs, obs_time)
         ],
         axis=0,
     )

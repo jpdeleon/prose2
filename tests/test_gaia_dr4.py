@@ -194,6 +194,17 @@ def test_catalogue_epoch_ranking_uses_the_epoch_of_each_row():
     assert select_gaia_target(target, rows, OBS).source_id == str(SOURCE_ID)
 
 
+def test_dr2_epoch_coordinate_matches_moving_target_in_dr4_rows():
+    # A catalogue position at J2015.5 (e.g. NExScI's Gaia DR2 ra/dec) against
+    # DR4 rows: the target sits 2" from it at J2017.5, a static neighbour 1.5".
+    rows = _rows(2017.5, n_field=2)
+    dr2_position = _north(TARGET, GAIA_DR2_EPOCH.jyear - 2000.0)
+    neighbour = dr2_position.directional_offset_by(90 * u.deg, 1.5 * u.arcsec)
+    rows.loc[1, ["ra", "dec"]] = [neighbour.ra.deg, neighbour.dec.deg]
+    match = select_gaia_target(dr2_position, normalize_gaia_columns(rows), OBS)
+    assert match is not None and match.source_id == str(SOURCE_ID)
+
+
 @pytest.mark.gaia_resolution
 def test_offline_target_uses_covering_legacy_cone(_isolated_cache, monkeypatch):
     from prose.scripts import run_photometry as rp
