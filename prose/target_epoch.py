@@ -24,6 +24,7 @@ from astropy.time import Time
 __all__ = [
     "GAIA_DR2_EPOCH",
     "GAIA_DR4_EPOCH",
+    "GAIA_RELEASE_EPOCHS",
     "gaia_epochs",
     "RESOLVER_EPOCH",
     "TARGET_GAIA_MATCH_ARCSEC",
@@ -39,8 +40,13 @@ __all__ = [
 # archive or the ARI mirror, and DR2 (J2015.5) from VizieR as a last resort
 # (#131). Every row carries its own ``ref_epoch``; a row without one comes
 # from a DR2-era table or cache and is at J2015.5.
-GAIA_DR2_EPOCH = Time(2015.5, format="jyear")
-GAIA_DR4_EPOCH = Time(2017.5, format="jyear")
+#: reference epoch [Julian years] of each Gaia release: the single source for
+#: ``prose.utils`` and ``prose.gaia_cache``
+GAIA_RELEASE_EPOCHS = {"DR2": 2015.5, "DR3": 2016.0, "DR4": 2017.5}
+GAIA_DR2_EPOCH = Time(GAIA_RELEASE_EPOCHS["DR2"], format="jyear")
+GAIA_DR4_EPOCH = Time(GAIA_RELEASE_EPOCHS["DR4"], format="jyear")
+# epochs closer than this [yr] name the same release
+_RELEASE_EPOCH_TOLERANCE_YR = 0.01
 # Epoch of the positions returned by MAST/SIMBAD name resolution.
 RESOLVER_EPOCH = Time(2000.0, format="jyear")
 # A Gaia source is the target only if it passes this close to the input
@@ -165,8 +171,13 @@ class GaiaTarget:
 
     @property
     def release(self) -> str:
-        """Gaia data release the row came from, by its reference epoch."""
-        return "DR4" if abs(self.epoch.jyear - GAIA_DR4_EPOCH.jyear) < 0.01 else "DR2"
+        """Gaia data release the row came from, by its reference epoch, or
+        ``J<epoch>`` for an epoch no release uses."""
+        jyear = float(self.epoch.jyear)
+        for release, epoch in GAIA_RELEASE_EPOCHS.items():
+            if abs(jyear - epoch) < _RELEASE_EPOCH_TOLERANCE_YR:
+                return release
+        return f"J{jyear:.1f}"
 
     @property
     def pm_total_masyr(self) -> float:
@@ -195,9 +206,9 @@ def select_gaia_target(
     DR2-based catalogues such as NExScI, whatever release the rows are from),
     the rows' own catalogue epoch (J2017.5 for DR4), or the observation epoch
     (a user-measured position). A source is a candidate when its track between
-    those epochs passes within ``max_sep_arcsec`` of ``target``. Candidates are
-    ranked by their separation at whichever of these epochs is closest, not by the track's
-    closest approach: a fast mover that merely crossed the coordinate in, say,
+    those epochs passes within ``max_sep_arcsec`` of ``target``. Candidates
+    are ranked by their separation at whichever of these epochs is closest,
+    not by the track's closest approach: a fast mover that merely crossed the coordinate in, say,
     2008 must not beat a star that sits on it at one of the likely epochs.
     ``n_candidates`` reports ambiguity; the caller must not fall back to the
     nearest row when ``None`` is returned. ``gaia`` must use canonical column

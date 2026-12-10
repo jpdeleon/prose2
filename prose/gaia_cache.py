@@ -36,6 +36,7 @@ import pandas as pd
 from astropy.coordinates import SkyCoord
 
 from prose import utils
+from prose.target_epoch import GAIA_RELEASE_EPOCHS
 
 logger = logging.getLogger("prose_run_photometry")
 
@@ -45,7 +46,7 @@ LEGACY_CONE_SUBDIRS = ("gaia_cone/v2",)
 #: release written to new cones; ``gaia_query`` answers with others are not cached
 CACHED_RELEASE = "DR4"
 #: reference epoch [Julian years] of a cone file without a ``ref_epoch`` column
-_RELEASE_EPOCH = {"dr2": 2015.5, "dr4": 2017.5}
+_RELEASE_EPOCH = {name.lower(): epoch for name, epoch in GAIA_RELEASE_EPOCHS.items()}
 #: columns kept in a cone: what frame catalogs, WCS checks and target
 #: identification read, all available from ESA, ARI and VizieR
 CONE_COLUMNS = (
@@ -176,12 +177,15 @@ def _query(
 ) -> tuple[pd.DataFrame, str | None]:
     """Every Gaia row of the cone, brightest first, read page by page, and the
     release they come from. Pages from different releases cannot be joined
-    (their ``source_id`` keys differ), so a release change is an error."""
+    (their ``source_id`` keys differ): when a later page comes from another
+    release (the official services failed and VizieR answered), the cone is
+    re-read once from that service; a second change is an error."""
     diameter = (2 * radius_arcmin * u.arcmin).to(u.deg)
     pages = []
     after = -1
     service = None  # later pages start with the service that answered last
     release = None
+    restarted = False
     while True:
         table = query(
             center,
@@ -196,10 +200,17 @@ def _query(
         service = meta.get("gaia_service", service)
         page_release = meta.get("gaia_release")
         if release is not None and page_release != release:
-            raise ValueError(
-                f"Gaia cone pages came from {release} and {page_release}; "
-                "they cannot be joined"
+            if restarted:
+                raise ValueError(
+                    f"Gaia cone pages came from {release} and {page_release}; "
+                    "they cannot be joined"
+                )
+            logger.warning(
+                f"Gaia cone page came from {page_release} ({service}) after "
+                f"{release} pages; re-reading the cone from {service}"
             )
+            pages, after, release, restarted = [], -1, page_release, True
+            continue  # this page was keyed on the other release's source_id
         release = page_release
         # The ESA TAP service returns SOURCE_ID even when ADQL asks for source_id.
         page = table.to_pandas().rename(columns={"SOURCE_ID": "source_id"})

@@ -4,15 +4,19 @@ import astropy.units as u
 import numpy as np
 import pandas as pd
 import pytest
+from types import SimpleNamespace
 from astropy.coordinates import SkyCoord
 from astropy.table import Table
 from astropy.time import Time
 
 from prose import gaia_cache as gc
 from prose import utils as pu
+from prose.blocks import catalogs
+from prose.scripts import run_photometry as rp
 from prose.target_epoch import (
     GAIA_DR2_EPOCH,
     GAIA_DR4_EPOCH,
+    GAIA_RELEASE_EPOCHS,
     gaia_epochs,
     normalize_gaia_columns,
     select_gaia_target,
@@ -148,9 +152,25 @@ def test_a_dr2_fallback_answer_is_used_but_not_cached(_isolated_cache, caplog):
     assert "not cached" in caplog.text
 
 
-def test_pages_from_two_releases_are_not_joined(monkeypatch, _isolated_cache, caplog):
+def test_a_release_change_mid_cone_rereads_it_from_the_new_service(
+    monkeypatch, _isolated_cache, caplog
+):
+    """ESA answers page 1 (DR4), then only VizieR (DR2) is up: DR4 and DR2
+    source_ids cannot be joined, so the cone is re-read from VizieR alone."""
     monkeypatch.setattr(gc, "CONE_PAGE_ROWS", 5)
-    df = gc.gaia_cone(TARGET, 5.0, ReleaseGaia(["DR4", "DR2"]))
+    rows = _rows(2015.5)
+    df = gc.gaia_cone(TARGET, 5.0, ReleaseGaia(["DR4", "DR2"], rows=rows))
+    assert sorted(df.source_id) == sorted(rows.source_id)  # complete, no duplicates
+    assert np.allclose(df.ref_epoch, 2015.5)
+    assert "re-reading" in caplog.text
+    assert not list((_isolated_cache / "gaia_cone").rglob("*.csv"))  # DR2: not cached
+
+
+def test_a_cone_whose_release_keeps_changing_is_not_joined(
+    monkeypatch, _isolated_cache, caplog
+):
+    monkeypatch.setattr(gc, "CONE_PAGE_ROWS", 5)
+    df = gc.gaia_cone(TARGET, 5.0, ReleaseGaia(["DR4", "DR2", "DR4"]))
     assert df is None  # treated as a failed query, nothing cached
     assert "cannot be joined" in caplog.text
     assert not list((_isolated_cache / "gaia_cone").rglob("*.csv"))
@@ -240,3 +260,53 @@ def test_missing_epochs_in_dr4_answer_take_the_release_default():
     np.testing.assert_array_equal(
         table["ref_epoch"].filled(np.nan), [2018.0, 2017.5, 2017.5]
     )
+
+
+# ------------------------------------------------------------ review fixes
+
+
+def test_release_is_named_for_any_known_epoch():
+    dr3 = select_gaia_target(TARGET, normalize_gaia_columns(_rows(2016.0)), OBS)
+    other = select_gaia_target(TARGET, normalize_gaia_columns(_rows(2019.0)), OBS)
+    assert (dr3.release, other.release) == ("DR3", "J2019.0")
+
+
+def test_release_epochs_have_a_single_source():
+    assert pu.GAIA_EPOCH_JYEAR is GAIA_RELEASE_EPOCHS
+    assert gc._RELEASE_EPOCH == {k.lower(): v for k, v in GAIA_RELEASE_EPOCHS.items()}
+    assert GAIA_DR2_EPOCH.jyear == GAIA_RELEASE_EPOCHS["DR2"]
+    assert GAIA_DR4_EPOCH.jyear == GAIA_RELEASE_EPOCHS["DR4"]
+
+
+def test_moved_rows_record_their_new_epoch():
+    """Rows moved to the observing date must say so, or a later propagation
+    from their ``ref_epoch`` would move them a second time."""
+    moved = rp._gaia_df_at_epoch(_rows(2017.5), OBS)
+    assert np.allclose(moved.ref_epoch, OBS.jyear)
+    again = rp._gaia_df_at_epoch(moved, OBS)
+    assert np.allclose(again.ra, moved.ra) and np.allclose(again.dec, moved.dec)
+    expected = _north(TARGET, OBS.jyear - 2000.0)
+    star = SkyCoord(moved.ra.iloc[0], moved.dec.iloc[0], unit="deg")
+    assert star.separation(expected).arcsec < 0.01
+
+
+def test_image_gaia_query_moves_each_row_from_its_own_epoch(monkeypatch):
+    """The same star from DR4 (J2017.5) and DR2 (J2015.5) lands on one
+    position at the image date (GaiaCatalog, calibrate_muscat*)."""
+    at_dr4, at_dr2 = (_north(TARGET, epoch - 2000.0) for epoch in (2017.5, 2015.5))
+    table = Table(
+        {
+            "ra": [at_dr4.ra.deg, at_dr2.ra.deg] * u.deg,
+            "dec": [at_dr4.dec.deg, at_dr2.dec.deg] * u.deg,
+            "pmra": [0.0, 0.0] * u.mas / u.yr,
+            "pmdec": [PM_DEC, PM_DEC] * u.mas / u.yr,
+            "parallax": [10.0, 10.0] * u.mas,
+            "ref_epoch": [2017.5, 2015.5],
+        }
+    )
+    monkeypatch.setattr(catalogs, "gaia_query", lambda *a, **k: table.copy())
+    image = SimpleNamespace(skycoord=TARGET, fov=0.1 * u.deg, date=OBS.datetime)
+    out = catalogs.image_gaia_query(image, wcs=False)
+    dr4, dr2 = SkyCoord(out["ra"], out["dec"])
+    assert dr4.separation(dr2).arcsec < 0.01
+    assert dr4.separation(_north(TARGET, OBS.jyear - 2000.0)).arcsec < 0.05

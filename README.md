@@ -487,7 +487,9 @@ only when both the aperture radii and sky annulus radii are automatic.
   Gaia ones. Each service has its own timeout, and every failed one is logged
   as a warning. Every row carries its `ref_epoch`, so rows from either release
   are propagated from their own epoch. A cone is never assembled from pages of
-  two releases, a DR2 answer is used for the run but not cached, and DR2 cones
+  two releases: if a later page comes from another release, the whole cone is
+  re-read once from that service. A DR2 answer is used for the run but not
+  cached, and DR2 cones
   cached by earlier versions (`gaia_cone/v2`) are read only when every service
   fails.
 - **astrometry.net solves.** The solve log now includes the nova submission id

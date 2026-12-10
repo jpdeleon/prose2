@@ -6454,7 +6454,9 @@ def _gaia_df_at_epoch(df: pd.DataFrame, obs_time: Time | None) -> pd.DataFrame:
     moved = propagate_linear(
         coords, canon.pmra, canon.pmdec, gaia_epochs(canon), obs_time
     )
-    return df.assign(ra=moved.ra.deg, dec=moved.dec.deg)
+    # the rows are now at obs_time: a later propagation from ``ref_epoch``
+    # must not move them again
+    return df.assign(ra=moved.ra.deg, dec=moved.dec.deg, ref_epoch=obs_time.jyear)
 
 
 def resolve_target_at_epoch(target_coord: SkyCoord, obs_time: Time | None) -> SkyCoord:

@@ -21,6 +21,8 @@ from astropy.visualization import ZScaleInterval
 from scipy import ndimage
 from astroquery.simbad import Simbad
 
+from prose.target_epoch import GAIA_RELEASE_EPOCHS
+
 earth2sun = (c.R_earth / c.R_sun).value
 
 # Default wall-clock timeout (seconds) for external network queries (Gaia,
@@ -929,8 +931,8 @@ GAIA_TABLE = "gaiadr4.gaia_source"
 #: VizieR's Gaia catalogue, a DR2 last resort until a DR4 one is confirmed
 VIZIER_GAIA_RELEASE = "DR2"
 VIZIER_GAIA_TABLE = '"I/345/gaia2"'
-#: reference epoch of each release [Julian years]
-GAIA_EPOCH_JYEAR = {"DR2": 2015.5, "DR4": 2017.5}
+#: reference epoch of each release [Julian years], defined in prose.target_epoch
+GAIA_EPOCH_JYEAR = GAIA_RELEASE_EPOCHS
 # Gaia archive names and their counterparts in VizieR I/345/gaia2.
 _VIZIER_GAIA_COLUMNS = {
     "designation": "DR2Name",
