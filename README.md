@@ -201,6 +201,9 @@ Everything is written to `--results_dir`:
 Every light-curve CSV row identifies its science exposure in `Frame`, the
 input FITS basename including its extension. Use it to join retained
 measurements to per-exposure settings such as focus, gain, and exposure time.
+`BJD_TDB` is the default time column. Add `--include_gjd_utc` to write the
+UTC exposure midpoint as `GJD_UTC` too. The per-band `__time` and `__bjd_tdb`
+arrays in the summary NPZ retain both time axes.
 
 Raw aperture flux and pixel diagnostics keep the input FITS units: electrons
 for BANZAI-reduced Sinistro, QHY600, MuSCAT3 and MuSCAT4; ADU for MuSCAT
@@ -209,9 +212,12 @@ or `Bkg(ADU)`/`Peak(ADU)` accordingly. `Peak` is the brightest pixel within
 the largest photometric aperture radius around the source, so it captures the
 ring of a defocused star while excluding neighbours outside the aperture. It
 includes the sky; subtract `Bkg` for the peak above background.
-`PeakRadius(pix)` records that search radius per frame; products exported
-before this column existed used a fixed 11×11 box and under-report `Peak` for
-frames with a ring radius above ~7 px. Exported
+`band_outcomes.json` records the largest configured radius as `peak_search_radius`
+and its unit as `peak_search_radius_unit` (`pix` or `fwhm`). For `fwhm`, multiply
+by the row's `FWHM(pix)`. The search has a one-pixel minimum in either mode.
+Earlier CSVs may carry the effective radius as `PeakRadius(pix)`. Products
+predating aperture-based peak measurement used a fixed 11×11 box and
+under-report `Peak` for frames with a ring radius above ~7 px. Exported
 differential `Flux` and `Err` remain dimensionless.
 
 How to read `…_stacks.png` (one row per band):

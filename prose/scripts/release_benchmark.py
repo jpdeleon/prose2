@@ -240,6 +240,18 @@ def run_photometry(
     }
     env.update(HOME=str(home), PYTHONNOUSERSITE="1", TMPDIR=str(directory))
     command = build_command(python, dataset, directory, workers)
+    if dataset.kind == "fixed":
+        # Older releases always write UTC and reject the new option.
+        help_text = subprocess.run(
+            [python, "-I", "-m", "prose.scripts.run_photometry", "--help"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=120,
+        ).stdout
+        if "--include_gjd_utc" in help_text:
+            command.append("--include_gjd_utc")
     log_path = directory / "run.log"
     start = time.monotonic()
     with log_path.open("w") as log:
@@ -311,6 +323,8 @@ def compare_fixed(baseline: pd.DataFrame, candidate: pd.DataFrame) -> list[str]:
     """Failures when a fixed-aperture, fixed-comparison light curve changed."""
     failures = []
     removed = set(baseline.columns) - set(candidate.columns)
+    # The peak-search setting moved to band_outcomes.json in #121.
+    removed.discard("PeakRadius(pix)")
     if removed:
         failures.append(f"columns removed: {sorted(removed)}")
     columns = ["BJD_TDB", "GJD_UTC", "Flux", "Err"]
