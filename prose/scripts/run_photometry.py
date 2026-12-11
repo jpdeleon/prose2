@@ -3241,6 +3241,7 @@ def photometry_sequence(
             blocks.GetFluxes(
                 "fwhm",
                 time="midpoint_jd",
+                frame=lambda im: Path(im.metadata["path"]).name,
                 airmass=lambda im: _header_airmass(im.header, airmass_keyword),
                 dx=lambda im: (
                     im.transform.translation[0]
@@ -4600,6 +4601,7 @@ def compute_bjd_tdb(
 # --------------------------- CSV export ---------------------------
 
 CSV_RENAME = {
+    "frame": "Frame",
     "time": "GJD_UTC",
     "flux": "Flux",
     "airmass": "Airmass",

@@ -198,6 +198,10 @@ Everything is written to `--results_dir`:
 - with `--save_flux_datacube`, a `…_flux_datacube.npz` (see
   [Re-differencing from the flux datacube](#re-differencing-from-the-flux-datacube))
 
+Every light-curve CSV row identifies its science exposure in `Frame`, the
+input FITS basename including its extension. Use it to join retained
+measurements to per-exposure settings such as focus, gain, and exposure time.
+
 Raw aperture flux and pixel diagnostics keep the input FITS units: electrons
 for BANZAI-reduced Sinistro, QHY600, MuSCAT3 and MuSCAT4; ADU for MuSCAT
 and MuSCAT2. CSV background/peak columns are named `Bkg(e-)`/`Peak(e-)`

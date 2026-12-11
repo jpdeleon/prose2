@@ -443,6 +443,20 @@ class _FakeDiff:
         return self._df.copy()
 
 
+def test_photometry_df_identifies_frames_after_rejection_and_masking():
+    # The sequence discarded exposure 1, then cleaning removed exposure 2.
+    fluxes = rp.Fluxes(
+        np.ones(3),
+        time=np.arange(3),
+        errors=np.ones(3),
+        data={"frame": np.array(["frame-0.fits", "frame-2.fits", "frame-3.fits"])},
+    )
+    diff = fluxes.mask(np.array([True, False, True]))
+    df = rp.photometry_df(diff, diff.time)
+    assert df["Frame"].tolist() == ["frame-0.fits", "frame-3.fits"]
+    assert "frame" not in fluxes.bin(2).data
+
+
 def test_photometry_df_renames_columns_and_adds_bjd():
     n = 4
     base = pd.DataFrame(

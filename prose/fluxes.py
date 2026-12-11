@@ -813,6 +813,7 @@ class Fluxes:
         _new.data = {
             key: np.array([np.mean(value[i], axis=0) for i in idxs])
             for key, value in self.data.items()
+            if key != "frame"  # a bin can contain several science exposures
         }
         if self.apertures is not None and self.apertures.ndim > 1:
             _new.apertures = np.array(
