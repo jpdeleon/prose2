@@ -239,6 +239,11 @@ import sys
 from pathlib import Path
 import numpy as np
 argv = sys.argv
+supports_utc_option = Path(argv[0]).name == "candidate.py"
+if "--help" in argv:
+    print("--include_gjd_utc" if supports_utc_option else "legacy CLI")
+    sys.exit(0)
+assert ("--include_gjd_utc" in argv) == supports_utc_option
 out = Path(argv[argv.index("--results_dir") + 1])
 assert argv[argv.index("--target_coord") + 2] == " -20.0"
 n = 100

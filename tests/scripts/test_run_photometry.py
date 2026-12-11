@@ -472,7 +472,10 @@ def test_photometry_df_renames_columns_and_adds_bjd():
         }
     )
     bjd = base["time"].to_numpy() + 0.0005
-    out = rp.photometry_df(_FakeDiff(base, error=np.full(n, 0.001)), bjd)
+    diff = _FakeDiff(base, error=np.full(n, 0.001))
+    assert "GJD_UTC" not in rp.photometry_df(diff, bjd)
+    out = rp.photometry_df(diff, bjd, include_gjd_utc=True)
+    np.testing.assert_array_equal(out["GJD_UTC"], base["time"])
 
     for col in (
         "GJD_UTC",

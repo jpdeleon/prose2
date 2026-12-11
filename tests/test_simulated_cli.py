@@ -59,6 +59,7 @@ def cli_run(tmp_path_factory):
         "--bands", *BANDS,
         "--min_star_area", "5",
         "--plots", "none",
+        "--include_gjd_utc",
         "--workers", "1",
     ]  # fmt: skip
     with offline_pipeline():

@@ -201,6 +201,9 @@ Everything is written to `--results_dir`:
 Every light-curve CSV row identifies its science exposure in `Frame`, the
 input FITS basename including its extension. Use it to join retained
 measurements to per-exposure settings such as focus, gain, and exposure time.
+`BJD_TDB` is the default time column. Add `--include_gjd_utc` to write the
+UTC exposure midpoint as `GJD_UTC` too. The per-band `__time` and `__bjd_tdb`
+arrays in the summary NPZ retain both time axes.
 
 Raw aperture flux and pixel diagnostics keep the input FITS units: electrons
 for BANZAI-reduced Sinistro, QHY600, MuSCAT3 and MuSCAT4; ADU for MuSCAT

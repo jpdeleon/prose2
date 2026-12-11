@@ -4612,9 +4612,13 @@ CSV_RENAME = {
 }
 
 
-def photometry_df(diff: Fluxes, bjd: np.ndarray, unit: str = "ADU") -> pd.DataFrame:
+def photometry_df(
+    diff: Fluxes, bjd: np.ndarray, unit: str = "ADU", *, include_gjd_utc: bool = False
+) -> pd.DataFrame:
     """Export dimensionless differential flux and native-unit pixel diagnostics."""
     df = diff.df.copy()
+    if not include_gjd_utc:
+        df = df.drop(columns="time")
     df["BJD_TDB"] = bjd
     df["Err"] = diff.error
     df = df.rename(
@@ -6998,6 +7002,12 @@ def parse_args(argv=None) -> argparse.Namespace:
         "is the slowest stage for batch reductions).",
     )
     ap.add_argument(
+        "--include_gjd_utc",
+        "--include-gjd-utc",
+        action="store_true",
+        help="Include the UTC exposure midpoint (GJD_UTC) in each light-curve CSV.",
+    )
+    ap.add_argument(
         "--use_barycorrpy",
         "--use-barycorrpy",
         action="store_true",
@@ -8446,9 +8456,9 @@ def _reduce(args, records, t0, explicit_bands):
         else:
             csv_path = args.results_dir / f"{stem}.csv"
             unit = pixel_unit(_read_quality_header(r["files"][0]))
-            photometry_df(r["diff"], bjds[band], unit=unit).to_csv(
-                csv_path, index=False
-            )
+            photometry_df(
+                r["diff"], bjds[band], unit=unit, include_gjd_utc=args.include_gjd_utc
+            ).to_csv(csv_path, index=False)
             logger.info(f"wrote {csv_path}")
         records[band].update(
             outcome="usable", target_index=int(r["target_index"]), failure_reason=None

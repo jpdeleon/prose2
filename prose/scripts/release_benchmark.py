@@ -240,6 +240,18 @@ def run_photometry(
     }
     env.update(HOME=str(home), PYTHONNOUSERSITE="1", TMPDIR=str(directory))
     command = build_command(python, dataset, directory, workers)
+    if dataset.kind == "fixed":
+        # Older releases always write UTC and reject the new option.
+        help_text = subprocess.run(
+            [python, "-I", "-m", "prose.scripts.run_photometry", "--help"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=120,
+        ).stdout
+        if "--include_gjd_utc" in help_text:
+            command.append("--include_gjd_utc")
     log_path = directory / "run.log"
     start = time.monotonic()
     with log_path.open("w") as log:
