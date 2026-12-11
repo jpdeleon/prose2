@@ -323,6 +323,8 @@ def compare_fixed(baseline: pd.DataFrame, candidate: pd.DataFrame) -> list[str]:
     """Failures when a fixed-aperture, fixed-comparison light curve changed."""
     failures = []
     removed = set(baseline.columns) - set(candidate.columns)
+    # The peak-search setting moved to band_outcomes.json in #121.
+    removed.discard("PeakRadius(pix)")
     if removed:
         failures.append(f"columns removed: {sorted(removed)}")
     columns = ["BJD_TDB", "GJD_UTC", "Flux", "Err"]

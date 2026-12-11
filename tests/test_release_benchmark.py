@@ -119,6 +119,10 @@ def test_identical_fixed_curves_pass():
     assert rb.compare_fixed(_curve(), _curve()) == []
 
 
+def test_legacy_peak_radius_column_can_move_to_band_metadata():
+    assert rb.compare_fixed(_curve().assign(**{"PeakRadius(pix)": 5}), _curve()) == []
+
+
 def test_fixed_compare_matches_frames_by_time_not_row():
     baseline = _curve()
     candidate = baseline.drop(index=[5]).sample(frac=1, random_state=0)

@@ -1909,7 +1909,8 @@ def test_run_band_relaxes_edge_exclusion_when_empty_comparisons(tmp_path, monkey
     assert result["avoid_cids"] is None or 0 not in result["avoid_cids"]
 
 
-def test_run_band_remaps_target_index_from_reference_band(tmp_path, monkeypatch):
+@pytest.mark.parametrize("scale", [False, True])
+def test_run_band_remaps_target_index_from_reference_band(tmp_path, monkeypatch, scale):
     from prose import Fluxes
     from prose.core.source import Sources
     from astropy.coordinates import SkyCoord
@@ -1930,10 +1931,10 @@ def test_run_band_remaps_target_index_from_reference_band(tmp_path, monkeypatch)
         "ref": FakeImage(),
         "target_index": 0,
         "identification_method": "wcs_match",
-        "aper_radii": np.array([3.0]),
+        "aper_radii": np.array([3.0, 5.0]),
         "rin": 8.0,
         "rout": 12.0,
-        "scale": False,
+        "scale": scale,
         "edge_cids": [],
         "gaia_df": None,
     }
@@ -2002,6 +2003,8 @@ def test_run_band_remaps_target_index_from_reference_band(tmp_path, monkeypatch)
         comparison_stars=[0],
         aperture_index=0,
         aperture_radius_px=3.0,
+        peak_search_radius=5.0,
+        peak_search_radius_unit="fwhm" if scale else "pix",
     )
     assert result is not None
     assert captured["sequence_target_index"] == 1

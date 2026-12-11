@@ -3259,9 +3259,6 @@ def photometry_sequence(
                     and len(im.computed["peaks"]) > target_index
                     else float("nan")
                 ),
-                peak_radius=lambda im: float(
-                    im.computed.get("peak_radius", float("nan"))
-                ),
                 # every source's peak, for per-frame saturation screening
                 # (#55 A10); "_" keeps it out of the CSV columns.
                 _peaks=_frame_peaks,
@@ -3977,6 +3974,8 @@ def run_band(
             else [int(c) for c in comparisons],
             aperture_index=int(diff.aperture),
             aperture_radius_px=radius if np.isfinite(radius) else None,
+            peak_search_radius=float(np.max(reference["aper_radii"])),
+            peak_search_radius_unit="fwhm" if reference["scale"] else "pix",
         )
         valid = np.isfinite(diff.flux) & np.isfinite(diff.error) & (diff.error > 0)
         if not np.any(valid):
@@ -4608,7 +4607,6 @@ CSV_RENAME = {
     "dx": "Dx(pix)",
     "dy": "Dy(pix)",
     "fwhm": "FWHM(pix)",
-    "peak_radius": "PeakRadius(pix)",  # search radius behind Peak (issue #53)
 }
 
 
@@ -4616,7 +4614,7 @@ def photometry_df(
     diff: Fluxes, bjd: np.ndarray, unit: str = "ADU", *, include_gjd_utc: bool = False
 ) -> pd.DataFrame:
     """Export dimensionless differential flux and native-unit pixel diagnostics."""
-    df = diff.df.copy()
+    df = diff.df.drop(columns="peak_radius", errors="ignore")
     if not include_gjd_utc:
         df = df.drop(columns="time")
     df["BJD_TDB"] = bjd
@@ -7453,6 +7451,8 @@ def main(argv=None) -> int:
             comparison_stars=None,
             aperture_index=None,
             aperture_radius_px=None,
+            peak_search_radius=None,
+            peak_search_radius_unit=None,
             failure_reason=None,
         )
         for band in args.bands
