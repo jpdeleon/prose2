@@ -1053,13 +1053,15 @@ def _photometry_centroid_block(
     if method != "auto":
         return _centroid_block(method)
     classifier = blocks.AdaptiveCentroid()
-    chosen = classifier.choose_methods(ref)
+    chosen = classifier.choose_methods(ref, for_vote=True)
     if chosen is None:
         logger.warning(
             "centroid methods could not be chosen on the reference frame; "
             "deciding per frame"
         )
         return blocks.AdaptiveCentroid()
+    use_com = chosen == "com"
+    broad = chosen == "broad"
     if len(sample_files):
         align = Sequence(alignment_blocks())
         com_votes = np.zeros(len(chosen), dtype=int)
@@ -1070,18 +1072,19 @@ def _photometry_centroid_block(
                 image = align.last_image
                 if image.discard or len(image.sources) != len(chosen):
                     continue
-                methods = classifier.choose_methods(image)
+                methods = classifier.choose_methods(image, for_vote=True)
                 if methods is None:
                     continue
-                seen += methods != "unseen"
+                broad |= methods == "broad"
+                seen += (methods == "com") | (methods == "quadratic")
                 com_votes += methods == "com"
             except Exception as exc:  # noqa: BLE001 - a rejected sample cannot vote
                 logger.warning(f"centroid sample {sample} skipped ({exc})")
         # Preserve a ring seen on the reference. Else require corroboration
         # from two sampled frames when at least two observations are usable.
-        rings = (seen > 0) & (com_votes >= np.minimum(2, seen))
-        chosen = np.where(rings, "com", chosen)
-    chosen = np.where(chosen == "unseen", "quadratic", chosen)
+        use_com |= (seen > 0) & (com_votes >= np.minimum(2, seen))
+        broad &= (chosen != "quadratic") & (seen == 0)
+    chosen = np.where(use_com | broad, "com", "quadratic")
     n_com = int(np.sum(chosen == "com"))
     logger.info(
         f"centroid method fixed per source from the reference and sampled frames: "

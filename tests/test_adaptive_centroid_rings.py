@@ -6,9 +6,10 @@ one method per source across frames, and not let the sky pull COM."""
 import numpy as np
 import pytest
 
-from prose import Image
+from prose import Block, Image
 from prose.blocks.centroids import AdaptiveCentroid
 from prose.core.source import PointSource, Sources
+from prose.scripts.run_photometry import _photometry_centroid_block
 
 SIZE = 121
 CENTER = 60.0
@@ -127,14 +128,12 @@ def test_choose_methods_marks_rings_com_and_compact_stars_quadratic():
     )
 
 
+class AlreadyAligned(Block):
+    def run(self, image):
+        pass
+
+
 def test_sharp_reference_with_late_rings_fixes_methods_before_workers_start():
-    from prose import Block
-    from prose.scripts.run_photometry import _photometry_centroid_block
-
-    class AlreadyAligned(Block):
-        def run(self, image):
-            pass
-
     xy = [[30.0, 30.0], [90.0, 90.0]]
     sharp = _gaussian(xy[0]) + _gaussian(xy[1])
     later = _ring(xy[0]) + _gaussian(xy[1])
@@ -146,6 +145,36 @@ def test_sharp_reference_with_late_rings_fixes_methods_before_workers_start():
         "auto", ref, exposures, lambda: [AlreadyAligned()]
     )
     np.testing.assert_array_equal(block.source_methods, ["com", "quadratic"])
+
+
+@pytest.mark.parametrize("broad_reference", [False, True])
+@pytest.mark.parametrize("separation, ratio", [(10, 1.0), (11, 1.0), (8, 0.4)])
+def test_close_pair_is_refined_in_sharp_frames(separation, ratio, broad_reference):
+    truth = np.array([[50.0, 50.0], [50.0 + separation, 50.0]])
+    starts = truth + [0.4, 0.3]
+
+    def exposure(sigma):
+        data = _gaussian(truth[0], sigma) + ratio * _gaussian(truth[1], sigma)
+        return _image(data, starts, 2.355 * sigma)
+
+    ref = exposure(8 if broad_reference else 2)
+    samples = [exposure(sigma) for sigma in (2, 2, 8, 8, 8)]
+    block = _photometry_centroid_block("auto", ref, samples, lambda: [AlreadyAligned()])
+    np.testing.assert_array_equal(block.source_methods, ["quadratic", "quadratic"])
+    sharp = exposure(2)
+    block.run(sharp)
+    assert sharp.centroid_valid.all()
+    np.testing.assert_array_equal(sharp.centroid_methods, ["quadratic", "quadratic"])
+    np.testing.assert_allclose(sharp.sources.coords, truth, atol=0.15)
+
+
+def test_all_broad_samples_keep_com():
+    truth = np.array([60.0, 60.0])
+    frames = [_image(_gaussian(truth, sigma=8), [truth], 18.8) for _ in range(3)]
+    block = _photometry_centroid_block(
+        "auto", frames[0], frames[1:], lambda: [AlreadyAligned()]
+    )
+    assert block.source_methods.tolist() == ["com"]
 
 
 def test_fixed_source_methods_override_the_per_frame_decision():

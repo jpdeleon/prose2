@@ -107,11 +107,15 @@ ring-shaped defocused star, whose per-frame FWHM can be far below its size
 (#106). The center of mass is taken above the median of the box border, so the
 sky does not pull it toward the starting position. Under `auto`, each source's
 method is chosen from the reference and up to five aligned exposures spread
-over that band's run. A reference COM choice is retained, and two sampled
-COM votes promote a quadratic choice (one if only one sample is usable).
+over that band's run. A broad frame without per-source ring evidence abstains,
+so sharper frames can distinguish a compact pair even when the reference is
+defocused. Sources seen only in broad frames still use COM. A ring identified
+on the reference keeps COM. Two sampled COM votes also select COM (one when
+only one sample casts a vote).
 The resulting method is shared by all workers, so the
 aperture center does not alternate between the two estimators. A quadratic
-fit that is invalid or moves too far still falls back to center-of-mass in
+fit that lands on a distant peak is retried near the aligned position. An
+invalid or excessive quadratic correction falls back to center-of-mass in
 that frame. Its cutout and displacement limit
 scale with measured FWHM; invalid or excessive corrections fall back to the
 original connected-region centroid. Per-source method, shift, and validity
