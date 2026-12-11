@@ -207,11 +207,13 @@ class AdaptiveCentroid(Block):
             prefer_com[candidates] = contrast > margin
         return prefer_com
 
-    def choose_methods(self, image):
+    def choose_methods(self, image, *, for_vote=False):
         """Classify aligned sources as quadratic or COM for the run.
 
-        Off-detector positions return ``"unseen"`` so they abstain when
-        combining samples. Return ``None`` without pixels or geometry.
+        Broad frames default to COM. With ``for_vote=True``, a broad PSF
+        without ring evidence returns ``"broad"`` so sharper observations
+        can decide. Off-detector positions return ``"unseen"``. Return
+        ``None`` without pixels or geometry.
         """
         if getattr(image, "data", None) is None:
             return None
@@ -224,12 +226,18 @@ class AdaptiveCentroid(Block):
             (coords > 0) & (coords < np.asarray(image.data.shape[::-1]) - 1), axis=1
         )
         methods = np.full(len(coords), "unseen", dtype="<U9")
-        if defocused:
+        if defocused and not for_vote:
             methods[inside] = "com"
             return methods
         quad, com = self._candidates(image, coords[inside], cutout)
+        prefer_com = self._prefer_com(image.data, quad, com, fwhm, cutout)
+        if defocused:
+            # A failed quadratic fit on a broad blend is not evidence of a ring.
+            prefer_com &= np.all(np.isfinite(quad), axis=1)
         methods[inside] = np.where(
-            self._prefer_com(image.data, quad, com, fwhm, cutout), "com", "quadratic"
+            prefer_com,
+            "com",
+            "broad" if defocused else "quadratic",
         )
         return methods
 
@@ -263,6 +271,15 @@ class AdaptiveCentroid(Block):
                 return np.all(np.isfinite(candidates), axis=1) & (shifts < max_shift)
 
         quad_ok, com_ok = _ok(quad), _ok(com)
+        # A brighter neighbour can win the quadratic peak search in a wide
+        # box. Search near the aligned source before falling back to COM.
+        retry = ~primary_com & ~quad_ok & np.all(np.isfinite(quad), axis=1)
+        if np.any(retry):
+            local_box = max(5, 2 * int(np.ceil(max_shift)) + 1)
+            quad[retry] = self._measure(
+                image.data, start[retry], min(cutout, local_box), centroid_quadratic
+            )
+            quad_ok = _ok(quad)
         use_quad = ~primary_com & quad_ok
         # COM is the source's method, or the fallback when a quadratic fit is
         # invalid or jumps too far.
