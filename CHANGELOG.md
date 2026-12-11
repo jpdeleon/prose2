@@ -7,13 +7,10 @@
 
 * **errors:** add optional scintillation term to per-star flux errors ([#118](https://github.com/jpdeleon/prose2/issues/118)) ([f103ae0](https://github.com/jpdeleon/prose2/commit/f103ae0ed855b8f42963508839b17124e4aba870))
 * **gaia:** read Gaia DR4 and propagate every row from its own epoch ([#134](https://github.com/jpdeleon/prose2/issues/134)) ([fb2ce29](https://github.com/jpdeleon/prose2/commit/fb2ce297e6943ce8c1d490dc9a103e44c608e766))
-* **photometry:** identify each light-curve exposure by FITS basename ([c36da15](https://github.com/jpdeleon/prose2/commit/c36da155c9b5b8ff0878991b5e991e287477cc59))
-* **photometry:** identify each light-curve exposure by its FITS basename ([490cb8b](https://github.com/jpdeleon/prose2/commit/490cb8bf1913b70e1d77e8dabb7682b11b0b3858))
-* **photometry:** make the UTC midpoint column opt-in ([f78a35d](https://github.com/jpdeleon/prose2/commit/f78a35db57bf0f3bcb1c7643329ddfc7a64f844f))
-* **photometry:** make UTC optional and record peak-search settings per band ([48d3d0d](https://github.com/jpdeleon/prose2/commit/48d3d0dd88c3318af74faf661f35835eba95cb11))
-* **photometry:** record the peak-search radius and unit once per band ([d4c10f5](https://github.com/jpdeleon/prose2/commit/d4c10f516ac6c57327e15ddb5a6bf7ffa9981539))
+* Each light-curve CSV row now identifies its input FITS basename in `Frame`. [#136](https://github.com/jpdeleon/prose2/pull/136)
+* `BJD_TDB` is the default CSV time axis. Pass `--include_gjd_utc` to also write the UTC exposure midpoint, `GJD_UTC`. The summary NPZ retains both time axes. [#137](https://github.com/jpdeleon/prose2/pull/137)
+* Readers of `PeakRadius(pix)` can recover the peak-search radius from `peak_search_radius` and `peak_search_radius_unit` in each band of `band_outcomes.json`. For FWHM units, multiply by the row’s `FWHM(pix)`. The effective search radius has a one-pixel minimum. [#137](https://github.com/jpdeleon/prose2/pull/137)
 * **photometry:** warn when science PSFs outgrow the reference sky margin ([#125](https://github.com/jpdeleon/prose2/issues/125)) ([f564628](https://github.com/jpdeleon/prose2/commit/f564628e09c62bfd43d837502b3a7fbb130a33a3))
-* **run_photometry:** add --annulus_gap between apertures and sky annulus ([74bfc3d](https://github.com/jpdeleon/prose2/commit/74bfc3d107a38e112059c4f73ec20885ef9e23d2))
 * **run_photometry:** add --annulus_gap between apertures and sky annulus ([245d9a0](https://github.com/jpdeleon/prose2/commit/245d9a0938518aa7962c253f21403102995b8195))
 * **run_photometry:** size aperture/sky geometry from PSF light radii and adapt cutout size ([#112](https://github.com/jpdeleon/prose2/issues/112)) ([03be8a4](https://github.com/jpdeleon/prose2/commit/03be8a427c335e1f865baa8dd5b2f6415f68daa9))
 
