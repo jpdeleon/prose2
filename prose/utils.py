@@ -922,6 +922,7 @@ def _run_with_timeout(func, timeout):
     return result.result(timeout=timeout)
 
 
+ESA_TAP_URL = "https://gea.esac.esa.int/tap-server/tap"
 ARI_TAP_URL = "https://gaia.ari.uni-heidelberg.de/tap"
 VIZIER_TAP_URL = "https://tapvizier.u-strasbg.fr/TAPVizieR/tap"
 #: Gaia release read from the official archive and the ARI mirror (#131); ARI
@@ -947,9 +948,9 @@ _VIZIER_GAIA_COLUMNS = {
 
 
 def _query_esa(query):
-    from astroquery.gaia import Gaia
-
-    return Gaia.launch_job(query).get_results()
+    # Importing astroquery.gaia prints ESA status messages, including entire
+    # maintenance pages (#117). The public TAP endpoint needs no Gaia client.
+    return _query_tap(ESA_TAP_URL, query)
 
 
 def _query_tap(url, query):

@@ -2,8 +2,6 @@
 propagated and trimmed to each frame at run time."""
 
 import logging
-import sys
-from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -241,13 +239,13 @@ def test_catalog_is_trimmed_to_the_frame_with_pixel_positions(pipeline):
 def test_dense_cone_survives_tap_sync_limit(monkeypatch):
     catalog = Table.from_pandas(_catalog(n=2200, radius_deg=0.01))
 
-    def sync_page(query):
+    def sync_page(url, query):
+        assert url == pu.ESA_TAP_URL
         cursor = int(query.split("source_id > ")[1].split()[0])
         rows = catalog[catalog["source_id"] > cursor][:2000]
-        return SimpleNamespace(get_results=lambda: rows)
+        return rows
 
-    gaia = SimpleNamespace(launch_job=sync_page)
-    monkeypatch.setitem(sys.modules, "astroquery.gaia", SimpleNamespace(Gaia=gaia))
+    monkeypatch.setattr(pu, "_query_tap", sync_page)
     gc.gaia_cone(TARGET, 4.0, pu.gaia_query)
     cached = gc.cached_gaia_cone(TARGET, 1.0)
     assert set(cached.source_id) == set(catalog["source_id"])

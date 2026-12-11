@@ -485,7 +485,8 @@ only when both the aperture radii and sky annulus radii are automatic.
   no longer serves DR2 or DR3 (#131). VizieR is the last resort and still
   serves DR2 (J2015.5), with the catalog's native field names mapped to the
   Gaia ones. Each service has its own timeout, and every failed one is logged
-  as a warning. Every row carries its `ref_epoch`, so rows from either release
+  as a warning. The ESA lookup uses its TAP endpoint directly so archive
+  maintenance pages stay out of the photometry log. Every row carries its `ref_epoch`, so rows from either release
   are propagated from their own epoch. A cone is never assembled from pages of
   two releases: if a later page comes from another release, the whole cone is
   re-read once from that service. A DR2 answer is used for the run but not
