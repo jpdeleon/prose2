@@ -279,9 +279,8 @@ def test_bjd_and_airmass_match_the_same_exposure(reduction):
         bjd = curve["BJD_TDB"].to_numpy(float)
         assert np.isfinite(bjd).all() and np.all(np.diff(bjd) > 0), band
         expected = expected_bjd_tdb(dataset, frames)
-        order = np.argsort(expected)
-        nearest = pd.Index(expected[order]).get_indexer(bjd, method="nearest")
-        matched = order[nearest]
+        matched = pd.Index(frames.filename + ".fits").get_indexer(curve["Frame"])
+        assert (matched >= 0).all(), f"{band}: unknown science frame"
         worst = np.max(np.abs(bjd - expected[matched])) * 86400
         assert worst < BJD_ATOL_S, f"{band}: BJD_TDB off by up to {worst:.3f} s"
         assert np.unique(matched).size == len(curve), f"{band}: duplicate exposure"
