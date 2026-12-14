@@ -1063,3 +1063,5 @@ nights. Two suites exercise the whole pipeline:
 
 The release benchmark (`benchmarks/README.md`) compares two installs on real
 data and is separate from these tests.
+
+The [multi-instrument accuracy benchmark](benchmarks/accuracy/README.md) reports how v3.10 and v3.11 recover a known transit on real observing backgrounds.
