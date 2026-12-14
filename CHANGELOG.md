@@ -3,18 +3,25 @@
 ## [3.11.0](https://github.com/jpdeleon/prose2/compare/v3.10.0...v3.11.0) (2026-12-14)
 
 
+### Changed output
+
+TOI-3884 (MuSCAT3 g, 2023-06-05) has a fixed-aperture compatibility exception for exposures 0085, 0115, 0116, 0159, 0184, 0185, 0187, 0197, 0198, 0201, 0209, 0212, 0213, 0231, 0232, 0233, 0235, 0236, 0237, 0238, 0239, 0259, 0261, 0269, 0279. The largest normalized-flux change is −0.054552 on 0197. The full-night weighted depth changes by +0.000111 (paired 95% interval −0.000453 to +0.000675). [Release benchmark and limitations](benchmarks/release-3.11.0.md)
+
+Two columns that 3.10.0 wrote to every light-curve CSV are no longer written by default:
+
+* `GJD_UTC` is omitted unless you pass `--include_gjd_utc`. `BJD_TDB` remains the default time axis, and the summary NPZ keeps both. ([#137](https://github.com/jpdeleon/prose2/issues/137))
+* `PeakRadius(pix)` is removed. Use `peak_search_radius` and `peak_search_radius_unit` for each band in `band_outcomes.json`; when the unit is `fwhm`, multiply by the row's `FWHM(pix)`. The effective search radius is at least one pixel. ([#137](https://github.com/jpdeleon/prose2/issues/137))
+
+
 ### Features
 
 * **errors:** add optional scintillation term to per-star flux errors ([#118](https://github.com/jpdeleon/prose2/issues/118)) ([f103ae0](https://github.com/jpdeleon/prose2/commit/f103ae0ed855b8f42963508839b17124e4aba870))
 * **gaia:** read Gaia DR4 and propagate every row from its own epoch ([#134](https://github.com/jpdeleon/prose2/issues/134)) ([fb2ce29](https://github.com/jpdeleon/prose2/commit/fb2ce297e6943ce8c1d490dc9a103e44c608e766))
-* **photometry:** identify each light-curve exposure by FITS basename ([c36da15](https://github.com/jpdeleon/prose2/commit/c36da155c9b5b8ff0878991b5e991e287477cc59))
-* **photometry:** identify each light-curve exposure by its FITS basename ([490cb8b](https://github.com/jpdeleon/prose2/commit/490cb8bf1913b70e1d77e8dabb7682b11b0b3858))
-* **photometry:** make the UTC midpoint column opt-in ([f78a35d](https://github.com/jpdeleon/prose2/commit/f78a35db57bf0f3bcb1c7643329ddfc7a64f844f))
-* **photometry:** make UTC optional and record peak-search settings per band ([48d3d0d](https://github.com/jpdeleon/prose2/commit/48d3d0dd88c3318af74faf661f35835eba95cb11))
-* **photometry:** record the peak-search radius and unit once per band ([d4c10f5](https://github.com/jpdeleon/prose2/commit/d4c10f516ac6c57327e15ddb5a6bf7ffa9981539))
+* **photometry:** identify each light-curve CSV row by its input FITS basename in `Frame` ([#136](https://github.com/jpdeleon/prose2/issues/136)) ([490cb8b](https://github.com/jpdeleon/prose2/commit/490cb8bf1913b70e1d77e8dabb7682b11b0b3858))
+* **photometry:** make the UTC midpoint column `GJD_UTC` opt-in with `--include_gjd_utc` ([#137](https://github.com/jpdeleon/prose2/issues/137)) ([f78a35d](https://github.com/jpdeleon/prose2/commit/f78a35db57bf0f3bcb1c7643329ddfc7a64f844f))
+* **photometry:** record the peak-search radius and unit once per band in `band_outcomes.json` ([#137](https://github.com/jpdeleon/prose2/issues/137)) ([d4c10f5](https://github.com/jpdeleon/prose2/commit/d4c10f516ac6c57327e15ddb5a6bf7ffa9981539))
 * **photometry:** warn when science PSFs outgrow the reference sky margin ([#125](https://github.com/jpdeleon/prose2/issues/125)) ([f564628](https://github.com/jpdeleon/prose2/commit/f564628e09c62bfd43d837502b3a7fbb130a33a3))
-* **run_photometry:** add --annulus_gap between apertures and sky annulus ([74bfc3d](https://github.com/jpdeleon/prose2/commit/74bfc3d107a38e112059c4f73ec20885ef9e23d2))
-* **run_photometry:** add --annulus_gap between apertures and sky annulus ([245d9a0](https://github.com/jpdeleon/prose2/commit/245d9a0938518aa7962c253f21403102995b8195))
+* **run_photometry:** add --annulus_gap between apertures and sky annulus; it applies only to automatic geometry and defaults to 0.5 x r99, at least 10 px ([#104](https://github.com/jpdeleon/prose2/issues/104)) ([245d9a0](https://github.com/jpdeleon/prose2/commit/245d9a0938518aa7962c253f21403102995b8195))
 * **run_photometry:** size aperture/sky geometry from PSF light radii and adapt cutout size ([#112](https://github.com/jpdeleon/prose2/issues/112)) ([03be8a4](https://github.com/jpdeleon/prose2/commit/03be8a427c335e1f865baa8dd5b2f6415f68daa9))
 
 

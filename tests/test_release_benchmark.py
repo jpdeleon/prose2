@@ -373,3 +373,16 @@ def test_every_benchmark_target_has_a_committed_gaia_cone(tmp_path):
         instrument = dataset.name.split("_")[1]
         diagonal = FRAME_DIAGONAL_ARCMIN[instrument]
         assert any(c.covers(target, diagonal) for c in cones), dataset.name
+
+
+@pytest.mark.parametrize("baseline_has_frames", [False, True])
+def test_fixed_reports_only_discrepant_candidate_frames(baseline_has_frames):
+    old = _curve()
+    new = old.copy()
+    new["Frame"] = [f"f{i}.fits" for i in range(len(new))]
+    if baseline_has_frames:
+        old["Frame"] = new["Frame"]
+    new.loc[2, "Flux"] -= 0.003
+    (failure,) = rb.compare_fixed(old, new)
+    assert "f2.fits -0.003000" in failure
+    assert "f1.fits" not in failure
