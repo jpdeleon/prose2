@@ -1,5 +1,41 @@
 # Changelog
 
+## [3.11.0](https://github.com/jpdeleon/prose2/compare/v3.10.0...v3.11.0) (2026-12-14)
+
+
+### Changed output
+
+TOI-3884 (MuSCAT3 g, 2023-06-05) has a fixed-aperture compatibility exception for exposures 0085, 0115, 0116, 0159, 0184, 0185, 0187, 0197, 0198, 0201, 0209, 0212, 0213, 0231, 0232, 0233, 0235, 0236, 0237, 0238, 0239, 0259, 0261, 0269, 0279. The largest normalized-flux change is −0.054552 on 0197. The full-night weighted depth changes by +0.000111 (paired 95% interval −0.000453 to +0.000675). [Release benchmark and limitations](benchmarks/release-3.11.0.md)
+
+Two columns that 3.10.0 wrote to every light-curve CSV are no longer written by default:
+
+* `GJD_UTC` is omitted unless you pass `--include_gjd_utc`. `BJD_TDB` remains the default time axis, and the summary NPZ keeps both. ([#137](https://github.com/jpdeleon/prose2/issues/137))
+* `PeakRadius(pix)` is removed. Use `peak_search_radius` and `peak_search_radius_unit` for each band in `band_outcomes.json`; when the unit is `fwhm`, multiply by the row's `FWHM(pix)`. The effective search radius is at least one pixel. ([#137](https://github.com/jpdeleon/prose2/issues/137))
+
+
+### Features
+
+* **errors:** add optional scintillation term to per-star flux errors ([#118](https://github.com/jpdeleon/prose2/issues/118)) ([f103ae0](https://github.com/jpdeleon/prose2/commit/f103ae0ed855b8f42963508839b17124e4aba870))
+* **gaia:** read Gaia DR4 and propagate every row from its own epoch ([#134](https://github.com/jpdeleon/prose2/issues/134)) ([fb2ce29](https://github.com/jpdeleon/prose2/commit/fb2ce297e6943ce8c1d490dc9a103e44c608e766))
+* **photometry:** identify each light-curve CSV row by its input FITS basename in `Frame` ([#136](https://github.com/jpdeleon/prose2/issues/136)) ([490cb8b](https://github.com/jpdeleon/prose2/commit/490cb8bf1913b70e1d77e8dabb7682b11b0b3858))
+* **photometry:** make the UTC midpoint column `GJD_UTC` opt-in with `--include_gjd_utc` ([#137](https://github.com/jpdeleon/prose2/issues/137)) ([f78a35d](https://github.com/jpdeleon/prose2/commit/f78a35db57bf0f3bcb1c7643329ddfc7a64f844f))
+* **photometry:** record the peak-search radius and unit once per band in `band_outcomes.json` ([#137](https://github.com/jpdeleon/prose2/issues/137)) ([d4c10f5](https://github.com/jpdeleon/prose2/commit/d4c10f516ac6c57327e15ddb5a6bf7ffa9981539))
+* **photometry:** warn when science PSFs outgrow the reference sky margin ([#125](https://github.com/jpdeleon/prose2/issues/125)) ([f564628](https://github.com/jpdeleon/prose2/commit/f564628e09c62bfd43d837502b3a7fbb130a33a3))
+* **run_photometry:** add --annulus_gap between apertures and sky annulus; it applies only to automatic geometry and defaults to 0.5 x r99, at least 10 px ([#104](https://github.com/jpdeleon/prose2/issues/104)) ([245d9a0](https://github.com/jpdeleon/prose2/commit/245d9a0938518aa7962c253f21403102995b8195))
+* **run_photometry:** size aperture/sky geometry from PSF light radii and adapt cutout size ([#112](https://github.com/jpdeleon/prose2/issues/112)) ([03be8a4](https://github.com/jpdeleon/prose2/commit/03be8a427c335e1f865baa8dd5b2f6415f68daa9))
+
+
+### Bug Fixes
+
+* **alignment:** validate refined Twirl solutions and bound reference quad indexing ([#124](https://github.com/jpdeleon/prose2/issues/124)) ([07b5e54](https://github.com/jpdeleon/prose2/commit/07b5e5412ce657599ec8ad84f78eafef52957860))
+* **centroids:** use COM for ring-shaped stars and fix each source's method across the night ([#109](https://github.com/jpdeleon/prose2/issues/109)) ([34b767c](https://github.com/jpdeleon/prose2/commit/34b767c08fab09fe737988fa041dd3ed8432c470)), closes [#106](https://github.com/jpdeleon/prose2/issues/106)
+* **gaia:** cache one raw Gaia cone per target and propagate at run time ([#110](https://github.com/jpdeleon/prose2/issues/110)) ([1f76425](https://github.com/jpdeleon/prose2/commit/1f7642516afba91e5f14ac5e20140216cc51af7e))
+* **gaia:** query ESA TAP without importing the archive status client ([#135](https://github.com/jpdeleon/prose2/issues/135)) ([6365547](https://github.com/jpdeleon/prose2/commit/6365547c691506b23412dbefa49666a73946955f))
+* **precision:** follow ensemble transparency when clipping comparison outliers ([#108](https://github.com/jpdeleon/prose2/issues/108)) ([04e803b](https://github.com/jpdeleon/prose2/commit/04e803b215b41de02883b90b70714617acd6587e))
+* **psf:** keep elongated PSF wings, crowded-field sky rings and resized cutouts ([#113](https://github.com/jpdeleon/prose2/issues/113)) ([6a2f3fc](https://github.com/jpdeleon/prose2/commit/6a2f3fc9f9368a9f2c969cf91d142643f5c72afb))
+* **psf:** refit from scratch when the ePSF stamp size changes ([#119](https://github.com/jpdeleon/prose2/issues/119)) ([42a89fb](https://github.com/jpdeleon/prose2/commit/42a89fbe8659e5bcabbf6415ffe0f33c614e204f))
+* **target:** register other cameras' fields before borrowing their target pixel ([#133](https://github.com/jpdeleon/prose2/issues/133)) ([634f727](https://github.com/jpdeleon/prose2/commit/634f727e7442cdff8b67fc9f36f22c0fd64273b8))
+
 ## [3.10.0](https://github.com/jpdeleon/prose2/compare/v3.9.0...v3.10.0) (2026-11-26)
 
 

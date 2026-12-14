@@ -354,9 +354,19 @@ def compare_fixed(baseline: pd.DataFrame, candidate: pd.DataFrame) -> list[str]:
     dbjd = np.abs(matched["BJD_TDB_new"] - matched["BJD_TDB_old"]).max() * 86400
     if dbjd > BJD_ATOL_S:
         failures.append(f"BJD_TDB differs by up to {dbjd * 1e3:.1f} ms")
-    dflux = np.abs(matched["Flux_new"] - matched["Flux_old"]).max()
+    delta = matched["Flux_new"] - matched["Flux_old"]
+    dflux = delta.abs().max()
     if dflux > FLUX_ATOL:
-        failures.append(f"flux differs by up to {dflux:.6f}")
+        message = f"flux differs by up to {dflux:.6f}"
+        if "Frame" in candidate:
+            frame = "Frame_new" if "Frame" in baseline else "Frame"
+            changed = delta.abs() > FLUX_ATOL
+            details = ", ".join(
+                f"{name} {value:+.6f}"
+                for name, value in zip(matched.loc[changed, frame], delta[changed])
+            )
+            message += f" ({details})"
+        failures.append(message)
     return failures
 
 

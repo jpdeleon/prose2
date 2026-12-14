@@ -71,3 +71,5 @@ Outputs per run (light curves, npz, `run.log`) stay under
 `<out>/<dataset>/<baseline|candidate>/` for follow-up.
 
 The [photometric accuracy proposal](photometric_accuracy.md) describes the instrument and target panel, paired injections, and proposed depth-bias criterion.
+
+See the [3.11.0 fixed-flux compatibility decision](release-3.11.0.md) for the two reviewed datasets.
