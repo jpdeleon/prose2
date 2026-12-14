@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import sqlite3
+from typing import NamedTuple
 import numpy as np
 import pandas as pd
 from astropy.io import fits
@@ -79,8 +80,9 @@ def reference(data):
             else np.inf
         )
 
-    rank = np.argsort([score(p) for p in grid])
-    patches = grid[rank[:25]]
+    quiet = np.array([score(p) for p in grid])
+    ranked = grid[np.argsort(quiet)]
+    ranked = ranked[np.isfinite(np.sort(quiet))]
     # Match isolated guide stars independently in each local stamp.
     small = gaussian_filter(np.nan_to_num(data[::4, ::4]), 2)
     peaks = np.column_stack(np.where(small == maximum_filter(small, size=23))) * 4
@@ -93,7 +95,7 @@ def reference(data):
         and np.linalg.norm((p - mid) / mid) > 0.45
     ]
     peaks.sort(key=lambda p: small[tuple(p // 4)], reverse=True)
-    return patches, np.asarray(peaks[:20])
+    return ranked, np.asarray(peaks[:20])
 
 
 def stamp(data, y, x):
@@ -101,6 +103,7 @@ def stamp(data, y, x):
 
 
 def guide_stamp(data, p):
+    """Return a centered guide-star stamp and its measured (y, x) position."""
     y, x = p
     rough = data[y - 24 : y + 25, x - 24 : x + 25]
     if rough.shape != (49, 49) or not np.isfinite(rough).all():
@@ -114,61 +117,81 @@ def guide_stamp(data, p):
     if core.sum() <= 0:
         return None
     cy, cx = center_of_mass(core)
-    return shift(z, (26 - cy, 26 - cx), order=1, prefilter=False)
+    position = (y + sy - 24 + cy - 26, x + sx - 24 + cx - 26)
+    return shift(z, (26 - cy, 26 - cx), order=1, prefilter=False), position
 
 
-def read_sky(visit, rows):
-    backgrounds, guide_counts = [], []
-    dates = []
-    for i, path in enumerate(rows.path):
-        with fits.open(path) as hdus:
-            hdu = hdus["SCI"] if "SCI" in hdus else hdus[0]
-            gain = {"MuSCAT": 1.0, "MuSCAT2": 1.04}.get(visit.instrument, 1.0)
-            data = hdu.data.astype(np.float32) * gain
-            dates.append(
-                Time(hdu.header["DATE-OBS"], format="isot", scale="utc").jd
-                if "T" in hdu.header["DATE-OBS"]
-                else float(rows.jd_start[i]) + 2450000
-            )
-            # Estimate the integer pointing displacement from the full stellar scene.
-            thumb = data[::4, ::4]
-            med = np.nanmedian(thumb)
-            thumb = np.nan_to_num(thumb - med).clip(
-                0, np.nanpercentile(thumb, 99.7) - med
-            )
-            if i == 0:
-                reference_thumb = thumb
-                patches, stars = reference(data)
-                saturation = hdu.header.get("SATURATE", 60000) * gain
-                template = None
-            corr = fftconvolve(thumb, reference_thumb[::-1, ::-1], mode="same")
-            displacement = (
-                np.asarray(np.unravel_index(corr.argmax(), corr.shape))
-                - np.asarray(corr.shape) // 2
-            ) * 4
-            stamps = [guide_stamp(data, p + displacement) for p in stars]
-            counts = [
-                s[R < 20].sum()
-                if s is not None and s.max() < 0.75 * saturation
-                else np.nan
-                for s in stamps
-            ]
-            if i == 0:
-                valid = np.flatnonzero(np.isfinite(counts))
-                if len(valid) < 4:
-                    raise ValueError("insufficient guide stars")
-                index = valid[0]
-                template = gaussian_filter(stamps[index], 0.8).clip(min=0) * np.clip(
-                    (22 - R) / 4, 0, 1
-                )
-                template /= template.sum()
-                cy, cx = center_of_mass(template)
-                template = shift(template, (26 - cy, 26 - cx), order=1, prefilter=False)
-                template /= template.sum()
-            counts[index] = np.nan
-            guide_counts.append(counts)
-            backgrounds.append([data[y : y + SIZE, x : x + SIZE] for y, x in patches])
-    rates = np.array(guide_counts) / rows.exptime.to_numpy()[:, None]
+class Sky(NamedTuple):
+    backgrounds: np.ndarray
+    template: np.ndarray
+    throughput: np.ndarray
+    patches: np.ndarray  # lower (y, x) corner of every patch in every frame
+    guides: np.ndarray
+    guide_scatter: np.ndarray
+    jd: np.ndarray
+    displacement: np.ndarray  # integer (y, x) field motion since the first frame
+    tracking_stars: np.ndarray  # stars agreeing on the motion, 0 where it was held
+
+
+def read_frame(path, instrument):
+    gain = {"MuSCAT": 1.0, "MuSCAT2": 1.04}.get(instrument, 1.0)
+    with fits.open(path) as hdus:
+        hdu = hdus["SCI"] if "SCI" in hdus else hdus[0]
+        saturation = hdu.header.get("SATURATE", 60000) * gain
+        return hdu.data.astype(np.float32) * gain, hdu.header["DATE-OBS"], saturation
+
+
+def thumbnail(data):
+    thumb = data[::4, ::4]
+    med = np.nanmedian(thumb)
+    return np.nan_to_num(thumb - med).clip(0, np.nanpercentile(thumb, 99.7) - med)
+
+
+def coarse_shift(thumb, reference_thumb):
+    """Find the field motion to 4 pixels from the full stellar scene."""
+    corr = fftconvolve(thumb, reference_thumb[::-1, ::-1], mode="same")
+    peak = np.asarray(np.unravel_index(corr.argmax(), corr.shape))
+    return (peak - np.asarray(corr.shape) // 2) * 4
+
+
+def field_motion(motion, tolerance=3):
+    """Follow the largest group of stars that moved together in each frame.
+
+    Mismatched stars scatter over the whole search box, so a plain median of a
+    few guides can fail. Hold the last position when clouds leave under three.
+    """
+    displacement = np.zeros((len(motion), 2), int)
+    agreeing = np.zeros(len(motion), int)
+    for i, moved in enumerate(motion):
+        apart = np.linalg.norm(moved[:, None] - moved[None], axis=2)
+        near = apart < tolerance  # False for unmatched stars
+        group = near[np.argmax(near.sum(axis=1))]
+        if group.sum() >= 3:
+            displacement[i] = np.rint(np.median(moved[group], axis=0))
+            agreeing[i] = group.sum()
+        elif i:
+            displacement[i] = displacement[i - 1]
+    return displacement, agreeing
+
+
+def on_detector(corners, displacement, shape):
+    """Keep patches that stay on the detector while following the field."""
+    low = corners + displacement.min(axis=0)
+    high = corners + displacement.max(axis=0) + SIZE
+    return corners[np.all((low >= 0) & (high <= shape), axis=1)]
+
+
+def psf_template(z):
+    template = gaussian_filter(z, 0.8).clip(min=0) * np.clip((22 - R) / 4, 0, 1)
+    template /= template.sum()
+    cy, cx = center_of_mass(template)
+    template = shift(template, (26 - cy, 26 - cx), order=1, prefilter=False)
+    return template / template.sum()
+
+
+def select_guides(guide_counts, exptime):
+    """Choose steady guide stars and derive the relative throughput."""
+    rates = np.array(guide_counts) / exptime[:, None]
     rates[rates <= 0] = np.nan
     good = np.mean(np.isfinite(rates), axis=0) >= 0.8
     norm = rates[:, good] / np.nanmedian(rates[:, good], axis=0)
@@ -178,26 +201,76 @@ def read_sky(visit, rows):
     scatter = np.nanmedian(abs(norm / ensemble[:, None] - 1), axis=0)
     guides = np.argsort(scatter)[: min(5, len(scatter))]
     throughput = np.nanmedian(norm[:, guides], axis=1)
-    bg = np.asarray(backgrounds)
+    return np.flatnonzero(good)[guides], scatter[guides], throughput
+
+
+def read_sky(visit, rows):
+    """Measure the field motion, then cut sky patches that move with the field."""
+    guide_counts, centers, dates = [], [], []
+    for i, path in enumerate(rows.path):
+        data, date, limit = read_frame(path, visit.instrument)
+        dates.append(
+            Time(date, format="isot", scale="utc").jd
+            if "T" in date
+            else float(rows.jd_start[i]) + 2450000
+        )
+        thumb = thumbnail(data)
+        if i == 0:
+            reference_thumb, shape, saturation = thumb, data.shape, limit
+            ranked, stars = reference(data)
+        coarse = coarse_shift(thumb, reference_thumb)
+        found = [guide_stamp(data, p + coarse) for p in stars]
+        counts = [
+            s[0][R < 20].sum()
+            if s is not None and s[0].max() < 0.75 * saturation
+            else np.nan
+            for s in found
+        ]
+        if i == 0:
+            valid = np.flatnonzero(np.isfinite(counts))
+            if len(valid) < 4:
+                raise ValueError("insufficient guide stars")
+            index = valid[0]
+            template = psf_template(found[index][0])
+        centers.append([s[1] if s is not None else (np.nan, np.nan) for s in found])
+        counts[index] = np.nan
+        guide_counts.append(counts)
+    guides, guide_scatter, throughput = select_guides(
+        guide_counts, rows.exptime.to_numpy()
+    )
+    centers = np.array(centers)
+    displacement, tracking_stars = field_motion(centers - centers[0])
+    corners = on_detector(ranked, displacement, shape)[:25]
+    if len(corners) < 25:
+        raise ValueError("fewer than 25 patches stay on the detector")
+    patches = corners[None] + displacement[:, None]
+    backgrounds = np.empty((len(rows), 25, SIZE, SIZE), np.float32)
+    for i, path in enumerate(rows.path):
+        data = read_frame(path, visit.instrument)[0]
+        for c, (y, x) in enumerate(patches[i]):
+            backgrounds[i, c] = data[y : y + SIZE, x : x + SIZE]
     if (
-        not np.isfinite(bg).all()
+        not np.isfinite(backgrounds).all()
         or not np.isfinite(throughput).all()
         or np.any(throughput <= 0)
     ):
         raise ValueError("invalid background or throughput")
-    return (
-        bg,
+    return Sky(
+        backgrounds,
         template,
         throughput,
         patches,
-        stars[np.flatnonzero(good)[guides]],
-        scatter[guides],
+        stars[guides],
+        guide_scatter,
         np.array(dates),
+        displacement,
+        tracking_stars,
     )
 
 
 def write_scene(visit, rows, out):
-    bg, template, tr, patches, guides, scatter, jd = read_sky(visit, rows)
+    sky = read_sky(visit, rows)
+    bg, template, tr, jd = sky.backgrounds, sky.template, sky.throughput, sky.jd
     exposure = rows.exptime.to_numpy()
     if np.any(np.diff(jd) <= 0):
         raise ValueError("science times must increase")
@@ -303,9 +376,11 @@ def write_scene(visit, rows, out):
         jd=jd,
         exptime=exposure,
         throughput=tr,
-        patches=patches,
-        guides=guides,
-        guide_scatter=scatter,
+        patches=sky.patches,
+        guides=sky.guides,
+        guide_scatter=sky.guide_scatter,
+        displacement=sky.displacement,
+        tracking_stars=sky.tracking_stars,
         template=template,
         frames=rows.filename.to_numpy(str),
     )

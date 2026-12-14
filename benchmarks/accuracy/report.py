@@ -75,6 +75,9 @@ def summarize(root, blended, dest):
             exptime_max=max(z["exptime"]),
             guides=len(z["guides"]),
             guide_relative_mad=np.median(z["guide_scatter"]),
+            field_motion_px=np.linalg.norm(z["displacement"], axis=1).max(),
+            fewest_tracking_stars=z["tracking_stars"].min(),
+            untracked_exposures=(z["tracking_stars"] == 0).sum(),
         )
         blankpath = folder / "blank.npy"
         if blankpath.is_file():
@@ -123,6 +126,8 @@ def summarize(root, blended, dest):
     ].mean()
     visits["scored"] = grouped.depth_error.count()
     visits["attempted"] = grouped.size()
+    visits["release_usable"] = grouped.release_usable.sum()
+    visits["release_exposures"] = grouped.release_matched.sum()
     visits = visits.reset_index()
     visits.to_csv(dest / "visit_results.csv", index=False, float_format="%.7g")
     pd.DataFrame(automatic).to_csv(

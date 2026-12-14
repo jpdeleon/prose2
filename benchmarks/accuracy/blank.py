@@ -27,7 +27,7 @@ def measure(visit, folder, archive, cache):
         ) as h:
             data = (h["SCI"] if "SCI" in h else h[0]).data
             pos = z["xy"][i].copy()
-            for j, (y, x) in enumerate(z["patches"]):
+            for j, (y, x) in enumerate(z["patches"][i]):
                 pos[j] += [x - (j % 5) * SIZE, y - (j // 5) * SIZE]
             apertures = CircularAperture(pos, radius)
             flux = apertures.do_photometry(data)[0]

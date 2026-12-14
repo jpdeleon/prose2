@@ -7,6 +7,16 @@ from scene import endpoints
 from score import RELEASES
 
 
+def same_selection(flat, transit):
+    """Tell whether both arms used one aperture and one comparison set."""
+    if not flat or not transit:
+        return None
+    return bool(
+        np.isclose(flat["aperture_radius_px"], transit["aperture_radius_px"])
+        and set(flat["comparison_stars"]) == set(transit["comparison_stars"])
+    )
+
+
 def auto_scores(folder):
     z = np.load(folder / "truth.npz")
     n = len(z["jd"])
@@ -58,6 +68,9 @@ def auto_scores(folder):
                 abs(residual) <= errors[version, "transit"][common] / base
             )
             row["p95_abs"] = np.quantile(abs(residual), 0.95)
+        row["same_selection"] = same_selection(
+            *(settings.get((version, arm)) for arm in ("flat", "transit"))
+        )
         for arm in ("flat", "transit"):
             record = settings.get((version, arm), {})
             row[arm + "_radius"] = record.get("aperture_radius_px")

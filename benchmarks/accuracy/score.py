@@ -34,6 +34,16 @@ def depth_interval(flux, phase, times):
     return np.quantile(fits[:, 1] / fits[:, 0], [0.025, 0.975])
 
 
+def enough(good, phase):
+    """Require 90% of the exposures, four fully in event and eight outside it."""
+    g = phase[good]
+    return bool(
+        good.sum() >= 0.9 * len(good)
+        and (g > 0.99).sum() >= 4
+        and (g < 0.01).sum() >= 8
+    )
+
+
 def score_visit(folder):
     truth = np.load(folder / "truth.npz")
     phases, levels = truth["phase"], truth["level"]
@@ -69,11 +79,13 @@ def score_visit(folder):
         ):
             if col == 5 and blank is None:
                 continue
-            good = np.ones(n, bool)
-            for v in arms.values():
-                good &= np.isfinite(v[:, c, col]) & (v[:, 12, col] > 0)
+            # Count each release alone before intersecting, or its losses are hidden.
+            alone = {release: np.ones(n, bool) for release in RELEASES}
+            for (release, _), v in arms.items():
+                alone[release] &= np.isfinite(v[:, c, col]) & (v[:, 12, col] > 0)
                 if method != "exact_all":
-                    good &= np.isfinite(v[:, c, 0]) & (v[:, 12, 0] > 0)
+                    alone[release] &= np.isfinite(v[:, c, 0]) & (v[:, 12, 0] > 0)
+            good = np.logical_and.reduce(list(alone.values()))
             for release in RELEASES:
                 f, t = (arms[release, arm][good] for arm in ("flat", "transit"))
                 # All releases and arms use one comparison and common surviving exposures.
@@ -86,12 +98,10 @@ def score_visit(folder):
                     "method": method,
                     "matched": int(good.sum()),
                     "total": n,
+                    "release_matched": int(alone[release].sum()),
+                    "release_usable": enough(alone[release], phase),
                 }
-                if (
-                    good.sum() >= 0.9 * n
-                    and (g > 0.99).sum() >= 4
-                    and (g < 0.01).sum() >= 8
-                ):
+                if enough(good, phase):
                     flat, trans = (
                         f[:, c, col] / f[:, 12, col],
                         t[:, c, col] / t[:, 12, col],

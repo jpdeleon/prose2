@@ -5,6 +5,11 @@ from scene import DEPTH, endpoints, event_fraction
 from score import depth_interval
 from report import classify
 from plan import requirements
+import scene
+import score
+import auto_score
+import run
+import sys
 
 
 def test_exposure_and_transparency_step():
@@ -60,7 +65,6 @@ def test_one_visit_cannot_size_a_stratum():
 def test_written_images_share_the_sky_and_only_lose_in_event_photons(
     tmp_path, monkeypatch
 ):
-    import scene
     from astropy.io import fits
 
     n = 12
@@ -70,9 +74,8 @@ def test_written_images_share_the_sky_and_only_lose_in_event_photons(
     rows = pd.DataFrame(
         {"exptime": np.full(n, 30), "filename": list(map(str, range(n)))}
     )
-    monkeypatch.setattr(
-        scene, "read_sky", lambda *_: (sky, psf / psf.sum(), np.ones(n), [], [], [], jd)
-    )
+    measured = scene.Sky(sky, psf / psf.sum(), np.ones(n), [], [], [], jd, [], [])
+    monkeypatch.setattr(scene, "read_sky", lambda *_: measured)
     scene.write_scene(None, rows, tmp_path)
     with np.load(tmp_path / "truth.npz") as truth:
         removed = []
@@ -88,3 +91,120 @@ def test_written_images_share_the_sky_and_only_lose_in_event_photons(
             assert np.all(by_source[phase == 0] == 0)
             removed.extend(by_source[phase == 1])
         assert removed and np.sum(removed) > 0
+
+
+def moving_field(folder, shifts, shape=(900, 900)):
+    """Write frames whose stars and one faint neighbour all move together."""
+    from astropy.io import fits
+
+    rng = np.random.default_rng(1)
+    yy, xx = np.indices(shape)
+    grid = [(y, x) for y in (130, 450, 770) for x in (130, 450, 770)]
+    stars = [(y, x, 2e4 + 500 * k) for k, (y, x) in enumerate(grid) if k != 4]
+    stars.append((300, 300, 3e3))
+    paths = []
+    for i, (dy, dx) in enumerate(shifts):
+        image = rng.normal(100, 1, shape)
+        for y, x, peak in stars:
+            image += peak * np.exp(-((yy - y - dy) ** 2 + (xx - x - dx) ** 2) / 18)
+        path = folder / f"{i}.fits"
+        header = fits.Header({"DATE-OBS": f"2024-01-01T00:{i:02}:00"})
+        fits.writeto(path, image.astype(np.float32), header)
+        paths.append(path)
+    return pd.DataFrame({"path": paths, "exptime": 30.0, "jd_start": 0.0})
+
+
+def test_patches_follow_a_drifting_field(tmp_path):
+    from types import SimpleNamespace
+
+    shifts = np.array([(0, 0), (3, -2), (17, 9), (41, -30), (62, 25)])
+    rows = moving_field(tmp_path, shifts)
+    sky = scene.read_sky(SimpleNamespace(instrument="MuSCAT3"), rows)
+    np.testing.assert_array_equal(sky.displacement, shifts)
+    moved = np.broadcast_to(shifts[:, None], sky.patches.shape)
+    np.testing.assert_array_equal(sky.patches - sky.patches[0], moved)
+    assert (sky.patches >= 0).all() and (sky.patches + scene.SIZE <= 900).all()
+    # Patches chosen blank in the first frame remain blank as the field moves.
+    assert sky.backgrounds.max() < 120
+    assert sky.tracking_stars.min() >= 3
+
+
+@pytest.mark.parametrize("shape", [(60, 64), (61, 63)])
+def test_coarse_shift_has_no_offset(shape):
+    image = np.zeros(shape)
+    image[20, 30] = 1
+    np.testing.assert_array_equal(scene.coarse_shift(image, image), [0, 0])
+    moved = np.roll(image, (2, -3), axis=(0, 1))
+    np.testing.assert_array_equal(scene.coarse_shift(moved, image), [8, -12])
+
+
+def test_field_motion_ignores_mismatches_and_holds_through_clouds():
+    nan = [np.nan, np.nan]
+    motion = np.array(
+        [
+            [[0, 0]] * 7,
+            [[5, -7], [5, -8], [4, -7], [-1, -56], [-30, 30], [-13, 20], nan],
+            [[23, -3], [-8, 24], [10, -24], [0, 16], [-18, 26], nan, nan],
+            [nan] * 7,
+        ],
+        float,
+    )
+    displacement, agreeing = scene.field_motion(motion)
+    np.testing.assert_array_equal(displacement, [[0, 0], [5, -7], [5, -7], [5, -7]])
+    np.testing.assert_array_equal(agreeing, [7, 3, 0, 0])
+
+
+def test_patches_leaving_the_detector_are_rejected():
+    grid = np.array([[60, 60], [200, 200], [700, 200]])
+    kept = scene.on_detector(grid, np.array([[0, 0], [-70, 0]]), (900, 900))
+    np.testing.assert_array_equal(kept, [[200, 200], [700, 200]])
+    kept = scene.on_detector(grid, np.array([[0, 0], [130, 0]]), (900, 900))
+    np.testing.assert_array_equal(kept, [[60, 60], [200, 200]])
+
+
+def test_losses_are_attributed_to_the_release_that_had_them(tmp_path):
+    n = 32
+    phase = np.zeros((n, 25))
+    phase[10:20, 0] = 1
+    level = np.zeros(25)
+    level[0] = 60
+    jd = 2459000 + np.arange(n) / 1440
+    np.savez(tmp_path / "truth.npz", phase=phase, level=level, jd=jd)
+    for release in score.RELEASES:
+        for arm in ("flat", "transit"):
+            out = tmp_path / release / arm
+            out.mkdir(parents=True)
+            (out / "status.txt").write_text("0")
+            for i in range(n):
+                flux = np.full((25, 1), 1e4)
+                if arm == "transit":
+                    flux[0] *= 1 - DEPTH * phase[i, 0]
+                if release == "3.10.0" and arm == "flat" and i < 8:
+                    flux[0] = np.nan
+                oracle = np.column_stack((np.full((25, 2), 1e4), np.full(25, 100.0)))
+                np.savez(
+                    out / f"gp-{i:03}.npz",
+                    flux=flux,
+                    oracle=oracle,
+                    error_px=np.zeros(25),
+                )
+    rows = pd.DataFrame(score.score_visit(tmp_path))
+    rows = rows[rows.method == "production"].set_index("release")
+    assert rows.matched.tolist() == [24, 24]
+    assert rows.release_matched.to_dict() == {"3.10.0": 24, "3.11.0": 32}
+    assert rows.release_usable.to_dict() == {"3.10.0": False, "3.11.0": True}
+
+
+def test_automatic_arms_with_different_settings_are_flagged():
+    flat = {"aperture_radius_px": 10.0, "comparison_stars": [3, 1]}
+    assert auto_score.same_selection(flat, dict(flat, comparison_stars=[1, 3]))
+    assert not auto_score.same_selection(flat, dict(flat, comparison_stars=[3]))
+    assert not auto_score.same_selection(flat, dict(flat, aperture_radius_px=11.0))
+    assert auto_score.same_selection({}, flat) is None
+
+
+def test_a_stuck_reduction_is_stopped_and_recorded(tmp_path):
+    with (tmp_path / "log").open("w") as log:
+        sleep = [sys.executable, "-c", "import time; time.sleep(60)"]
+        assert run.execute(sleep, log, tmp_path, 0.5) == "timeout"
+        assert run.execute([sys.executable, "-c", "exit(3)"], log, tmp_path, 60) == 3
