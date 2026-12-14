@@ -1,26 +1,26 @@
-visit,inference,split,instrument,target,band,radius,core_peak,hours,exptime_min,exptime_max,guides,guide_relative_mad,blank_median_abs_e,blank_max_abs_e,qualification,fixed_scored_of_36,auto_scored_of_2
-MuSCAT3-230605-gp,planning,pilot,MuSCAT3,TOI-3884,gp,13,0.929372,3.16745,45,45,5,0.03427885,600.7638,4188.51,prepared,36,2
-MuSCAT3-241112-gp,planning,pilot,MuSCAT3,V1298Tau,gp,17,0.6178872,1.277105,10,10,5,0.002225929,590.3537,2655.753,prepared,24,2
-MuSCAT4-250416-gp,planning,pilot,MuSCAT4,TOI-6715,gp,12,0.9189909,4.853055,30,30,5,0.001834221,442.0992,39258,prepared,36,2
-MuSCAT3-240219-gp,planning,replication,MuSCAT3,TOI-3884,gp,12,0.9484324,3.365756,45,45,5,0.009342719,510.3854,2334.447,prepared,28,2
-MuSCAT3-231021-gp,planning,replication,MuSCAT3,V1298Tau,gp,14,0.1085358,2.443458,8,8,5,0.001506086,282.0936,1279.888,prepared,24,2
-MuSCAT4-250512-gp,planning,replication,MuSCAT4,TOI-6715,gp,9,0.8437101,4.583568,30,30,5,0.003463851,478.7614,2209.83,prepared,36,2
-MuSCAT3-240331-gp,held-out primary,panel,MuSCAT3,TOI-3884,gp,13,0.9575942,3.434641,35,35,5,0.007136527,316.2,9688.326,prepared,24,2
-MuSCAT3-241120-gp,held-out primary,panel,MuSCAT3,V1298Tau,gp,16,0.210698,2.693678,10,10,5,0.004030667,461.9372,1846.219,prepared,24,2
-MuSCAT3-261021-Na_D,descriptive only,panel,MuSCAT3,TOI1355,Na_D,15,0.3654755,3.838523,60,60,5,0.003115454,381.1368,1645.802,prepared,24,2
-MuSCAT4-231230-rp,descriptive only,panel,MuSCAT4,V1298Tau,rp,15,0.1791736,2.445488,8,8,5,0.00595594,352.5212,2444.681,prepared,24,2
-MuSCAT4-231027-Na_D,descriptive only,panel,MuSCAT4,WASP-96,Na_D,11,0.9622894,1.399833,30,30,5,0.007567108,235.1999,1106.96,prepared,36,2
-MuSCAT4-260802-g_narrow,descriptive only,panel,MuSCAT4,TOI-5012,g_narrow,11,0.8849323,2.240231,15,15,5,0.001949012,233.2644,961.4246,prepared,36,2
-MuSCAT-260124-g,descriptive only,panel,MuSCAT,V1298Tauc,g,17,0.1253253,2.198064,15,15,5,0.002302812,613.1627,3592.191,prepared,14,2
-MuSCAT2-211226-g,descriptive only,panel,MuSCAT2,V1298Tau,g,12,0.09783429,7.559136,5,5,5,0.109568,352.5615,1420.89,prepared,24,2
-MuSCAT2-200227-g,descriptive only,panel,MuSCAT2,WASP104b,g,,,,,,,,,,fewer than three matched guides,,
-Sinistro-261102-ip,descriptive only,panel,Sinistro,TOI-942 b,ip,13,0.9349172,3.075852,29.998,30.002,5,0.001462361,311.8641,41407.91,prepared,36,2
-QHY600CMOS-240628-rp,descriptive only,panel,QHY600CMOS,hip67522,rp,9,0.8279399,4.589637,14.999,15,5,0.00320781,70.68219,402.9702,prepared,36,2
-SBIGSTL6303-221107-rp,descriptive only,panel,SBIGSTL6303,V 1298 Tau,rp,17,0.1126465,4.24381,90.229,90.28,5,0.0153143,1896.122,8938.594,prepared,16,2
-MuSCAT-251118-g,descriptive only,panel,MuSCAT,TIC434398831c,g,17,0.8961478,2.789304,15,15,5,0.06534507,682.0428,3455.402,prepared,26,2
-MuSCAT3-240331-rp,descriptive only,panel,MuSCAT3,TOI-3884,rp,13,0.9480275,3.434612,30,30,5,0.005578598,331.873,2218.163,prepared,24,2
-Sinistro-231008-ip,descriptive only,panel,Sinistro,TIC 358070912.01 (TOI 3261.01),ip,10,0.8833785,2.896156,55.964,56.031,5,0.0009039234,243.272,1062.173,prepared,36,2
-SBIGSTL6303-180629-w,descriptive only,panel,SBIGSTL6303,KOI-620,w,10,0.7821631,6.793902,150.278,150.857,5,0.001922169,1012.845,978487.3,prepared,36,2
-QHY600CMOS-261006-rp,descriptive only,panel,QHY600CMOS,TOI-5423.02,rp,,,,,,,,,,fewer than three matched guides,,
-MuSCAT2-260902-g,descriptive only,supplement,MuSCAT2,Kepler-41b,g,8,0.7974683,5.947632,60,60,5,0.002658177,629.4595,5656.152,prepared,0,0
-MuSCAT2-261119-g,descriptive only,northern,MuSCAT2,TOI07464,g,11,0.9370563,5.273448,60,60,5,0.004911665,429.7526,36745.89,prepared,24,2
+visit,inference,split,instrument,target,band,radius,core_peak,hours,exptime_min,exptime_max,guides,guide_relative_mad,field_motion_px,fewest_tracking_stars,untracked_exposures,blank_median_abs_e,blank_max_abs_e,qualification,fixed_scored_of_36,auto_scored_of_2
+MuSCAT3-230605-gp,planning,pilot,MuSCAT3,TOI-3884,gp,13,0.929372,3.16745,45,45,5,0.03427885,51.62364,10,0,669.0356,5068.75,prepared,36,2
+MuSCAT3-241112-gp,planning,pilot,MuSCAT3,V1298Tau,gp,17,0.6178872,1.277105,10,10,5,0.002225929,6.403124,10,0,584.3878,2984.962,prepared,24,2
+MuSCAT4-250416-gp,planning,pilot,MuSCAT4,TOI-6715,gp,12,0.9189909,4.853055,30,30,5,0.001834221,220.538,20,0,378.1215,6195.936,prepared,36,2
+MuSCAT3-240219-gp,planning,replication,MuSCAT3,TOI-3884,gp,12,0.9484324,3.365756,45,45,5,0.009342719,6,16,0,514.9249,2672.843,prepared,32,2
+MuSCAT3-231021-gp,planning,replication,MuSCAT3,V1298Tau,gp,14,0.1085358,2.443458,8,8,5,0.001506086,3.162278,14,0,296.7188,1328.299,prepared,24,2
+MuSCAT4-250512-gp,planning,replication,MuSCAT4,TOI-6715,gp,9,0.8437101,4.583568,30,30,5,0.003463851,5,20,0,439.6421,2522.723,prepared,36,2
+MuSCAT3-240331-gp,held-out primary,panel,MuSCAT3,TOI-3884,gp,13,0.9575942,3.434641,35,35,5,0.007136527,5,15,0,308.2512,9565.249,prepared,24,2
+MuSCAT3-241120-gp,held-out primary,panel,MuSCAT3,V1298Tau,gp,16,0.210698,2.693678,10,10,5,0.004030667,4.123106,10,0,437.6256,2004.304,prepared,24,2
+MuSCAT3-261021-Na_D,descriptive only,panel,MuSCAT3,TOI1355,Na_D,15,0.3654755,3.838523,60,60,5,0.003115454,2.236068,20,0,376.4878,1672.567,prepared,24,2
+MuSCAT4-231230-rp,descriptive only,panel,MuSCAT4,V1298Tau,rp,15,0.1791736,2.445488,8,8,5,0.00595594,4.242641,15,0,363.8708,2637.174,prepared,24,2
+MuSCAT4-231027-Na_D,descriptive only,panel,MuSCAT4,WASP-96,Na_D,11,0.9622894,1.399833,30,30,5,0.007567108,2.236068,7,0,231.7986,1133.684,prepared,36,2
+MuSCAT4-260802-g_narrow,descriptive only,panel,MuSCAT4,TOI-5012,g_narrow,11,0.8849323,2.240231,15,15,5,0.001949012,3,19,0,235.9466,1047.571,prepared,36,2
+MuSCAT-260124-g,descriptive only,panel,MuSCAT,V1298Tauc,g,17,0.1253253,2.198064,15,15,5,0.002302812,2.236068,6,0,658.8722,3902.955,prepared,14,2
+MuSCAT2-211226-g,descriptive only,panel,MuSCAT2,V1298Tau,g,12,0.09783429,7.559136,5,5,5,0.109568,13.15295,3,0,333.4201,1676.421,prepared,24,2
+MuSCAT2-200227-g,descriptive only,panel,MuSCAT2,WASP104b,g,,,,,,,,,,,,,fewer than three matched guides,,
+Sinistro-261102-ip,descriptive only,panel,Sinistro,TOI-942 b,ip,13,0.9349172,3.075852,29.998,30.002,5,0.001462361,2,20,0,320.9658,42033.47,prepared,36,2
+QHY600CMOS-240628-rp,descriptive only,panel,QHY600CMOS,hip67522,rp,9,0.8279399,4.589637,14.999,15,5,0.00320781,2,20,0,71.44892,402.9702,prepared,36,2
+SBIGSTL6303-221107-rp,descriptive only,panel,SBIGSTL6303,V 1298 Tau,rp,17,0.1126465,4.24381,90.229,90.28,5,0.0153143,34.0147,4,0,1995.906,10825.74,prepared,16,0
+MuSCAT-251118-g,descriptive only,panel,MuSCAT,TIC434398831c,g,17,0.8961478,2.789304,15,15,5,0.06534507,5.385165,0,1,643.3471,3443.461,prepared,24,2
+MuSCAT3-240331-rp,descriptive only,panel,MuSCAT3,TOI-3884,rp,13,0.9480275,3.434612,30,30,5,0.005578598,3,19,0,342.3209,2064.966,prepared,24,2
+Sinistro-231008-ip,descriptive only,panel,Sinistro,TIC 358070912.01 (TOI 3261.01),ip,10,0.8833785,2.896156,55.964,56.031,5,0.0009039234,2.236068,20,0,234.7703,1095.412,prepared,36,2
+SBIGSTL6303-180629-w,descriptive only,panel,SBIGSTL6303,KOI-620,w,10,0.7821631,6.793902,150.278,150.857,5,0.001922169,235.9068,16,0,706.6023,28348.85,prepared,36,2
+QHY600CMOS-261006-rp,descriptive only,panel,QHY600CMOS,TOI-5423.02,rp,,,,,,,,,,,,,fewer than three matched guides,,
+MuSCAT2-260902-g,descriptive only,supplement,MuSCAT2,Kepler-41b,g,8,0.7974683,5.947632,60,60,5,0.002658177,4.242641,20,0,602.5016,6131.089,prepared,0,0
+MuSCAT2-261119-g,descriptive only,northern,MuSCAT2,TOI07464,g,11,0.9370563,5.273448,60,60,5,0.004911665,29.01724,0,1,422.7585,48042.49,prepared,24,2
