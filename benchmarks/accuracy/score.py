@@ -54,7 +54,7 @@ def score_visit(folder):
     for release in RELEASES:
         for name in ("flat", "transit"):
             path = folder / release / name
-            values = np.full((n, stars, 6), np.nan)
+            values = np.full((n, stars, 7), np.nan)
             if (path / "status.txt").is_file() and (
                 path / "status.txt"
             ).read_text() == "0":
@@ -64,6 +64,7 @@ def score_visit(folder):
                         values[i, :, :5] = np.column_stack(
                             (a["flux"][:, 0], a["oracle"], a["error_px"])
                         )
+                        values[i, :, 6] = a["error"][:, 0]
             if blank is not None:
                 values[:, :, 5] = values[:, :, 1] - blank
             arms[release, name] = values
@@ -117,16 +118,24 @@ def score_visit(folder):
                     )
                     base = np.mean(trans[g == 0])
                     residual = trans / base - (1 - DEPTH * g)
-                    # First-order propagated blank-pixel and Poisson errors at the known center.
-                    err = np.hypot(t[:, c, 3], abs(trans) * t[:, 12, 3]) / (
-                        t[:, 12, col] * base
-                    )
+                    # The plane and blank-subtracted controls have no matching error model.
+                    coverage = np.nan
+                    if col in (0, 1):
+                        err_col = 6 if col == 0 else 3
+                        err = np.hypot(
+                            t[:, c, err_col], abs(trans) * t[:, 12, err_col]
+                        ) / (t[:, 12, col] * base)
+                        finite = np.isfinite(err) & (err > 0)
+                        if finite.any():
+                            coverage = np.mean(abs(residual[finite]) <= err[finite])
+                    centering = t[:, c, 4]
+                    measured = centering[np.isfinite(centering)]
                     row.update(
                         med_abs=np.median(abs(residual)),
                         p95_abs=np.quantile(abs(residual), 0.95),
-                        coverage_1sigma=np.mean(abs(residual) <= err),
+                        coverage_1sigma=coverage,
                         median_sn=np.median(t[:, c, 1] / t[:, c, 3]),
-                        center_px=np.nanmedian(t[:, c, 4]),
+                        center_px=np.median(measured) if measured.size else np.nan,
                     )
                 output.append(row)
     return output

@@ -64,9 +64,7 @@ if __name__ == "__main__":
     def run(job):
         out, cmd = job
         with (out / "cli.log").open("w") as log:
-            result = execute(cmd, log, out, a.limit)
-        capture_failed = "Del raised" in (out / "cli.log").read_text()
-        status = result or int(capture_failed)
+            status = execute(cmd, log, out, a.limit)
         (out / "status.txt").write_text(str(status))
         print(out, status, flush=True)
         return status

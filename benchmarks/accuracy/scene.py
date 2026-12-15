@@ -3,6 +3,7 @@
 from pathlib import Path
 import sqlite3
 from typing import NamedTuple
+from zlib import crc32
 import numpy as np
 import pandas as pd
 from astropy.io import fits
@@ -35,6 +36,16 @@ def endpoints(flat, transit, phase):
     )[0]
     f, t = loss / levels
     return f, t - f - DEPTH, t - DEPTH
+
+
+def phase_order(visit_key, levels):
+    """Assign each phase once per S/N, independently of patch rank."""
+    rng = np.random.default_rng([140, crc32(visit_key.encode())])
+    order = np.full(len(levels), -1, dtype=int)
+    for sn in np.unique(levels[levels > 0]):
+        cells = np.flatnonzero(levels == sn)
+        order[cells] = rng.permutation(len(cells))
+    return order
 
 
 def series(visit, db, archive, cache):
@@ -315,8 +326,10 @@ def write_scene(visit, rows, out):
         :, None
     ] * [2, 1]
     phase = np.zeros((len(rows), 25))
-    for j, cell in enumerate(targets):
-        rep = j // 3
+    key = f"{visit.instrument}-{visit.date}-{visit.band}"
+    event_order = phase_order(key, levels)
+    for cell in targets:
+        rep = event_order[cell]
         start = jd[0] + (0.22 + 0.045 * rep) * (jd[-1] - jd[0])
         phase[:, cell] = event_fraction(
             jd, exposure, start, start + 0.28 * (jd[-1] - jd[0])

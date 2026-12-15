@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -5,6 +7,7 @@ from scene import DEPTH, endpoints, event_fraction
 from score import depth_interval
 from report import classify
 from plan import requirements
+from reduce import fixed_measurements, match_reference_sources
 import scene
 import score
 import auto_score
@@ -76,7 +79,8 @@ def test_written_images_share_the_sky_and_only_lose_in_event_photons(
     )
     measured = scene.Sky(sky, psf / psf.sum(), np.ones(n), [], [], [], jd, [], [])
     monkeypatch.setattr(scene, "read_sky", lambda *_: measured)
-    scene.write_scene(None, rows, tmp_path)
+    visit = SimpleNamespace(instrument="test", date=241112, band="gp")
+    scene.write_scene(visit, rows, tmp_path)
     with np.load(tmp_path / "truth.npz") as truth:
         removed = []
         for i, phase in enumerate(truth["phase"]):
@@ -91,6 +95,42 @@ def test_written_images_share_the_sky_and_only_lose_in_event_photons(
             assert np.all(by_source[phase == 0] == 0)
             removed.extend(by_source[phase == 1])
         assert removed and np.sum(removed) > 0
+
+
+def test_phase_order_shuffles_each_brightness_independently():
+    levels = np.array([20, 60, 150] * 6 + [0])
+    key = "MuSCAT3-241120-gp"
+    order = scene.phase_order(key, levels)
+
+    np.testing.assert_array_equal(scene.phase_order(key, levels), order)
+    for sn in (20, 60, 150):
+        assert sorted(order[levels == sn]) == list(range(6))
+    assert order[-1] == -1
+    assert not np.array_equal(order[levels == 20], order[levels == 60])
+    assert not np.array_equal(order, scene.phase_order("MuSCAT3-240331-gp", levels))
+
+
+def test_fixed_fluxes_use_the_reference_id_even_if_another_source_moves_closer():
+    expected = np.array([[0.0, 0.0], [100.0, 100.0]])
+    ids = match_reference_sources(expected, np.array([[0, 0], [5, 0], [110, 100]]))
+    image = SimpleNamespace(sources=SimpleNamespace(coords=np.array([[6, 0], [1, 0]])))
+    getters = {
+        "_fluxes": lambda _: np.array([[110.0], [210.0]]),
+        "_bkg": lambda _: np.array([2.0, 2.0]),
+        "_areas": lambda _: np.array([[5.0], [5.0]]),
+        "_errors": lambda _: np.array([[4.0], [8.0]]),
+    }
+
+    np.testing.assert_array_equal(ids, [0, -1])
+    flux, err, shifts = fixed_measurements(image, expected, ids, getters)
+    np.testing.assert_allclose(flux[:, 0], [100, np.nan])
+    np.testing.assert_allclose(err[:, 0], [4, np.nan])
+    np.testing.assert_allclose(shifts, [6, np.nan])
+
+    image.sources.coords[0] = [9, 0]
+    flux, err, _ = fixed_measurements(image, expected, ids, getters)
+    assert np.isnan(flux).all()
+    assert np.isnan(err).all()
 
 
 def moving_field(folder, shifts, shape=(900, 900)):
@@ -166,10 +206,12 @@ def test_losses_are_attributed_to_the_release_that_had_them(tmp_path):
     n = 32
     phase = np.zeros((n, 25))
     phase[10:20, 0] = 1
+    phase[10:20, 1] = 1
     level = np.zeros(25)
-    level[0] = 60
+    level[:2] = 60
     jd = 2459000 + np.arange(n) / 1440
     np.savez(tmp_path / "truth.npz", phase=phase, level=level, jd=jd)
+    np.save(tmp_path / "blank.npy", np.zeros((n, 25)))
     for release in score.RELEASES:
         for arm in ("flat", "transit"):
             out = tmp_path / release / arm
@@ -178,21 +220,29 @@ def test_losses_are_attributed_to_the_release_that_had_them(tmp_path):
             for i in range(n):
                 flux = np.full((25, 1), 1e4)
                 if arm == "transit":
-                    flux[0] *= 1 - DEPTH * phase[i, 0]
+                    flux[:2, 0] *= 1 - DEPTH * phase[i, :2]
+                    flux[1, 0] += 100 * (-1) ** i
                 if release == "3.10.0" and arm == "flat" and i < 8:
                     flux[0] = np.nan
                 oracle = np.column_stack((np.full((25, 2), 1e4), np.full(25, 100.0)))
+                oracle[1, :2] = flux[1, 0]
                 np.savez(
                     out / f"gp-{i:03}.npz",
                     flux=flux,
+                    error=np.ones_like(flux),
                     oracle=oracle,
                     error_px=np.zeros(25),
                 )
     rows = pd.DataFrame(score.score_visit(tmp_path))
-    rows = rows[rows.method == "production"].set_index("release")
-    assert rows.matched.tolist() == [24, 24]
-    assert rows.release_matched.to_dict() == {"3.10.0": 24, "3.11.0": 32}
-    assert rows.release_usable.to_dict() == {"3.10.0": False, "3.11.0": True}
+    lost = rows[(rows.method == "production") & (rows.cell == 0)].set_index("release")
+    assert lost.matched.tolist() == [24, 24]
+    assert lost.release_matched.to_dict() == {"3.10.0": 24, "3.11.0": 32}
+    assert lost.release_usable.to_dict() == {"3.10.0": False, "3.11.0": True}
+    complete = rows[(rows.release == "3.11.0") & (rows.cell == 1)].set_index("method")
+    assert complete.loc["production", "coverage_1sigma"] == 0
+    assert complete.loc["exact", "coverage_1sigma"] == 1
+    assert np.isnan(complete.loc["exact_plane", "coverage_1sigma"])
+    assert np.isnan(complete.loc["exact_minus_blank", "coverage_1sigma"])
 
 
 def test_automatic_arms_with_different_settings_are_flagged():

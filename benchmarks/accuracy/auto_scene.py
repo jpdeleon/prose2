@@ -10,7 +10,7 @@ from scene import SIZE
 
 def build(folder):
     truth = np.load(folder / "truth.npz")
-    cell = 1  # middle input S/N, first phase and pre-screened site
+    cell = 1  # middle input S/N at a fixed pre-screened site
     y, x = np.array(divmod(cell, 5)) * SIZE
     for i, xy in enumerate(truth["xy"]):
         name = f"gp-{i:03}.fits"
