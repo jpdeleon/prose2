@@ -28,6 +28,17 @@ Both releases reduced identical images. With the true centers their depths are i
 - **Fewer exposures were lost.** v3.11.0 alone recovered 323 scorable source pairs and v3.10.0 alone recovered 313, of 414 attempted. The scored counts are equal by construction because only exposures that survive in both releases enter the comparison.
 - The mean absolute depth error fell by 0.15 ± 0.15 points at S/N 60 and 0.06 ± 0.04 points at S/N 150, averaging visits equally. Depths differ by more than 0.1 point in 21 of 54 visit and S/N combinations, and v3.11.0 is closer to the truth in 14 of those. Population-level depth accuracy remains inconclusive.
 
+### Flat-trained comparison ensembles
+
+The archived reductions yielded 313 scored injection pairs across 22 observed skies for each release. The comparison below averages absolute depth errors within each visit and weights the visits equally. Both strategies use the same exposures in each pair.
+
+| Release | Single comparison, mean absolute depth error (pp) | Flat-trained ensemble, mean absolute depth error (pp) |
+| --- | ---: | ---: |
+| v3.10.0 | 1.488 | 1.591 |
+| v3.11.0 | 1.340 | 1.444 |
+
+The typical frozen ensemble used two comparison stars. In v3.11.0 the mean absolute paired bias was 0.057 points with the single comparison and 0.058 with the flat-trained ensemble. The frozen scores measure the transit response with the comparison coefficients held fixed. On this panel the single-comparison baseline had lower mean absolute depth error.
+
 ### Automatic selection
 
 Automatic light curves could be compared on 21 fields. The median absolute depth error is 0.53 points in v3.10.0 and 0.41 in v3.11.0, for one star per field. Large failures remain:
@@ -50,6 +61,7 @@ The first version of this benchmark read the sky patches at fixed detector pixel
 
 - [Coverage](results/coverage.csv) identifies every attempted field and its role. V1298 Tau supplied ring-shaped northern controls. TIC 434398831c and TOI07464 supplied compact northern controls for MuSCAT and MuSCAT2 respectively. These identifications use the measured profile. The table also gives the field motion, the fewest stars that agreed on it, and the scatter of the guide stars. No limit is applied to that scatter. Treat MuSCAT2 2021-12-26 (11%) and MuSCAT 2025-11-18 (6.5%) with caution, because their throughput is poorly known. TOI-6715 is below the horizon at both northern sites. The two supplemental MuSCAT2 visits were added after the panel freeze and are descriptive.
 - [Fixed measurements](results/visit_results.csv) report each release, nominal S/N, method, attempted and scored count. Depths and errors are in normalized flux. A missing result with zero scored sources denotes attrition. `release_usable` and `release_exposures` count the sources and exposures each release would have kept alone. The S/N column labels planted brightness. The median measured S/N is reported separately.
+- [Flat-trained comparisons](results/frozen_visit_results.csv) compare the frozen ensemble with the original single comparison on identical exposures. Columns beginning with `anchor_` give the single-comparison result for that matched sample. The absolute-error columns average the absolute errors of individual injections.
 - [Automatic measurements](results/automatic.csv) use the production aperture and comparison selection on one intermediate-brightness star per field. Only this star varies. Comparisons are detected-source indices within the corresponding reduction.
 - [Population decisions](results/decisions.csv) apply to the three pilot families. Other instruments, filters and the neighbor experiment have descriptive results only. The [frozen projections](pilot_plan.csv) use six paired realizations per night and a target interval half-width of 0.0005.
 
@@ -60,6 +72,8 @@ The manifest selects 32 approximately evenly spaced usable exposures per field. 
 Fixed extraction uses an aperture enclosing approximately 95% of the empirical template, bounded to 6–18 pixels, with sky annulus from radius + 6 to radius + 14 pixels. Both releases use identical inputs and one constant comparison. Each planted source is matched once to a detection on the release's reference frame. Later measurements use that source ID, and the measurement is missing whenever its centroid falls outside the matching radius. Controls use the true centers, a locally fitted planar sky, or the underlying blank aperture. Fixed scores require at least 90% common exposures, four in event and eight outside. The code fits the exposure-integrated box and intercept. In the output, `flat` is the fitted false depth, `paired` is the difference between fitted transit and flat depths minus 0.01, and `depth_error` is the fitted transit depth minus 0.01. Within-visit depth interval coverage uses an eight-block wild bootstrap. Night-level decisions require independent held-out nights. All three endpoints must meet the margin for an equivalence claim.
 
 For fixed photometry, `coverage_1sigma` propagates each release's aperture errors through the target-to-comparison ratio. The exact-center controls that use a median sky propagate their own aperture errors. The planar-sky and blank-subtracted controls leave this column empty because they lack matching error models. The median measured S/N is evaluated at the known center.
+
+The flat-trained comparison uses the same 95%-light aperture and annulus as the fixed baseline. For each target and release, the scorer runs the Broeg comparison search on the flat twin alone and limits candidates to stars planted at constant brightness. The scorer freezes the selected IDs, weights and flat-arm mean fluxes, so the transit twin uses the same comparison coefficients. An exposure with an unusable selected comparison is missing. The frozen ensemble and the single-comparison baseline are both scored on exposures valid for both strategies, both arms and both releases. The per-injection `frozen_pairs.csv` file records the ensemble and flat-arm means. This is a descriptive comparison alongside the primary single-comparison score and the end-to-end automatic reductions.
 
 Input calibration and empirical profile shape belong to the named instrument. Extraction uses simulated WCS, a common gp header, a fixed per-visit template, and offline catalog lookup. The northern g data use effective gains of 1.00 and 1.04 for MuSCAT and MuSCAT2. These assumptions limit interpretation of electron counts and uncertainty coverage. This experiment does not qualify native-camera calibration, detector linearity, changes of PSF during a night, or astronomical reference-star identity. kSIRIUS awaits instrument support under #68. The ±0.001 margin remains a proposed science requirement.
 

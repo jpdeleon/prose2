@@ -2,11 +2,16 @@
 
 from pathlib import Path
 import argparse
+import json
+import warnings
 import numpy as np
 import pandas as pd
+from prose.fluxes import auto_diff_1d
 from scene import DEPTH, endpoints
 
 RELEASES = ("3.10.0", "3.11.0")
+ANCHOR = 12
+FROZEN_METHOD = "production_flat_frozen"
 
 
 def depth_interval(flux, phase, times):
@@ -42,6 +47,102 @@ def enough(good, phase):
         and (g > 0.99).sum() >= 4
         and (g < 0.01).sum() >= 8
     )
+
+
+def frozen_curves(flat, transit, target, constants):
+    """Learn the ensemble on the flat twin and reuse its flux scale in both arms."""
+    training = flat[np.isfinite(flat[:, target])]
+    curves = np.full((2, len(flat)), np.nan)
+    if len(training) < 2 or training[:, target].mean() <= 0:
+        return curves, []
+    candidates = training[:, constants]
+    usable = np.all(np.isfinite(candidates) & (candidates > 0), axis=0)
+    ids = constants[usable]
+    if not len(ids):
+        return curves, []
+    try:
+        with warnings.catch_warnings():
+            # Trial ensembles can leave an unused star without comparisons.
+            warnings.filterwarnings("ignore", "Mean of empty slice", RuntimeWarning)
+            warnings.filterwarnings("ignore", "Degrees of freedom <= 0", RuntimeWarning)
+            _, weights, _ = auto_diff_1d(training[:, np.r_[target, ids]].T, i=0)
+    except ValueError:
+        return curves, []
+    weights = weights[1:]
+    selected = np.isfinite(weights) & (weights > 0)
+    if not selected.any():
+        return curves, []
+    ids, weights = ids[selected], weights[selected]
+    weights = weights / weights.sum()
+    means = training[:, ids].mean(axis=0)
+    coefficients = weights / means
+
+    for arm, curve in zip((flat, transit), curves):
+        comparisons = arm[:, ids]
+        denominator = comparisons @ coefficients
+        good = (
+            np.isfinite(arm[:, target])
+            & np.all(np.isfinite(comparisons) & (comparisons > 0), axis=1)
+            & np.isfinite(denominator)
+            & (denominator > 0)
+        )
+        np.divide(arm[:, target], denominator, out=curve, where=good)
+    ensemble = [
+        {"cell": int(i), "weight": float(w), "flat_mean": float(m)}
+        for i, w, m in zip(ids, weights, means)
+    ]
+    return curves, ensemble
+
+
+def score_frozen(folder, arms, target, levels, phase):
+    """Compare the frozen ensemble with the fixed anchor on identical exposures."""
+    constants = np.flatnonzero(levels == 0)
+    fitted = {}
+    anchor = {}
+    alone = {}
+    for release in RELEASES:
+        flat, transit = (arms[release, arm][:, :, 0] for arm in ("flat", "transit"))
+        fitted[release] = frozen_curves(flat, transit, target, constants)
+        anchor[release] = []
+        for arm in (flat, transit):
+            values = arm[:, ANCHOR]
+            valid = np.isfinite(values) & (values > 0)
+            anchor[release].append(
+                np.divide(
+                    arm[:, target], values, out=np.full(len(phase), np.nan), where=valid
+                )
+            )
+        alone[release] = np.all(
+            np.isfinite([*fitted[release][0], *anchor[release]]), axis=0
+        )
+
+    good = np.logical_and.reduce(list(alone.values()))
+    output = []
+    for release in RELEASES:
+        curves, ensemble = fitted[release]
+        row = dict(
+            visit=folder.name,
+            release=release,
+            cell=target,
+            sn=int(levels[target]),
+            method=FROZEN_METHOD,
+            matched=int(good.sum()),
+            total=len(phase),
+            release_matched=int(alone[release].sum()),
+            release_usable=enough(alone[release], phase),
+            comparisons=len(ensemble),
+            ensemble=json.dumps(ensemble),
+        )
+        if enough(good, phase):
+            row["flat"], row["paired"], row["depth_error"] = endpoints(
+                curves[0][good], curves[1][good], phase[good]
+            )
+            f, t = anchor[release]
+            row["anchor_flat"], row["anchor_paired"], row["anchor_depth_error"] = (
+                endpoints(f[good], t[good], phase[good])
+            )
+        output.append(row)
+    return output
 
 
 def score_visit(folder):
@@ -83,9 +184,9 @@ def score_visit(folder):
             # Count each release alone before intersecting, or its losses are hidden.
             alone = {release: np.ones(n, bool) for release in RELEASES}
             for (release, _), v in arms.items():
-                alone[release] &= np.isfinite(v[:, c, col]) & (v[:, 12, col] > 0)
+                alone[release] &= np.isfinite(v[:, c, col]) & (v[:, ANCHOR, col] > 0)
                 if method != "exact_all":
-                    alone[release] &= np.isfinite(v[:, c, 0]) & (v[:, 12, 0] > 0)
+                    alone[release] &= np.isfinite(v[:, c, 0]) & (v[:, ANCHOR, 0] > 0)
             good = np.logical_and.reduce(list(alone.values()))
             for release in RELEASES:
                 f, t = (arms[release, arm][good] for arm in ("flat", "transit"))
@@ -104,8 +205,8 @@ def score_visit(folder):
                 }
                 if enough(good, phase):
                     flat, trans = (
-                        f[:, c, col] / f[:, 12, col],
-                        t[:, c, col] / t[:, 12, col],
+                        f[:, c, col] / f[:, ANCHOR, col],
+                        t[:, c, col] / t[:, ANCHOR, col],
                     )
                     row["flat"], row["paired"], row["depth_error"] = endpoints(
                         flat, trans, g
@@ -123,8 +224,8 @@ def score_visit(folder):
                     if col in (0, 1):
                         err_col = 6 if col == 0 else 3
                         err = np.hypot(
-                            t[:, c, err_col], abs(trans) * t[:, 12, err_col]
-                        ) / (t[:, 12, col] * base)
+                            t[:, c, err_col], abs(trans) * t[:, ANCHOR, err_col]
+                        ) / (t[:, ANCHOR, col] * base)
                         finite = np.isfinite(err) & (err > 0)
                         if finite.any():
                             coverage = np.mean(abs(residual[finite]) <= err[finite])
@@ -138,6 +239,7 @@ def score_visit(folder):
                         center_px=np.median(measured) if measured.size else np.nan,
                     )
                 output.append(row)
+        output.extend(score_frozen(folder, arms, c, levels, phase))
     return output
 
 

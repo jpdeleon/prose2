@@ -243,6 +243,60 @@ def test_losses_are_attributed_to_the_release_that_had_them(tmp_path):
     assert complete.loc["exact", "coverage_1sigma"] == 1
     assert np.isnan(complete.loc["exact_plane", "coverage_1sigma"])
     assert np.isnan(complete.loc["exact_minus_blank", "coverage_1sigma"])
+    frozen = complete.loc[score.FROZEN_METHOD]
+    assert frozen.matched == 32
+    assert frozen.depth_error == pytest.approx(frozen.anchor_depth_error)
+
+
+def test_frozen_ensemble_uses_flat_only_and_preserves_its_normalization(monkeypatch):
+    flat = np.array([[100, 10, 20, 8], [110, 20, 20, 9], [112, 30, np.nan, 10]])
+    transit = np.array([[95, 20, 40, 1], [105, np.nan, 40, 1], [108, 60, 40, 1]])
+    constants = np.array([1, 2])
+
+    def select(training, i):
+        # Cell 2 is unavailable in the flat arm. Cell 3 is another injection.
+        np.testing.assert_array_equal(training, flat[:, [0, 1]].T)
+        assert i == 0
+        return None, np.array([0, 3]), None
+
+    monkeypatch.setattr(score, "auto_diff_1d", select)
+    (f, t), ensemble = score.frozen_curves(flat, transit, 0, constants)
+    np.testing.assert_allclose(f, [200, 110, 112 / 1.5])
+    np.testing.assert_allclose(t, [95, np.nan, 36])
+    assert ensemble == [{"cell": 1, "weight": 1.0, "flat_mean": 20.0}]
+
+
+def test_frozen_ensemble_without_a_flat_comparison_has_no_score():
+    flat = np.array([[100, -3], [100, np.nan], [100, 5]])
+    transit = np.array([[99, 10], [99, 10], [99, 10]])
+    curves, ensemble = score.frozen_curves(flat, transit, 0, np.array([1]))
+    assert np.isnan(curves).all()
+    assert ensemble == []
+
+
+def test_frozen_and_anchor_scores_share_the_same_exposures(tmp_path, monkeypatch):
+    levels = np.full(25, 60)
+    levels[[12, 24]] = 0
+    phase = np.zeros(32)
+    phase[9:20] = 1
+    arms = {
+        (release, arm): np.full((len(phase), len(levels), 1), 100.0)
+        for release in score.RELEASES
+        for arm in ("flat", "transit")
+    }
+    for release in score.RELEASES:
+        arms[release, "transit"][:, 0, 0] *= 1 - DEPTH * phase
+    arms["3.10.0", "transit"][0, 24, 0] = np.nan
+    arms["3.11.0", "transit"][1, 12, 0] = np.nan
+    monkeypatch.setattr(
+        score, "auto_diff_1d", lambda training, i: (None, np.array([0, 0, 1]), None)
+    )
+    rows = score.score_frozen(tmp_path, arms, 0, levels, phase)
+    for row in rows:
+        assert row["release_matched"] == 31
+        assert row["matched"] == 30
+        assert row["depth_error"] == pytest.approx(0)
+        assert row["anchor_depth_error"] == pytest.approx(0)
 
 
 def test_automatic_arms_with_different_settings_are_flagged():
