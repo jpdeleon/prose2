@@ -1063,3 +1063,8 @@ nights. Two suites exercise the whole pipeline:
 
 The release benchmark (`benchmarks/README.md`) compares two installs on real
 data and is separate from these tests.
+
+The [upstream comparison](benchmarks/upstream_comparison/README.md) runs
+upstream prose and prose2 through the same block pipeline on synthetic nights
+with a known transit, and crosses flux extraction with differential photometry
+to show which stage each difference comes from.
