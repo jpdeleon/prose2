@@ -112,11 +112,59 @@ def _interpolate_gaps(x, values, mask, method):
     return filled
 
 
+# Before estimating Broeg weights, each star's flux relative to the per-frame
+# median of all stars is capped at this many robust (MAD) sigmas.
+OUTLIER_CAP_SIGMA = 4.0
+# The per-frame median needs this many stars to be robust to one hit star.
+MIN_STARS_FOR_CAP = 3
+
+
+def _cap_ensemble_outliers(dfluxes):
+    """Normalized fluxes with each star's outliers capped, for weight estimation.
+
+    Every star is divided by the per-frame median of all stars, a reference a
+    minority of outlier-hit stars cannot move. Each ratio is capped at
+    ``OUTLIER_CAP_SIGMA`` robust sigmas around its median, then multiplied back.
+
+    The Broeg iteration builds its artificial light curve as a weighted mean,
+    so uncapped outliers of any weighted star leak into every other star's
+    light curve. With a robust scale (MAD) that shared noise makes all stars
+    look alike, and faint stars hit by frequent cosmic rays keep as much weight
+    as bright ones. With a plain std a single hit demotes a good star. Capping
+    bounds each outlier but keeps it, so a star hit in many frames still gets
+    a larger scatter. Only the weights see capped values; the differential
+    light curves use the measured fluxes.
+    """
+    if dfluxes.shape[-2] < MIN_STARS_FOR_CAP:
+        return dfluxes
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN frames
+        ensemble = np.nanmedian(dfluxes, axis=-2, keepdims=True)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ratio = dfluxes / ensemble
+        valid_ratio = np.isfinite(ensemble) & np.isfinite(ratio)
+        ratio[~valid_ratio] = np.nan
+        center, scatter = _robust_center_scatter(ratio)
+        capped = np.clip(
+            ratio,
+            center - OUTLIER_CAP_SIGMA * scatter,
+            center + OUTLIER_CAP_SIGMA * scatter,
+        )
+    # Keep the measured value wherever the cap is undefined.
+    return np.multiply(capped, ensemble, out=dfluxes.copy(), where=np.isfinite(capped))
+
+
 def weights(
     fluxes: np.ndarray, tolerance: float = 1e-3, max_iteration: int = 200, bins: int = 5
 ):
     """Returns the weights computed using Broeg 2005:
     https://ui.adsabs.harvard.edu/abs/2005AN....326..134B/abstract
+
+    The weights are estimated on a copy of the fluxes in which each star's
+    outliers against the per-frame median of all stars are capped at
+    ``OUTLIER_CAP_SIGMA`` robust sigma (skipped below ``MIN_STARS_FOR_CAP``
+    stars); see ``_cap_ensemble_outliers``. Stars that are constant or masked in
+    the uncapped fluxes get zero weight.
 
     Parameters
     ----------
@@ -135,23 +183,20 @@ def weights(
         Broeg weights
     """
 
-    # normalize
-    dfluxes = fluxes / np.expand_dims(np.nanmean(fluxes, -1), -1)
-
-    from astropy.stats import median_absolute_deviation
+    # normalize, then cap outliers for the weight estimate only
+    normalized = fluxes / np.expand_dims(np.nanmean(fluxes, -1), -1)
+    dfluxes = _cap_ensemble_outliers(normalized)
 
     def weight_function(fluxes):
-        # Use median absolute deviation for robust weight calculation against outliers
-        mad = median_absolute_deviation(fluxes, axis=-1)
-        # fallback to standard deviation if MAD is 0 (e.g. constant/noiseless flux)
-        std = np.nanstd(fluxes, axis=-1)
-        # if both std and mad are 0, it is a constant/masked star, weight should be 0 (via inf)
-        # otherwise if only mad is 0, fallback to std
-        mad = np.where((mad == 0.0) & (std != 0.0), std, mad)
-        # mad == 0 (constant/masked star) yields inf here, which is converted to a
-        # zero weight downstream; errstate only silences the divide-by-zero warning.
+        # The larger of a robust (MAD) sigma and the std of the capped fluxes:
+        # the MAD penalizes smooth variability (~1.05 x a sinusoid's amplitude,
+        # against ~0.71 x for the std), the std penalizes frequent outliers.
+        _, robust = _robust_center_scatter(fluxes)
+        scale = np.fmax(robust[..., 0], np.nanstd(fluxes, axis=-1))
+        # A zero scale (constant/masked star) yields inf here, which is converted
+        # to a zero weight below; errstate only silences the divide-by-zero warning.
         with np.errstate(divide="ignore", invalid="ignore"):
-            return 1 / mad
+            return 1 / scale
 
     i = 0
     evolution = 1e25
@@ -165,7 +210,9 @@ def weights(
     while evolution > tolerance and i < max_iteration:
         if i == 0:
             weights = weight_function(dfluxes)
-            mask = np.where(~np.isfinite(weights))
+            # Stars without scatter in the measured fluxes (constant or
+            # masked) keep a zero weight; capping must not revive them.
+            mask = np.where(~np.isfinite(weight_function(normalized)))
         else:
             # This metric is preferred from std to optimize over white noise and not red noise
             weights = weight_function(lcs)
@@ -786,9 +833,9 @@ class Fluxes:
             _description_
         """
         if isinstance(size, float):
-            assert (
-                self.time is not None
-            ), "using a float bin size requires time to be set"
+            assert self.time is not None, (
+                "using a float bin size requires time to be set"
+            )
 
         time = self.time if self.time is not None else np.arange(self.fluxes.shape[-1])
         idxs = utils.index_binning(time, size)
