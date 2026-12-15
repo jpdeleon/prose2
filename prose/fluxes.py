@@ -149,6 +149,8 @@ def _cap_ensemble_outliers(dfluxes):
             center + OUTLIER_CAP_SIGMA * scatter,
         )
     # Keep the measured value where the cap is undefined (zero/NaN reference).
+    # Frames without a finite ratio (a NaN flux, or a zero or NaN ensemble
+    # median) keep their measured value: nothing to cap them against.
     return np.where(np.isfinite(capped), capped * ensemble, dfluxes)
 
 
@@ -157,6 +159,12 @@ def weights(
 ):
     """Returns the weights computed using Broeg 2005:
     https://ui.adsabs.harvard.edu/abs/2005AN....326..134B/abstract
+
+    The weights are estimated on a copy of the fluxes in which each star's
+    outliers against the per-frame median of all stars are capped at
+    ``OUTLIER_CAP_SIGMA`` robust sigma (skipped below ``MIN_STARS_FOR_CAP``
+    stars); see ``_cap_ensemble_outliers``. Stars that are constant or masked in
+    the uncapped fluxes get zero weight.
 
     Parameters
     ----------

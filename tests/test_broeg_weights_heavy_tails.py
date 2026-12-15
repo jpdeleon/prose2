@@ -7,7 +7,7 @@ MAD ignores outliers by design. They then dominated the artificial light curve.
 
 import numpy as np
 
-from prose.fluxes import auto_diff_1d, diff, weights
+from prose.fluxes import _cap_ensemble_outliers, auto_diff_1d, diff, weights
 
 N_FRAMES = 200
 N_BRIGHT = 3
@@ -84,3 +84,36 @@ def test_weights_still_zero_for_constant_and_flat_stars():
     assert np.all(np.isfinite(w))
     lc, _ = diff(fluxes, w)
     assert np.all(np.isfinite(lc[..., [0, 1, 3], :]))
+
+
+def test_cap_clips_only_the_outlier_and_keeps_nan_frames():
+    rng = np.random.default_rng(3)
+    fluxes = 1 + 0.002 * rng.standard_normal((6, 200))
+    fluxes[2, 50] = 1.5
+    fluxes[3, 80] = np.nan
+
+    capped = _cap_ensemble_outliers(fluxes)
+
+    assert capped[2, 50] < 1.05
+    assert np.isnan(capped[3, 80])
+    untouched = np.ones_like(fluxes, dtype=bool)
+    untouched[2, 50] = untouched[3, 80] = False
+    np.testing.assert_allclose(capped[untouched], fluxes[untouched], atol=0.02)
+
+
+def test_cap_is_skipped_below_the_minimum_star_count():
+    fluxes = np.array([[1.0, 1.0, 1.5, 1.0], [1.0, 1.01, 0.99, 1.0]])
+
+    np.testing.assert_array_equal(_cap_ensemble_outliers(fluxes), fluxes)
+
+
+def test_weights_stay_finite_with_nan_frames_and_two_stars():
+    rng = np.random.default_rng(4)
+    fluxes = 1000 * (1 + 0.003 * rng.standard_normal((5, 150)))
+    fluxes[1, 10:13] = np.nan
+
+    many = np.ravel(weights(fluxes))
+    two = np.ravel(weights(fluxes[[0, 2]]))
+
+    assert np.all(np.isfinite(many)) and np.all(many > 0)
+    assert np.all(np.isfinite(two)) and np.all(two > 0)
