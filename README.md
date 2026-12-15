@@ -429,7 +429,8 @@ on a different cutout size.
 
 `run_photometry` fits a `Gaussian2D` ePSF. When a pipeline uses `Moffat2D` or
 `JAXMoffat2D` instead, the reported FWHM is the Moffat half-maximum width,
-`2 α √(2^(1/β) − 1)`, averaged over the two axes. Before this fix, upstream
+`2 α √(2^(1/β) − 1)`, averaged over the two axes using the magnitude of
+each fitted core width. Before this fix, upstream
 prose and earlier prose2 versions applied the Gaussian σ→FWHM factor to α,
 which overstated the FWHM about 2.7× at β ≈ 4 and scaled FWHM-based apertures
 by the same factor.

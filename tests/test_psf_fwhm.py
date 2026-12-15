@@ -90,3 +90,11 @@ def test_jax_moffat2d_reports_the_moffat_fwhm():
     JAXMoffat2D().run(image)
 
     assert image.epsf.fwhm == pytest.approx(moffat_fwhm(2.5, 4.0), rel=0.03)
+
+
+@pytest.mark.parametrize("sigma_x, sigma_y", [(-3.5, 2.5), (-3.5, -2.5)])
+def test_jax_moffat2d_fwhm_uses_the_magnitude_of_each_axis(sigma_x, sigma_y):
+    model = JAXMoffat2D()
+    params = {"sigma_x": sigma_x, "sigma_y": sigma_y, "beta": 4.0}
+
+    assert model.fwhm(params) == pytest.approx(moffat_fwhm(3.0, 4.0))

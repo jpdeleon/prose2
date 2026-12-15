@@ -222,7 +222,7 @@ class _MoffatFWHM:
     """FWHM for models whose ``sigma_x``/``sigma_y`` are the Moffat core width."""
 
     def fwhm(self, params: dict) -> float:
-        alpha = np.mean([params["sigma_x"], params["sigma_y"]])
+        alpha = np.mean(np.abs([params["sigma_x"], params["sigma_y"]]))
         return float(moffat_fwhm(alpha, params["beta"]))
 
 
