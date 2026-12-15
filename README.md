@@ -427,6 +427,14 @@ when it is likely to clip the stars. Each image's fitted ePSF model keeps its
 original pixel grid, so its profile can be plotted after the fitter is reused
 on a different cutout size.
 
+`run_photometry` fits a `Gaussian2D` ePSF. When a pipeline uses `Moffat2D` or
+`JAXMoffat2D` instead, the reported FWHM is the Moffat half-maximum width,
+`2 α √(2^(1/β) − 1)`, averaged over the two axes using the magnitude of
+each fitted core width. Before this fix, upstream
+prose and earlier prose2 versions applied the Gaussian σ→FWHM factor to α,
+which overstated the FWHM about 2.7× at β ≈ 4 and scaled FWHM-based apertures
+by the same factor.
+
 The whole ring must stay 2 px inside the nearest Gaia source contributing ≥10%
 of the target flux (Δmag < 2.5). When a neighbour is in the way, the pipeline
 first drops the largest apertures, then shrinks the ring to its 10 px minimum
