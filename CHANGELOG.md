@@ -1,5 +1,13 @@
 # Changelog
 
+## [3.11.1](https://github.com/jpdeleon/prose2/compare/v3.11.0...v3.11.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* **fluxes:** cap outliers before estimating Broeg comparison weights ([#143](https://github.com/jpdeleon/prose2/issues/143)) ([8114ac0](https://github.com/jpdeleon/prose2/commit/8114ac04bc50564945b47a20244289c486d5c252))
+* **psf:** report the Moffat FWHM for Moffat2D and JAXMoffat2D ([#144](https://github.com/jpdeleon/prose2/issues/144)) ([ef57be2](https://github.com/jpdeleon/prose2/commit/ef57be2cfce28f2a0a114681373f1c305b134736))
+
 ## [3.11.0](https://github.com/jpdeleon/prose2/compare/v3.10.0...v3.11.0) (2026-12-14)
 
 
