@@ -95,18 +95,36 @@ def test_defocused_frame_is_flagged_by_its_fwhm(bad_frames):
     assert defocused > 2 * np.median(fwhm)
 
 
+def _comparison_ids(night, result) -> list[int]:
+    """Every simulated comparison star, including the trail-hit one.
+
+    Fixing the ensemble keeps the trail tests about per-star clipping:
+    automatic selection may leave the trail-hit star out by itself.
+    """
+    return [source_index(result, xy) for xy in night.comparison_xy]
+
+
 def test_trail_frame_is_kept_and_cleaned_by_star_clipping(bad_frames):
     night, result = bad_frames
-    diff = result["diff"]
-    kept = kept_frames(night, diff.time)
-    assert abs(_deviation(diff, kept, TRAIL)) < 5
+    kept = kept_frames(night, result["diff"].time)
+    assert abs(_deviation(result["diff"], kept, TRAIL)) < 5
+    diff = rp.differential_photometry(
+        result["fluxes"],
+        result["target_index"],
+        cids=_comparison_ids(night, result),
+        precision=PrecisionOptions(clip_sigma=CLIP_SIGMA),
+    )
+    assert abs(_deviation(diff, kept_frames(night, diff.time), TRAIL)) < 5
 
 
 def test_trail_would_imprint_without_star_clipping(bad_frames):
-    # The injected trail matters: differencing the same fluxes without
-    # per-star clipping leaves a deep false dip in that frame.
+    # The injected trail matters: differencing the same fluxes against an
+    # ensemble that holds the trail-hit star, without per-star clipping,
+    # leaves a deep false dip in that frame.
     night, result = bad_frames
-    diff = rp.differential_photometry(result["fluxes"], result["target_index"])
+    diff = rp.differential_photometry(
+        result["fluxes"], result["target_index"], cids=_comparison_ids(night, result)
+    )
     assert _deviation(diff, kept_frames(night, diff.time), TRAIL) < -10
 
 

@@ -75,3 +75,10 @@ The [photometric accuracy proposal](photometric_accuracy.md) describes the instr
 See the [3.11.0 fixed-flux compatibility decision](release-3.11.0.md) for the two reviewed datasets.
 
 The [paired transit-injection study](accuracy/README.md) measures absolute depth recovery on real sky backgrounds across seven instruments.
+
+## Upstream comparison
+
+[`upstream_comparison/`](upstream_comparison/README.md) compares upstream
+`lgrcia/prose` with prose2 on 24 synthetic nights with known truth, outside
+`run_photometry`. Each version's flux extraction is crossed with the other's
+differential photometry.
