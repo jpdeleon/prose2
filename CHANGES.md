@@ -26,8 +26,12 @@ Compared against upstream [`lgrcia/prose`](https://github.com/lgrcia/prose) mast
 
 ### `fluxes.py`
 
-- **Broeg weights:** each star's scatter is measured with the MAD instead of
-  the std, with a fallback to std. Constant or masked stars get zero weight.
+- **Broeg weights:** the weights are estimated on capped copies of the
+  fluxes. Each star is divided by the per-frame median of all stars and capped
+  at 4 robust σ. Each star's scale is the larger of its MAD-based σ and its std.
+  Upstream uses the plain std of the uncapped fluxes. Constant or masked stars
+  get zero weight. (An earlier prose2 version used the MAD alone, which failed
+  under frequent cosmic rays; see `benchmarks/upstream_comparison`.)
 - **`diff()`:**
   - The artificial comparison light curve is built with a numerically stable
     sum over all other stars (`_sum_other`) instead of upstream's `~eye`
@@ -167,7 +171,7 @@ The light curve itself changes in five places:
 
 1. NaN-aware aperture and annulus photometry;
 2. the calibration no longer setting bad pixels to −1;
-3. MAD-based Broeg weights with corrected error propagation;
+3. outlier-capped Broeg weights with corrected error propagation;
 4. the fixed comparison-star search;
 5. robust selection of the best aperture.
 

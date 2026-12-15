@@ -120,12 +120,19 @@ values are in `results/metrics.csv`.
    `realistic`, `bad_frames` and `bad_pixels` scenarios, depth error, scatter
    and binned scatter agree within the seed-to-seed noise. Four seeds per
    scenario can't resolve differences smaller than about 0.3 ppt.
-2. **prose2 keeps the variable comparison star out.** End to end, prose2
-   gave it zero weight on all 4 seeds and its mean depth bias was +0.45 ppt.
-   Upstream weighted it at about 0.14 on 3 of the 4 seeds, which biased the
-   depth by −0.8 to −2.0 ppt (2–4σ). The cross runs show that both stages
-   contribute: either version's differential step does better on prose2's
-   extraction.
+2. **Neither version reliably keeps a variable comparison star out.** On
+   `main`, prose2 gave the 1%-variable star zero weight on all 4 seeds (mean
+   depth bias +0.45 ppt), while upstream weighted it at about 0.14 on 3 of the
+   4 seeds (bias −0.8 to −2.0 ppt, 2–4σ). Tracing the selection showed that
+   prose2's exclusion was incidental, not a property of its MAD weights.
+   - `auto_diff_1d` adds comparison stars in weight order and stops at the
+     first one that makes the target's binned scatter worse.
+   - On `main`, a noisy faint field star ranked just above the variable star.
+     Adding it made the target worse, so the search stopped before reaching the
+     variable star.
+   - With correctly ranked weights (see the Broeg weight fix below), the
+     variable star comes next and is included, as in upstream.
+   - Nothing in either version tests a comparison star for smooth variability.
 3. **prose2's error bars match the scatter; upstream's are too large.**
    With prose2's differential step, the robust scatter divided by the
    reported error is 0.83–1.05. With upstream's it is 0.66–0.86, so upstream
@@ -136,20 +143,56 @@ values are in `results/metrics.csv`.
    noise.** In `cr_storm`, prose2's differential step gives worse depths:
    1.43 ppt end to end against 0.75 for upstream, and 9.3 ppt on upstream's
    raw fluxes, with one seed off by 24 ppt.
-   - The cause is the 1/MAD Broeg weights in `fluxes.weights`. Stars hit by
-     cosmic rays have huge but rare outliers, which the MAD ignores, so all
-     stars start with nearly equal weight.
-   - Faint, outlier-hit stars then dominate the artificial comparison light
-     curve, and the iteration stays there. Upstream's 1/std weights penalize
-     those stars.
+   - The Broeg iteration builds each artificial comparison light curve as a
+     weighted mean. Uncapped outliers of any weighted star therefore leak into
+     every other star's differential light curve.
+   - A scale estimated with the MAD ignores each star's own outliers, but the
+     shared leaked noise inflates every star's MAD alike. Faint stars hit by
+     frequent cosmic rays end up weighted like bright ones.
+   - Switching back to a plain 1/std scale does not fix it either: a
+     prototype with std weights inside prose2's `autodiff` still erred by
+     8 ppt on upstream's fluxes, and one hit demotes a good star.
    - On a test night with heavier cosmic rays, prose2 picked a single
      comparison star about 10× fainter than the target.
+   - Fixed on the `fix/broeg-weights-heavy-tails` branch; see below.
 5. **Bad pixels: prose2 discards, upstream silently fills.** In `bad_pixels`,
    prose2 drops about 10 frames per night in which the target's aperture
    touches the masked column, and drops the larger apertures. Upstream turns
    the NaN pixels into −1 and measures through them. Here that costs upstream
    no accuracy, because the column covers only a sliver of each aperture.
    prose2's rejection is correct, but on this data it gives no measurable gain.
+
+### Broeg weight fix
+
+`fluxes.weights` now estimates the weights on capped copies of the fluxes:
+1. Each star is divided by the per-frame median of all stars, which a
+   minority of outlier-hit stars cannot move.
+2. That ratio is capped at 4 robust σ (`OUTLIER_CAP_SIGMA`).
+3. The usual Broeg iteration runs on the capped fluxes, with each star's
+   scale taken as the larger of its MAD-based σ and its std.
+
+Only the weights see capped values; the differential light curves still use the
+measured fluxes. A star hit in many frames keeps a larger scatter, a single hit
+no longer demotes a good star, and a constant star still gets zero weight.
+
+Results with the fix are in `results/broeg_fix/`. Upstream's own columns are
+unchanged. Rows below are prose2's differential step on prose2's fluxes (end
+to end) and on upstream's fluxes:
+
+| Scenario | Fluxes | \|depth error\| main → fix [ppt] | robust rms main → fix [ppt] | 20-min rms main → fix [ppt] |
+|---|---|---|---|---|
+| `cr_storm` | prose2 | 1.43 → **0.51** | 6.97 → **3.35** | 2.58 → **0.98** |
+| `cr_storm` | upstream | 9.29 → **0.66** | 12.4 → **3.17** | 3.08 → **0.94** |
+| `clean` | prose2 | 0.35 → 0.33 | 1.64 → 1.67 | 0.61 → 0.61 |
+| `realistic` | prose2 | 0.38 → 0.29 | 2.23 → 2.26 | 0.74 → 0.70 |
+| `bad_frames` | prose2 | 0.45 → 0.50 | 2.58 → 2.29 | 0.75 → 0.66 |
+| `bad_pixels` | prose2 | 0.54 → 0.47 | 2.87 → 2.28 | 0.81 → 0.75 |
+| `variable_comp` | prose2 | 0.45 → 0.94 | 2.39 → 2.32 | 0.83 → 0.81 |
+
+On the storm nights prose2 now beats upstream (0.51 against 0.75 ppt, and a
+binned scatter of 0.98 against 1.56 ppt). The other scenarios stay within the
+seed noise, except `variable_comp`, where prose2 now includes the variable
+star like upstream does (finding 2).
 
 ### Bugs and harness issues found along the way
 
