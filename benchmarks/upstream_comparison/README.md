@@ -77,6 +77,9 @@ Each version runs in its own `HOME`.
 - Reported per run: depth error, robust (MAD) scatter per frame, 20-minute
   binned scatter, robust scatter ÷ median reported error, frames kept, and the
   weight given to the variable comparison star.
+- The 20-minute scatter is the standard deviation of the mean residuals in
+  occupied time bins. Bins start at the first simulated exposure and keep
+  their boundaries when frames are dropped or clipped.
 
 **To reproduce:**
 
@@ -89,6 +92,9 @@ uv run python benchmarks/upstream_comparison/analyze.py ~/tmp/cmp/data ~/tmp/cmp
 To run upstream from a source checkout, set `PYTHONPATH=<upstream-src>` and
 install `setuptools<81`. Upstream's `pdm` build packages only its `.sql`
 files.
+
+Rerunning the same work directory replaces the generated outputs for each
+night. Differential photometry uses the raw fluxes from that invocation.
 
 ## Results
 
@@ -167,7 +173,8 @@ values are in `results/metrics.csv`.
 `fluxes.weights` now estimates the weights on capped copies of the fluxes:
 1. Each star is divided by the per-frame median of all stars, which a
    minority of outlier-hit stars cannot move.
-2. That ratio is capped at 4 robust σ (`OUTLIER_CAP_SIGMA`).
+2. That ratio is capped at 4 robust σ (`OUTLIER_CAP_SIGMA`). Frames without
+   a finite ratio retain their measured values in the weight estimate.
 3. The usual Broeg iteration runs on the capped fluxes, with each star's
    scale taken as the larger of its MAD-based σ and its std.
 
@@ -181,16 +188,16 @@ to end) and on upstream's fluxes:
 
 | Scenario | Fluxes | \|depth error\| main → fix [ppt] | robust rms main → fix [ppt] | 20-min rms main → fix [ppt] |
 |---|---|---|---|---|
-| `cr_storm` | prose2 | 1.43 → **0.51** | 6.97 → **3.35** | 2.58 → **0.98** |
-| `cr_storm` | upstream | 9.29 → **0.66** | 12.4 → **3.17** | 3.08 → **0.94** |
+| `cr_storm` | prose2 | 1.43 → **0.51** | 6.97 → **3.35** | 3.07 → **1.12** |
+| `cr_storm` | upstream | 9.29 → **0.66** | 12.4 → **3.17** | 4.18 → **1.29** |
 | `clean` | prose2 | 0.35 → 0.33 | 1.64 → 1.67 | 0.61 → 0.61 |
 | `realistic` | prose2 | 0.38 → 0.29 | 2.23 → 2.26 | 0.74 → 0.70 |
 | `bad_frames` | prose2 | 0.45 → 0.50 | 2.58 → 2.29 | 0.75 → 0.66 |
-| `bad_pixels` | prose2 | 0.54 → 0.47 | 2.87 → 2.28 | 0.81 → 0.75 |
+| `bad_pixels` | prose2 | 0.54 → 0.47 | 2.87 → 2.28 | 0.87 → 0.83 |
 | `variable_comp` | prose2 | 0.45 → 0.94 | 2.39 → 2.32 | 0.83 → 0.81 |
 
 On the storm nights prose2 now beats upstream (0.51 against 0.75 ppt, and a
-binned scatter of 0.98 against 1.56 ppt). The other scenarios stay within the
+binned scatter of 1.12 against 1.91 ppt). The other scenarios stay within the
 seed noise, except `variable_comp`, where prose2 now includes the variable
 star like upstream does (finding 2).
 

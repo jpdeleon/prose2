@@ -841,8 +841,9 @@ after a `postprocess_lightcurves --apply` clip), so undo that first.
 By default the comparison ensemble grows in Broeg-weight order until the
 target's binned scatter stops improving. The Broeg weights are estimated on a
 copy of the fluxes in which each star's outliers relative to the per-frame
-median of all stars are capped at 4 robust σ. Frequent cosmic-ray hits on faint
-stars then lower their weight, while one hit does not demote a good star. The
+median of all stars are capped at 4 robust σ where that ratio is defined.
+Frequent cosmic-ray hits on faint stars then lower their weight, while one hit
+does not demote a good star. The
 aperture is the one with the
 lowest target point-to-point scatter. On faint, defocused targets this can
 keep only a few stars, and it tunes both choices on the target itself, which

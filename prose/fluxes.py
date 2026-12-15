@@ -142,16 +142,16 @@ def _cap_ensemble_outliers(dfluxes):
         ensemble = np.nanmedian(dfluxes, axis=-2, keepdims=True)
         with np.errstate(divide="ignore", invalid="ignore"):
             ratio = dfluxes / ensemble
+        valid_ratio = np.isfinite(ensemble) & np.isfinite(ratio)
+        ratio[~valid_ratio] = np.nan
         center, scatter = _robust_center_scatter(ratio)
         capped = np.clip(
             ratio,
             center - OUTLIER_CAP_SIGMA * scatter,
             center + OUTLIER_CAP_SIGMA * scatter,
         )
-    # Keep the measured value where the cap is undefined (zero/NaN reference).
-    # Frames without a finite ratio (a NaN flux, or a zero or NaN ensemble
-    # median) keep their measured value: nothing to cap them against.
-    return np.where(np.isfinite(capped), capped * ensemble, dfluxes)
+    # Keep the measured value wherever the cap is undefined.
+    return np.multiply(capped, ensemble, out=dfluxes.copy(), where=np.isfinite(capped))
 
 
 def weights(

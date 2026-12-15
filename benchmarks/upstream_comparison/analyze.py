@@ -33,7 +33,7 @@ COLORS = {
     "p2_up": "#85c1e9",
     "p2_p2": "#1f4e79",
 }
-BIN = 10  # frames, 20 min at the 2-min cadence
+BIN_SECONDS = 20 * 60
 VARIABLE_STAR = 1  # truth index of the comparison made variable
 MAD_TO_SIGMA = 1.4826
 CLIP_SIGMA = 5.0
@@ -73,9 +73,18 @@ def _fit_depth(flux, box):
     return depth, depth_err, resid, keep
 
 
-def _binned_rms(resid, n):
-    k = len(resid) // n
-    return np.std(resid[: k * n].reshape(k, n).mean(1)) if k > 2 else np.nan
+def _binned_rms(resid, time, start):
+    # Round to milliseconds so float JD precision does not move an exposure
+    # at a bin boundary into the preceding bin.
+    elapsed_seconds = np.round((time - start) * 86400, decimals=3)
+    _, bins, counts = np.unique(
+        np.floor(elapsed_seconds / BIN_SECONDS),
+        return_inverse=True,
+        return_counts=True,
+    )
+    return (
+        np.std(np.bincount(bins, weights=resid) / counts) if counts.size > 2 else np.nan
+    )
 
 
 def score(night_dir: Path, result: Path) -> dict:
@@ -85,8 +94,12 @@ def score(night_dir: Path, result: Path) -> dict:
     row = {"night": night_dir.name, "scenario": meta["scenario"], "seed": meta["seed"]}
     if not status["ok"]:
         return {**row, "ok": False, "error": status["error"]}
+    if not result.is_file():
+        return {**row, "ok": False, "error": "missing differential fluxes"}
     r = np.load(result)
-    box = truth["in_transit"][r["frame_index"]]
+    frame_index = r["frame_index"]
+    box = truth["in_transit"][frame_index]
+    start_jd = truth["start_jd"]
     flux, error = _normalise(r["flux"], r["error"], box)
     try:
         depth, depth_err, resid, keep = _fit_depth(flux, box)
@@ -113,7 +126,8 @@ def score(night_dir: Path, result: Path) -> dict:
         "rms_ppt": 1e3 * np.std(resid),
         "rms_robust_ppt": 1e3 * _robust_sigma(resid),
         "n_outliers": int(np.sum(~keep)),
-        "rms_binned_ppt": 1e3 * _binned_rms(resid[keep], BIN),
+        "rms_binned_ppt": 1e3
+        * _binned_rms(resid[keep], start_jd[frame_index[keep]], start_jd[0]),
         "median_error_ppt": 1e3 * np.median(error),
         "error_ratio": _robust_sigma(resid) / np.median(error),
         "aperture_px": float(r["aperture_radius"]),

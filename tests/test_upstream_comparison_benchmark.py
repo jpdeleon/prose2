@@ -1,6 +1,7 @@
 """Unit tests for the upstream-vs-prose2 benchmark's own logic."""
 
 import importlib.util
+import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -101,5 +102,53 @@ def test_fit_depth_recovers_injected_depth_and_clips_an_outlier():
 
 
 def test_binned_rms_is_nan_with_too_few_bins():
-    assert np.isnan(analyze._binned_rms(np.zeros(20), 10))
-    assert analyze._binned_rms(np.arange(40.0), 10) > 0
+    start = 2460000.0
+    time = start + np.arange(20) * 120 / 86400
+    assert np.isnan(analyze._binned_rms(np.zeros(20), time, start))
+
+
+def test_binned_rms_preserves_bin_boundaries_across_missing_frames():
+    start = 2460000.0
+    time = start + np.array([2, 6, 20, 22, 62]) / 1440
+    residuals = np.array([1.0, 3.0, 4.0, 6.0, 8.0])
+
+    assert analyze._binned_rms(residuals, time, start) == pytest.approx(
+        np.std([2.0, 5.0, 8.0])
+    )
+
+
+@pytest.mark.parametrize("failed_stage", ["reduce", "diffphot"])
+def test_benchmark_rerun_does_not_reuse_outputs(tmp_path, failed_stage):
+    (tmp_path / "data" / "night").mkdir(parents=True)
+    engine = tmp_path / "engine"
+    engine.write_text(
+        """#!/usr/bin/env bash
+set -eu
+stage=$(basename "$1" .py)
+if [[ -f "$HOME/../fail-$stage" ]]; then
+    exit 1
+fi
+case "$stage" in
+    reduce)
+        mkdir -p "$3"
+        touch "$3/raw.npz" "$3/status.json"
+        ;;
+    diffphot)
+        touch "$4" "${4%.npz}.json"
+        ;;
+esac
+"""
+    )
+    engine.chmod(0o755)
+    command = [BENCH / "run_all.sh", tmp_path, tmp_path, engine, engine]
+
+    subprocess.run(command, check=True)
+    result = tmp_path / "runs" / "diff" / "p2_p2" / "night"
+    assert result.with_suffix(".npz").is_file()
+    assert result.with_suffix(".json").is_file()
+
+    (tmp_path / f"fail-{failed_stage}").touch()
+    subprocess.run(command, check=True)
+
+    assert not result.with_suffix(".npz").exists()
+    assert not result.with_suffix(".json").exists()

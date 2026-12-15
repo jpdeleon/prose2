@@ -30,18 +30,23 @@ run_engine() {  # engine script args...
 
 for night_dir in "$data"/*/; do
     night=$(basename "$night_dir")
-    for engine in up p2; do
-        run_engine "$engine" "$here/reduce.py" "$night_dir" "$runs/$engine/$night" \
-            >"$runs/logs/reduce_${engine}_$night.out" 2>"$runs/logs/reduce_${engine}_$night.err" || true
-    done
     for extraction in up p2; do
-        raw="$runs/$extraction/$night/raw.npz"
+        reduction="$runs/$extraction/$night"
+        raw="$reduction/raw.npz"
+        rm -f -- "$raw" "$reduction/status.json"
+        if ! run_engine "$extraction" "$here/reduce.py" "$night_dir" "$reduction" \
+            >"$runs/logs/reduce_${extraction}_$night.out" 2>"$runs/logs/reduce_${extraction}_$night.err"; then
+            rm -f -- "$raw"
+        fi
         for engine in up p2; do
-            out="$runs/diff/${extraction}_$engine"
-            mkdir -p "$out"
+            out="$runs/diff/${extraction}_$engine/$night"
+            mkdir -p "$(dirname "$out")"
+            rm -f -- "$out.npz" "$out.json"
             if [[ -f $raw ]]; then
-                run_engine "$engine" "$here/diffphot.py" "$raw" "$night_dir/truth.npz" "$out/$night.npz" \
-                    >/dev/null 2>"$runs/logs/diff_${extraction}_${engine}_$night.err" || true
+                if ! run_engine "$engine" "$here/diffphot.py" "$raw" "$night_dir/truth.npz" "$out.npz" \
+                    >/dev/null 2>"$runs/logs/diff_${extraction}_${engine}_$night.err"; then
+                    rm -f -- "$out.npz"
+                fi
             fi
         done
     done

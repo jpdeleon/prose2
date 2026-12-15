@@ -107,6 +107,13 @@ def test_cap_is_skipped_below_the_minimum_star_count():
     np.testing.assert_array_equal(_cap_ensemble_outliers(fluxes), fluxes)
 
 
+def test_cap_keeps_measured_flux_when_the_ensemble_median_is_zero():
+    fluxes = np.ones((3, 10))
+    fluxes[:, 4] = [0, 0, 7]
+
+    np.testing.assert_array_equal(_cap_ensemble_outliers(fluxes), fluxes)
+
+
 def test_weights_stay_finite_with_nan_frames_and_two_stars():
     rng = np.random.default_rng(4)
     fluxes = 1000 * (1 + 0.003 * rng.standard_normal((5, 150)))
