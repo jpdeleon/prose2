@@ -1,9 +1,8 @@
 """Tests for ``prose.scripts.calibrate_muscat`` exposure-time handling.
 
-Focused on the exposure-matched dark selection added so the master dark is not
-built from a mix of exposures (``blocks.Calibration`` rescales the master dark by
-exposure assuming a zero-bias pedestal, which is only exact for exposure-matched
-darks when no master bias is supplied).
+Focused on the exposure-matched dark selection: exposure-matched darks remove both
+the bias level and the dark current, while unmatched darks are subtracted unscaled
+and only remove the bias level.
 
 Uses minimal fake FITS files / obslog CSVs so tests are deterministic and need no
 network or real observation data.
@@ -376,7 +375,7 @@ class TestCalibrationFallback:
         self, tmp_path, monkeypatch
     ):
         """Local darks exist but at the wrong exposure; an exposure-matched
-        night should be preferred over the local rescaled-mismatch fallback."""
+        night should be preferred over the local mismatched-dark fallback."""
         obslog_root = tmp_path / "obslog"
         monkeypatch.setattr(utils, "OBSLOG_ROOT", str(obslog_root))
         data_root = tmp_path / "data" / "muscat"

@@ -912,6 +912,12 @@ Automatic annulus selection raises a descriptive error when the minimum PSF clea
 
 `Fluxes.bin()` combines independent measurement errors in quadrature along the time axis, retaining each aperture and star. Time-dependent covariates and aperture radii are binned with the measurements.
 
+### Darks that do not match the science exposure
+
+MuSCAT and MuSCAT2 darks are mostly a fixed bias level that does not grow with exposure time. Exposure-matched darks are used when available, including from nearby nights. Otherwise the master dark is subtracted unscaled, with a warning. `blocks.Calibration` scales darks by exposure only when a master bias is supplied. The log also warns when the sky is clearly negative after calibration.
+
+Saved calibrated frames record the calibration version in the `CALVER` keyword. Frames in `--calib_dir` from an older version, including all frames saved before this keyword existed, are calibrated again automatically and overwritten.
+
 ### Signed calibration pixels
 
 Calibration preserves finite negative pixel values, including valid bias/dark-subtracted noise. Invalid calibration results, such as division by a zero flat, remain NaN rather than becoming finite sentinel measurements.
