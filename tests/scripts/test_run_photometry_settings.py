@@ -273,7 +273,9 @@ def test_auto_centroid_fixes_each_source_method_from_the_reference(monkeypatch):
         epsf = type("FakeEPSF", (), {"params": {}})()
 
     chosen = np.array(["com", "quadratic", "quadratic", "com"])
-    monkeypatch.setattr(AdaptiveCentroid, "choose_methods", lambda self, im: chosen)
+    monkeypatch.setattr(
+        AdaptiveCentroid, "choose_methods", lambda self, im, *, for_vote: chosen
+    )
     photometry = rp.photometry_sequence(
         ref=FakeReference(),
         aper_radii=np.array([3.0]),
