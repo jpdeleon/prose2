@@ -293,6 +293,7 @@ CCD_TRIM_SIZE_YX = (0, 0)  # trim image edges [pix]
 MIN_STAR_AREA = 20  # min detected-source area [pix]
 MIN_STAR_SEPARATION = 10  # min separation between sources [pix]
 ALIGN_DISCARD_TOLERANCE = 0.4  # cross-filter alignments can share <50% top sources
+FRAME_LOSS_WARN_FRACTION = 0.1  # warn when more frames than this are discarded
 # Close-companion exclusion for the comparison-star pool. The auto threshold is
 # conservative: keep detection deblending at 10 px, then reject candidate comps
 # that still have a nearby detected/Gaia neighbour inside max(2 x FWHM, 3").
@@ -2097,6 +2098,20 @@ def _auto_geometry_pix(
             "supply an inspected --aper_radii/--annulus grid or use neighbour modeling"
         )
     return np.array([r_min]), rin, limit
+
+
+def _record_frame_losses(band: str, phot, n_files: int, outcome: dict | None) -> None:
+    """Record how many frames the photometry discarded; warn when it is many."""
+    discards = getattr(phot, "discards", None) or {}
+    n_lost = sum(len(frames) for frames in discards.values())
+    if outcome is not None:
+        outcome.update(frames_total=n_files, frames_discarded=n_lost)
+    if n_lost > FRAME_LOSS_WARN_FRACTION * n_files:
+        summary = ", ".join(f"{block}={len(idx)}" for block, idx in discards.items())
+        logger.warning(
+            f"[{band}] {n_lost} of {n_files} frames ({n_lost / n_files:.0%}) "
+            f"discarded during photometry: {summary}"
+        )
 
 
 def _warn_if_edge_aperture(band: str, diff) -> bool:
@@ -3919,15 +3934,10 @@ def run_band(
         )
 
     phot.run(files)
+    _record_frame_losses(band, phot, len(files), outcome)
 
     fluxes: Fluxes = phot.data[0].fluxes
     if fluxes is None:
-        discard_summary = getattr(phot, "discards", None) or {}
-        if discard_summary:
-            summary = ", ".join(
-                f"{block}={len(idxs)}" for block, idxs in discard_summary.items()
-            )
-            logger.warning(f"[{band}] all frames discarded by blocks: {summary}")
         logger.warning(
             f"[{band}] no valid frames (all discarded); skipping "
             f"(alignment/source matching likely failed)"
@@ -7457,6 +7467,8 @@ def main(argv=None) -> int:
             aperture_radius_px=None,
             peak_search_radius=None,
             peak_search_radius_unit=None,
+            frames_total=None,
+            frames_discarded=None,
             failure_reason=None,
         )
         for band in args.bands

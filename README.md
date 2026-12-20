@@ -319,6 +319,10 @@ first of these that succeeds:
    solve). A shift is rejected when only one star matches or when two
    different shifts fit equally well. It cannot correct rotation or scale.
 
+After registration, a frame is kept when at least 40% of the shorter source list
+(frame or reference) matches, and at least three distinct stars. Frames with
+five or fewer detections need only 40% of them, so two stars can be enough.
+Extra detections such as ghosts or noise do not raise the requirement.
 Frames that cannot be registered are discarded so each flux column keeps the
 same reference star.
 If an automatically selected reference contains fewer than three detections,
@@ -984,9 +988,11 @@ flag, and one entry per requested band in request order. With automatic band
 discovery, the denominator uses filters found for the target. Each entry gives
 the outcome (`usable` or `failed`), zero-based target and comparison IDs in
 that band's reference catalog, identification method, zero-based aperture
-index, median aperture radius in pixels, and failure reason. Unknown values
-are JSON null. An explicitly requested band with no matching frames counts as
-failed. A partial reduction exits with code 3 and keeps its usable products.
+index, median aperture radius in pixels, and failure reason. `frames_total` and
+`frames_discarded` count the frames given to the photometry and those it
+dropped, for example because they could not be aligned; the log warns when more
+than 10% are dropped. Unknown values are JSON null. An explicitly requested band
+with no matching frames counts as failed. A partial reduction exits with code 3 and keeps its usable products.
 
 ## Testing
 
