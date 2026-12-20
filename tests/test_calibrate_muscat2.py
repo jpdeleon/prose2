@@ -205,9 +205,8 @@ class TestCalibrateBand:
             assert data.shape == (32, 32)
             raw_path = fake_data_dir / fp.name.replace("_calibrated.fits", ".fits")
             raw = fits.getdata(raw_path)
-            exposure = fits.getheader(raw_path)["EXPTIME"]
             with np.errstate(divide="ignore", invalid="ignore"):
-                expected = (raw - master_dark * exposure) / master_flat
+                expected = (raw - master_dark) / master_flat
             expected[~np.isfinite(expected)] = np.nan
             # Invalid flat pixels stay invalid; signed finite measurements
             # must agree with the calibration equation, not a -1 sentinel.
@@ -587,7 +586,7 @@ class TestCalibrationFallback:
         self, tmp_path, monkeypatch
     ):
         """Local darks exist but at the wrong exposure; an exposure-matched
-        night should be preferred over the local rescaled-mismatch fallback."""
+        night should be preferred over the local mismatched-dark fallback."""
         obslog_root = tmp_path / "obslog"
         monkeypatch.setattr(utils, "OBSLOG_ROOT", str(obslog_root))
         data_root = tmp_path / "data" / "muscat2"

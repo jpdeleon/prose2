@@ -42,8 +42,11 @@ from prose import FITSImage, blocks, __version__ as PROSE_VERSION
 from prose.console_utils import info
 from prose.core.sequence import SequenceParallel
 from prose.scripts.calibration_fallback import (
+    CALIBRATION_VERSION,
+    CALIBRATION_VERSION_KEY,
     find_frames_in_other_nights,
     night_distance_days,
+    warn_if_sky_negative,
 )
 from prose.scripts.test_window import (
     DEFAULT_TEST_RUN_FRAMES,
@@ -78,11 +81,10 @@ def _band_from(filter_value, ccd) -> str | None:
     return CCD_BANDS.get(ccd)
 
 
-# Exposure-time matching for dark selection. ``blocks.Calibration`` rescales the
-# master dark by the science exposure (``dark_rate * exp_time``) assuming a
-# zero-bias pedestal. With no master bias supplied (the MuSCAT case), that model
-# is only exact when the darks share the science frames' exposure, so we select
-# exposure-matched darks rather than mixing exposures.
+# Exposure-time matching for dark selection. These nights have no master bias, so
+# ``blocks.Calibration`` subtracts the master dark as measured, without scaling
+# it by exposure. Exposure-matched darks remove the bias and the dark current
+# exactly; unmatched darks remove the bias but leave a small dark-current error.
 EXPOSURE_KEY = "EXPTIME"
 EXPOSURE_RTOL = 1e-3
 EXPOSURE_ATOL = 1e-2
@@ -162,6 +164,10 @@ class SaveCalibratedFITS(blocks.Block):
             header.pop(k, None)
         hdu.header = header
         hdu.header["CALSTAGE"] = "calibrated"
+        hdu.header[CALIBRATION_VERSION_KEY] = (
+            CALIBRATION_VERSION,
+            "prose calibration version",
+        )
         hdu.header["WCSMTHD"] = self.wcs_method or ("twirl" if self.wcs else "none")
         hdu.header["PRSVERS"] = PROSE_VERSION
         if self.site is not None:
@@ -413,11 +419,11 @@ def select_darks_for_exposure(
     """Return the darks whose exposure matches *science_exposure*.
 
     Falls back to all darks (with a warning) when the science exposure is unknown
-    or no dark matches it, because ``blocks.Calibration`` rescales the master dark
-    by exposure assuming a zero-bias pedestal — only exposure-matched darks are
-    guaranteed correct when no master bias is supplied. Returns ``(darks, status)``
-    where status is one of ``matched``, ``no-darks``, ``science-exposure-unknown``
-    or ``no-match``.
+    or no dark matches it. ``blocks.Calibration`` then subtracts them unscaled,
+    because the bias level they contain does not depend on exposure.
+
+    Returns ``(darks, status)`` where status is one of ``matched``, ``no-darks``,
+    ``science-exposure-unknown`` or ``no-match``.
     """
     if not darks:
         return darks, "no-darks"
@@ -460,9 +466,9 @@ def select_darks_for_exposure(
     available = sorted({e for e in exposures.values() if e is not None})
     logger.warning(
         f"[{band}] no darks match science exposure {science_exposure:g}s "
-        f"(dark exposures present: {available}s). Master dark will be "
-        "exposure-rescaled assuming a zero-bias pedestal; supply exposure-matched "
-        "darks or a master bias to avoid a scaling error."
+        f"(dark exposures present: {available}s). The master dark will be "
+        "subtracted unscaled, which removes the bias level but not any "
+        "difference in dark current."
     )
     return darks, "no-match"
 
@@ -697,7 +703,7 @@ def calibrate_band(
         KOI-3510/260804 MuSCAT2 incident that motivated this fallback (the
         needed exposure-matched darks were 8-17 days away). Pass ``0`` to
         disable cross-night borrowing entirely and keep the pre-fallback
-        behavior (skip the band, or rescale mismatched local darks with a
+        behavior (skip the band, or use mismatched local darks with a
         logged warning).
 
     Returns ``(master_dark, master_flat)`` arrays for the first exposure group,
@@ -760,6 +766,7 @@ def calibrate_band(
             mf = calib.get_master("flat")
             if master_dark is None:
                 master_dark, master_flat = md, mf
+            warn_if_sky_negative(calib, FITSImage(group_sciences[0]), band, logger)
 
             wcs, group_calibrated = _calibrate_science_group(
                 calib, group_sciences, output_dir, band, solve_wcs, wcs

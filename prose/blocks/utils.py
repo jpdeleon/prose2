@@ -275,7 +275,10 @@ class Calibration(Block):
         Parameters
         ----------
         darks : list or np.ndarray, optional
-            list of darks, by default None
+            list of darks, by default None. Without ``bias``, the bias level
+            cannot be separated from the dark current, so the master dark is
+            subtracted as measured. With ``bias``, only the dark current is
+            scaled by exposure time.
         flats : list or np.ndarray, optional
             list of flats, by default None
         bias : list or np.ndarray, optional
@@ -313,7 +316,9 @@ class Calibration(Block):
 
             return value
 
-        self.master_bias = self._produce_master(check_input(bias), "bias")
+        bias = check_input(bias)
+        self._scale_dark = len(bias) > 0
+        self.master_bias = self._produce_master(bias, "bias")
         self.master_dark = self._produce_master(check_input(darks), "dark")
         self.master_flat = self._produce_master(check_input(flats), "flat")
 
@@ -334,6 +339,14 @@ class Calibration(Block):
 
         self.calibration = self._calibration_shared if shared else self._calibration
         self._parallel_friendly = shared
+
+    def _dark_scale(self, exposure):
+        """Factor applied to the master dark for a given exposure time.
+
+        Dark frames hold a fixed bias level that does not grow with exposure.
+        Scaling is only valid once a master bias has removed it.
+        """
+        return exposure if self._scale_dark else 1.0
 
     def _produce_master(self, images, image_type):
         if images is not None:
@@ -388,13 +401,15 @@ class Calibration(Block):
                 if image_type == "bias":
                     _master.append(image_data)
                 elif image_type == "dark":
-                    _dark = (image_data - self.master_bias) / image_exposure
+                    _dark = (image_data - self.master_bias) / self._dark_scale(
+                        image_exposure
+                    )
                     _master.append(_dark)
                 elif image_type == "flat":
                     _flat = (
                         image_data
                         - self.master_bias
-                        - self.master_dark * image_exposure
+                        - self.master_dark * self._dark_scale(image_exposure)
                     )
                     _flat /= np.mean(_flat)
                     _master.append(_flat)
@@ -429,12 +444,13 @@ class Calibration(Block):
             shape=self.shapes["flat"],
         )
         with np.errstate(divide="ignore", invalid="ignore"):
-            return (image - (dark * exp_time + bias)) / flat
+            return (image - (dark * self._dark_scale(exp_time) + bias)) / flat
 
     def _calibration(self, image, exp_time):
         with np.errstate(divide="ignore", invalid="ignore"):
             return (
-                image - (self.master_dark * exp_time + self.master_bias)
+                image
+                - (self.master_dark * self._dark_scale(exp_time) + self.master_bias)
             ) / self.master_flat
 
     def run(self, image):

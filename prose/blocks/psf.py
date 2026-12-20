@@ -101,6 +101,12 @@ def moffat_fwhm(alpha, beta):
     return 2 * alpha * np.sqrt(np.power(2.0, 1.0 / beta) - 1)
 
 
+def _background_bounds(data):
+    """Fit bounds of the PSF background; negative only for a negative sky."""
+    lower = np.min(data) if np.median(data) < 0 else 0
+    return lower, np.mean(data)
+
+
 class MedianEPSF(Block):
     def __init__(self, max_sources=1, normalize=True, name=None):
         """Stack cutouts into :code:`Image.epsf`: a median effective PSF
@@ -392,7 +398,7 @@ class Gaussian2D(_PSFModelBase):
             (0.5, w),
             (0.5, w),
             (-np.pi, np.pi),
-            (0, np.mean(data)),
+            _background_bounds(data),
         ]
 
         opt = minimize(nll, p0, bounds=bounds).x
@@ -513,7 +519,7 @@ class Moffat2D(_MoffatFWHM, _PSFModelBase):
             (0.5, w),
             (0.5, w),
             (-np.pi, np.pi),
-            (0, np.mean(data)),
+            _background_bounds(data),
             (1, 8),
         ]
 

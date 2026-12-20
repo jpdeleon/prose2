@@ -130,6 +130,7 @@ from prose.target_epoch import (
     propagate_linear,
     select_gaia_target,
 )
+from prose.scripts.calibration_fallback import count_outdated_calibrated_frames
 from prose.utils import (
     LCO_SITES,
     PIXSCALES,
@@ -7788,6 +7789,17 @@ def _reduce(args, records, t0, explicit_bands):
                 logger.info(
                     f"{calib_label}: found {len(calibrated_files)} calibrated frames "
                     f"but {raw_count} raw frames; re-calibrating"
+                )
+                need_calib = True
+
+        if not need_calib:
+            outdated = count_outdated_calibrated_frames(
+                calib_dir, [f for b in active_bands for f in sciences[b]]
+            )
+            if outdated:
+                logger.warning(
+                    f"{calib_label}: {outdated} calibrated frames were made by an "
+                    "older calibration version; re-calibrating"
                 )
                 need_calib = True
 
