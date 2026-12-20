@@ -371,6 +371,17 @@ removing frames where any aperture is NaN or lies more than 4 MAD-based sigma
 from its median, on either side. If no aperture leaves a finite score, the
 selection raises instead of returning the first aperture.
 
+Scatter alone does not show steps or slow drifts. When the focus changes, a
+small aperture can lose light that larger ones keep, which leaves a false step
+in a quiet light curve. The chosen aperture is therefore compared with the
+largest one in 10-minute bins (or five exposures, if longer). Transits and
+stellar variability are the same in both and cancel. Every aperture is compared
+with the same comparison stars, those of the first choice, and a replacement
+keeps them. If the RMS drift exceeds half the point-to-point scatter, each
+aperture is scored by its scatter and twice its drift, added in quadrature. The
+smallest aperture within 5% of the best score is used instead, with at most 25%
+more scatter. The log warns when this happens. `--comp_criterion check` skips this step.
+
 `--sig_flux` clips outliers on the **raw target flux time series**: a
 polynomial of degree `--flux_poly_deg` (default 2) is fitted to flux versus
 time and frames whose residual deviates by more than `--sig_flux` standard
@@ -861,7 +872,8 @@ median of all stars are capped at 4 robust σ where that ratio is defined.
 Frequent cosmic-ray hits on faint stars then lower their weight, while one hit
 does not demote a good star. The
 aperture is the one with the
-lowest target point-to-point scatter. On faint, defocused targets this can
+lowest target point-to-point scatter, unless its flux drifts relative to larger
+apertures. On faint, defocused targets this can
 keep only a few stars, and it tunes both choices on the target itself, which
 biases the reported scatter low and can absorb part of a shallow transit
 (muscat-team/muscatdb#445). The options below change this. All are off by

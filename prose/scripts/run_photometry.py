@@ -96,6 +96,7 @@ from prose.core.image import banzai_wcs_solved
 from prose.core.source import PointSource, Sources
 from prose.core.sequence import SequenceParallel
 from prose.scripts import calibrate_muscat, calibrate_muscat2
+from prose.fluxes import drift_stable_aperture
 from prose.precision import CRITERIA as PRECISION_CRITERIA
 from prose.precision import DEFAULT_CLIP_WINDOW, DEFAULT_MIN_FLUX_FRACTION
 from prose.precision import ENSEMBLES as PRECISION_ENSEMBLES
@@ -4392,14 +4393,18 @@ def differential_photometry(
     else:
         diff = _precision_autodiff(fluxes, target_index, precision)
         _log_auto_comparisons(diff, keep, target_index)
+    values, excluded = fluxes.fluxes, None
     if clip_mask.any():
+        values, excluded = _restore_clipped(diff, fluxes, measured, clip_mask)
         diff = _difference_without_clipped(
             diff,
-            fluxes,
-            measured,
-            clip_mask,
+            values,
+            fluxes.errors,
+            excluded,
             refit_aperture=precision.criterion != "check",
         )
+    if precision.criterion != "check":
+        _avoid_drifting_aperture(diff, values, fluxes.errors, excluded)
     if "_scintillation_sigma" in getattr(diff, "data", {}):
         diff.metadata["scintillation_sigma"] = float(
             np.median(diff.data.pop("_scintillation_sigma"))
@@ -4414,30 +4419,75 @@ def differential_photometry(
     return diff
 
 
-def _difference_without_clipped(
+def _avoid_drifting_aperture(
     diff: Fluxes,
-    selected: Fluxes,
-    measured: Fluxes,
-    clipped: np.ndarray,
-    refit_aperture: bool,
-) -> Fluxes:
-    """Re-difference with each clipped comparison sample left out of its frame.
+    fluxes: np.ndarray,
+    errors: np.ndarray | None,
+    excluded: np.ndarray | None = None,
+) -> None:
+    """Replace an aperture whose flux drifts as the focus changes (#153).
+
+    ``fluxes``, ``errors`` and ``excluded`` are what ``diff`` was made from.
+    Each aperture can have its own comparison ensemble, and a change of
+    ensemble looks like a drift. Every aperture is therefore compared with the
+    ensemble of the chosen one, and a replacement keeps that ensemble.
+    """
+    if getattr(diff, "weights", None) is None:
+        return
+    chosen = int(diff.aperture)
+    weights = np.repeat(diff.weights[[chosen]], len(diff.weights), axis=0)
+    common, common_errors = ensemble_diff(fluxes, weights, errors, excluded)
+    stable = drift_stable_aperture(common[:, diff.target], diff.time, chosen)
+    if stable == chosen:
+        return
+    diff.fluxes[stable] = common[stable]
+    diff.weights[stable] = weights[stable]
+    if common_errors is not None:
+        diff.errors[stable] = common_errors[stable]
+    diff.aperture = stable
+    radii = getattr(diff, "apertures", None)
+    label = f"aperture index {stable} instead of {chosen}"
+    if radii is not None:
+        old, new = (float(np.nanmedian(radii[..., i])) for i in (chosen, stable))
+        label += f" (radius {new:.1f} instead of {old:.1f})"
+    logger.warning(
+        "the lowest-scatter aperture's flux drifts relative to larger apertures, "
+        f"as when a focus change moves light outside it; using {label}"
+    )
+
+
+def _restore_clipped(
+    diff: Fluxes, selected: Fluxes, measured: Fluxes, clipped: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fluxes with measured values back in clipped samples, and their mask.
 
     ``selected`` holds the fluxes the ensemble and aperture were chosen on
     (clipped samples filled in, frames cut, unused stars masked);
-    ``measured`` is the same night before clipping and frame cuts. Clipped
-    samples of weighted comparisons get their measured values back and zero
-    weight in their own frame (#107). Under the ``target`` criterion the
-    aperture is re-chosen on the final light curves.
+    ``measured`` is the same night before clipping and frame cuts. Only
+    weighted comparisons are restored.
     """
     frames = np.isin(measured.time, selected.time)
     weighted = np.any(np.asarray(diff.weights) > 0, axis=0)
     excluded = clipped[:, frames] & weighted[:, None]
     values = np.where(excluded[None], measured.fluxes[..., frames], selected.fluxes)
+    return values, excluded
+
+
+def _difference_without_clipped(
+    diff: Fluxes,
+    values: np.ndarray,
+    errors: np.ndarray | None,
+    excluded: np.ndarray,
+    refit_aperture: bool,
+) -> Fluxes:
+    """Re-difference with each clipped comparison sample left out of its frame.
+
+    ``values`` and ``excluded`` come from :func:`_restore_clipped`. Clipped
+    samples get zero weight in their own frame (#107). Under the ``target``
+    criterion the aperture is re-chosen on the final light curves.
+    """
     out = diff.copy()
-    out.fluxes, out.errors = ensemble_diff(
-        values, diff.weights, selected.errors, excluded
-    )
+    out.fluxes, out.errors = ensemble_diff(values, diff.weights, errors, excluded)
     if refit_aperture:
         out.aperture = out.best_aperture_index()
     return out
