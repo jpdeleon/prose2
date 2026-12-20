@@ -557,6 +557,19 @@ def test_aper_radii_pix_fwhm_unit_scales_by_reference_fwhm():
     assert (rin, rout) == (12.0, 20.0)
 
 
+@pytest.mark.parametrize("n_lost, warns", [(0, False), (5, False), (30, True)])
+def test_frame_losses_are_recorded_and_large_ones_warned(caplog, n_lost, warns):
+    phot = rp.SimpleNamespace(
+        discards={"AlignReferenceSources": [str(i) for i in range(n_lost)]}
+    )
+    outcome = {}
+    with caplog.at_level("WARNING"):
+        rp._record_frame_losses("rp", phot, 100, outcome)
+    assert outcome == dict(frames_total=100, frames_discarded=n_lost)
+    assert ("30 of 100 frames (30%)" in caplog.text) is warns
+    assert ("AlignReferenceSources=30" in caplog.text) is warns
+
+
 def test_aperture_geometry_title_formats_pixel_grid():
     title = rp.aperture_geometry_title(np.array([2.0, 4.0, 6.0, 8.0, 10.0]), 20.0, 40.0)
     assert title == "apertures: r=(2, 10) dr=2; annuli=(20, 40) pix"
@@ -2005,6 +2018,8 @@ def test_run_band_remaps_target_index_from_reference_band(tmp_path, monkeypatch,
         aperture_radius_px=3.0,
         peak_search_radius=5.0,
         peak_search_radius_unit="fwhm" if scale else "pix",
+        frames_total=1,
+        frames_discarded=0,
     )
     assert result is not None
     assert captured["sequence_target_index"] == 1

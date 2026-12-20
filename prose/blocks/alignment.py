@@ -2,15 +2,35 @@ import logging
 
 import numpy as np
 from astropy.wcs.utils import fit_wcs_from_points
+from scipy.spatial import cKDTree
 from skimage.transform import warp
-from twirl.match import count_cross_match
 
-from prose.blocks.geometry import ComputeTransformTwirl
+from prose.blocks.geometry import ComputeTransformTwirl, _matched_pairs
 from prose.core import Block, Image
 
 __all__ = ["TransformData", "AlignReferenceSources", "AlignReferenceWCS"]
 
 logger = logging.getLogger(__name__)
+
+# A translation fitted to two stars matches both by construction, so a third
+# star is the first independent evidence that the alignment is right.
+MIN_ALIGNED_STARS = 3
+
+
+def _required_matches(n_detected: int, n_reference: int, tolerance: float) -> float:
+    """Distinct reference stars that must match for a frame to be kept.
+
+    The requirement is ``tolerance`` times the shorter list, because spurious
+    detections cannot have a counterpart in the reference. It is at least
+    ``MIN_ALIGNED_STARS``, except in frames with so few detections that
+    ``tolerance * n_detected`` is already lower.
+    """
+    shared = min(n_detected, n_reference)
+    return min(
+        tolerance * n_detected,
+        n_reference,
+        max(MIN_ALIGNED_STARS, tolerance * shared),
+    )
 
 
 # TODO test inverse
@@ -88,7 +108,9 @@ class AlignReferenceSources(Block):
         verbose : bool, optional
             _description_, by default False
         discard_tolerance: float, optional
-            fraction of sources that needs to be matched before discarding image
+            fraction of sources that must match to keep the image, relative to
+            the shorter of the image and reference source lists. At least three
+            distinct stars must match, unless the image has very few detections.
         match_tolerance: float, optional
             maximum distance between matched sources in pixels, default 5
         """
@@ -135,16 +157,17 @@ class AlignReferenceSources(Block):
 
             # check if alignment potentially failed
             if self.discard_tolerance is not None:
-                matches = count_cross_match(
-                    new_sources_coords,
-                    image.sources.coords,
-                    tol=self.match_tolerance,
+                matches = len(
+                    _matched_pairs(
+                        image.sources.coords,
+                        cKDTree(new_sources_coords),
+                        self.match_tolerance,
+                    )
                 )
-                threshold = np.min(
-                    [
-                        self.discard_tolerance * len(image.sources),
-                        len(self.reference_sources),
-                    ]
+                threshold = _required_matches(
+                    len(image.sources),
+                    len(self.reference_sources),
+                    self.discard_tolerance,
                 )
                 if matches < threshold:
                     logger.warning(
