@@ -881,7 +881,7 @@ def _format_pix_value(value: float) -> str:
     value = float(value)
     if np.isclose(value, round(value), rtol=0.0, atol=1e-6):
         return str(int(round(value)))
-    return f"{value:.0f}".rstrip("0").rstrip(".")
+    return f"{value:.0f}"
 
 
 def aperture_geometry_title(radii_pix, rin_pix: float, rout_pix: float) -> str:

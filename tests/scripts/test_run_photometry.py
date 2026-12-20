@@ -570,6 +570,30 @@ def test_frame_losses_are_recorded_and_large_ones_warned(caplog, n_lost, warns):
     assert ("AlignReferenceSources=30" in caplog.text) is warns
 
 
+@pytest.mark.parametrize(
+    "value, shown",
+    [
+        (9.6, "10"),
+        (19.8, "20"),
+        (40.24, "40"),
+        (50.2, "50"),
+        (100.3, "100"),
+        (40.0, "40"),
+        (38.6, "39"),
+        (0.0, "0"),
+        (0.2, "0"),
+    ],
+)
+def test_format_pix_value_keeps_trailing_zeros(value, shown):
+    assert rp._format_pix_value(value) == shown
+
+
+def test_aperture_geometry_title_with_fractional_radii():
+    radii = np.array([14.24, 27.24, 40.24])
+    title = rp.aperture_geometry_title(radii, 50.2, 103.4)
+    assert title == "apertures: r=(14, 40) dr=13; annuli=(50, 103) pix"
+
+
 def test_aperture_geometry_title_formats_pixel_grid():
     title = rp.aperture_geometry_title(np.array([2.0, 4.0, 6.0, 8.0, 10.0]), 20.0, 40.0)
     assert title == "apertures: r=(2, 10) dr=2; annuli=(20, 40) pix"
