@@ -437,6 +437,115 @@ def _robust_center_scatter(values, axis=-1):
     return center, scatter
 
 
+def _inlier_frames(fluxes: np.ndarray, sigma: float) -> np.ndarray:
+    """Frames where every aperture with data is finite and within ``sigma``
+    robust standard deviations of its median, on either side.
+
+    Apertures with no finite value at all are left out of the frame cut.
+    """
+    has_data = np.any(np.isfinite(fluxes), axis=-1)
+    center, scatter = _robust_center_scatter(fluxes)
+    with np.errstate(invalid="ignore"):
+        within = np.abs(fluxes - center) <= sigma * scatter
+    return np.all(within[has_data], axis=0)
+
+
+# Aperture drift check (#153). An aperture's slow drift relative to the largest
+# one is measured in bins of this length, or of DRIFT_MIN_FRAMES exposures when
+# they take longer, and needs at least DRIFT_MIN_BINS bins.
+DRIFT_BIN_DAYS = 10 / 60 / 24
+DRIFT_MIN_FRAMES = 5
+DRIFT_MIN_BINS = 4
+# Reconsider the aperture when its drift exceeds this fraction of its
+# point-to-point scatter. Smaller drifts are common and harmless.
+DRIFT_TRIGGER = 0.5
+# Weight of the drift against the scatter when reconsidering: unlike the
+# scatter, the drift does not average down over a transit.
+DRIFT_WEIGHT = 2.0
+# Never accept more than this factor of extra scatter to reduce a drift.
+DRIFT_MAX_SCATTER = 1.25
+# Use the smallest aperture whose cost is within this fraction of the lowest:
+# the cost is nearly flat once the light is enclosed, and larger apertures only
+# add sky noise.
+DRIFT_COST_TOLERANCE = 0.05
+
+
+def _drift_bins(time: np.ndarray) -> list[np.ndarray]:
+    """Frame indices of each time bin used to measure drifts."""
+    cadence = np.median(np.diff(time)) if len(time) > 1 else 0.0
+    width = max(DRIFT_BIN_DAYS, DRIFT_MIN_FRAMES * cadence)
+    index = ((time - time.min()) / width).astype(int)
+    bins = [np.flatnonzero(index == i) for i in np.unique(index)]
+    return [b for b in bins if len(b) >= DRIFT_MIN_FRAMES - 1]
+
+
+def _relative_drifts(fluxes: np.ndarray, bins: list[np.ndarray]) -> np.ndarray:
+    """RMS drift of each aperture relative to the last (largest) one.
+
+    A transit, stellar variability and flares are the same in every aperture
+    and cancel in the ratio. The white noise expected in the binned medians is
+    subtracted.
+    """
+    ratio = fluxes / fluxes[-1]
+    binned = np.array([np.median(ratio[:, b], axis=1) for b in bins]).T
+    white = np.median(np.abs(np.diff(ratio, axis=1)), axis=1)
+    white = MAD_TO_SIGMA * white / np.sqrt(2)
+    # variance of a median of n Gaussian values: (pi / 2) sigma^2 / n
+    expected = np.pi / 2 * white**2 * np.mean([1 / len(b) for b in bins])
+    return np.sqrt(np.clip(binned.var(axis=1, ddof=1) - expected, 0, None))
+
+
+def drift_stable_aperture(diff_fluxes, time, index: int, sigma: float = 4) -> int:
+    """Aperture to use instead of ``index`` when its flux drifts with focus.
+
+    The lowest point-to-point scatter says nothing about steps and slow drifts.
+    When the focus changes, a small aperture can lose light the larger ones
+    keep, which leaves a false step in an otherwise quiet light curve (#153).
+    If the drift of aperture ``index`` relative to the largest one exceeds
+    ``DRIFT_TRIGGER`` times its scatter, the cost of each aperture is
+    ``sqrt(scatter^2 + (DRIFT_WEIGHT * drift)^2)`` and the smallest aperture
+    within ``DRIFT_COST_TOLERANCE`` of the lowest cost is returned instead,
+    among those with at most ``DRIFT_MAX_SCATTER`` times the scatter of
+    ``index``.
+
+    Parameters
+    ----------
+    diff_fluxes : np.array
+        differential fluxes of the target, shape (apertures, frames), with the
+        apertures in increasing order
+    time : np.array
+        frame times in days
+    index : int
+        index of the aperture chosen on scatter
+    sigma : float, optional
+        robust standard deviations beyond which a frame is ignored
+
+    Returns
+    -------
+    int
+        ``index`` when it does not drift or the series is too short to tell
+    """
+    fluxes = np.asarray(diff_fluxes, dtype=float)
+    if time is None or len(fluxes) < 2 or not np.all(np.any(np.isfinite(fluxes), 1)):
+        return index
+    time = np.asarray(time, dtype=float)
+    keep = _inlier_frames(fluxes, sigma) & np.isfinite(time) & np.all(fluxes > 0, 0)
+    if not np.any(keep):
+        return index
+    fluxes = fluxes[:, keep]
+    fluxes = fluxes / np.median(fluxes, axis=1, keepdims=True)
+    bins = _drift_bins(time[keep])
+    if len(bins) < DRIFT_MIN_BINS:
+        return index
+    scatter = utils.std_diff_metric(fluxes) / np.sqrt(2)
+    drift = _relative_drifts(fluxes, bins)
+    if drift[index] <= DRIFT_TRIGGER * scatter[index]:
+        return index
+    cost = np.hypot(scatter, DRIFT_WEIGHT * drift)
+    cost[scatter > DRIFT_MAX_SCATTER * scatter[index]] = np.inf
+    return int(np.flatnonzero(cost <= (1 + DRIFT_COST_TOLERANCE) * cost.min())[0])
+
+
 def optimal_flux(diff_fluxes, method="stddiff", sigma=4):
     """
     Compute the optimal flux for a given array of differential fluxes.
@@ -462,16 +571,8 @@ def optimal_flux(diff_fluxes, method="stddiff", sigma=4):
         criterion (instead of silently returning index 0)
     """
     fluxes = np.asarray(diff_fluxes, dtype=float)
-    # Frames are kept when every aperture with data is finite and within
-    # sigma robust standard deviations of its median, on either side.
-    # Apertures with no finite value at all are left out of the frame cut
-    # (their criterion is NaN and they cannot be selected).
-    has_data = np.any(np.isfinite(fluxes), axis=-1)
-    center, scatter = _robust_center_scatter(fluxes)
-    with np.errstate(invalid="ignore"):
-        within = np.abs(fluxes - center) <= sigma * scatter
-    keep = np.all(within[has_data], axis=0)
-    fluxes = fluxes[..., keep]
+    # An aperture with no finite value has a NaN criterion and cannot be chosen.
+    fluxes = fluxes[..., _inlier_frames(fluxes, sigma)]
     if method == "binned":
         white_noise = utils.binned_nanstd(fluxes)
         criterion = white_noise(fluxes)
