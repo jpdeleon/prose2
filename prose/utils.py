@@ -138,7 +138,6 @@ def get_simbad_data(target_coord, inst, fov_arcmin=None):
         pandas.DataFrame : filtered SIMBAD table with objects in radius
     """
     url = "https://simbad.cds.unistra.fr/Pages/guide/otypes.htx"
-    Simbad.add_votable_fields("otype")
 
     if inst.lower() == 'sinistro':
         inst += '_2x2'
@@ -150,12 +149,15 @@ def get_simbad_data(target_coord, inst, fov_arcmin=None):
         return _simbad_cache[cache_key]
 
     cache_path = coord_cache_path("simbad", target_coord, inst, f"{fov:g}")
+
+    def query():
+        # Also contacts the server, so an outage must reach the fallback below.
+        Simbad.add_votable_fields("otype")
+        return Simbad.query_region(target_coord, radius=fov * u.arcmin)
+
     try:
         print(f"Querying SIMBAD sources within {fov:.2f} arcmin of ({target_coord.to_string('decimal')})")
-        result = _run_with_timeout(
-            lambda: Simbad.query_region(target_coord, radius=fov * u.arcmin),
-            NETWORK_TIMEOUT_S,
-        )
+        result = _run_with_timeout(query, NETWORK_TIMEOUT_S)
         if result is None:
             print("No sources found.")
             result_df = None
@@ -168,9 +170,13 @@ def get_simbad_data(target_coord, inst, fov_arcmin=None):
     except Exception as exc:  # noqa: BLE001 - degrade to cached result when offline
         result_df = load_cached_df(cache_path)
         if result_df is not None:
-            print(f"SIMBAD query unavailable ({exc}); using cached result {cache_path}")
+            outcome = f"using cached result {cache_path}"
         else:
-            print(f"SIMBAD query unavailable ({exc}); no cache available")
+            outcome = "no cache available"
+        reason = str(exc) or type(exc).__name__
+        logging.getLogger("prose").warning(
+            f"SIMBAD query unavailable ({reason}); {outcome}"
+        )
 
     _simbad_cache[cache_key] = result_df
     return result_df

@@ -6,6 +6,9 @@ unavailable (offline fallback). These tests are deterministic and need no
 network -- the SIMBAD query is monkeypatched.
 """
 
+import threading
+import time
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -116,6 +119,64 @@ def test_get_simbad_data_returns_none_when_query_fails_and_no_cache(
 ):
     monkeypatch.setattr(pu.Simbad, "query_region", _raise_offline)
     assert pu.get_simbad_data(_coord(), "muscat4", fov_arcmin=5) is None
+
+
+def test_get_simbad_data_uses_cache_when_field_setup_fails(
+    _isolated_simbad, monkeypatch, caplog
+):
+    # add_votable_fields contacts the server, so an outage raises there first
+    coord = _coord()
+    cached = pd.DataFrame({"RA": ["00 40 30"], "DEC": ["+41 00 00"], "OTYPE": ["G"]})
+    pu.save_cached_df(pu.coord_cache_path("simbad", coord, "muscat4", "5"), cached)
+    monkeypatch.setattr(pu.Simbad, "add_votable_fields", _raise_offline)
+
+    with caplog.at_level("WARNING", logger="prose"):
+        result = pu.get_simbad_data(coord, "muscat4", fov_arcmin=5)
+
+    pd.testing.assert_frame_equal(result, cached)
+    assert "SIMBAD query unavailable" in caplog.text
+
+
+def test_get_simbad_data_returns_none_when_field_setup_fails_and_no_cache(
+    _isolated_simbad, monkeypatch, caplog
+):
+    monkeypatch.setattr(pu.Simbad, "add_votable_fields", _raise_offline)
+
+    with caplog.at_level("WARNING", logger="prose"):
+        assert pu.get_simbad_data(_coord(), "muscat4", fov_arcmin=5) is None
+
+    assert "no cache available" in caplog.text
+
+
+def test_get_simbad_data_field_setup_is_bounded_by_the_timeout(
+    _isolated_simbad, monkeypatch
+):
+    release = threading.Event()
+    monkeypatch.setattr(pu, "NETWORK_TIMEOUT_S", 0.1)
+    monkeypatch.setattr(
+        pu.Simbad, "add_votable_fields", lambda *a, **k: release.wait(10)
+    )
+    start = time.monotonic()
+    try:
+        assert pu.get_simbad_data(_coord(), "muscat4", fov_arcmin=5) is None
+        assert time.monotonic() - start < 5
+    finally:
+        release.set()
+
+
+def test_get_simbad_data_contacts_the_server_once_per_field(
+    _isolated_simbad, monkeypatch
+):
+    calls = []
+
+    def fail(*a, **k):
+        calls.append(1)
+        raise RuntimeError("network unreachable")
+
+    monkeypatch.setattr(pu.Simbad, "add_votable_fields", fail)
+    for _ in range(2):
+        assert pu.get_simbad_data(_coord(), "muscat4", fov_arcmin=5) is None
+    assert len(calls) == 1
 
 
 def test_get_simbad_data_no_sources_returns_none_without_caching(
