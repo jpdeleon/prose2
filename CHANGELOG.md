@@ -1,5 +1,18 @@
 # Changelog
 
+## [3.11.1](https://github.com/jpdeleon/prose2/compare/v3.11.0...v3.11.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **alignment:** do not let spurious detections discard aligned frames ([#149](https://github.com/jpdeleon/prose2/issues/149)) ([#155](https://github.com/jpdeleon/prose2/issues/155)) ([5c5e8e8](https://github.com/jpdeleon/prose2/commit/5c5e8e872e34f95437c2ed63f2a0a981481f2749))
+* **calibration:** subtract unmatched darks unscaled without a master bias ([#151](https://github.com/jpdeleon/prose2/issues/151)) ([45125e2](https://github.com/jpdeleon/prose2/commit/45125e24f5884d5d1f44ae1f9ac1071655199263)), closes [#150](https://github.com/jpdeleon/prose2/issues/150)
+* **centroids:** refine compact pairs across changes in focus ([#138](https://github.com/jpdeleon/prose2/issues/138)) ([7cab7c3](https://github.com/jpdeleon/prose2/commit/7cab7c319cfa8f0b55c6063f1f46e0b5cda1e6f7))
+* **fluxes:** cap outliers before estimating Broeg comparison weights ([#143](https://github.com/jpdeleon/prose2/issues/143)) ([8114ac0](https://github.com/jpdeleon/prose2/commit/8114ac04bc50564945b47a20244289c486d5c252))
+* **photometry:** show correct aperture and annulus radii in plot titles ([#154](https://github.com/jpdeleon/prose2/issues/154)) ([#158](https://github.com/jpdeleon/prose2/issues/158)) ([d43c4bb](https://github.com/jpdeleon/prose2/commit/d43c4bbfe1337476df719924889a3fd822cd21cd))
+* **psf:** report the Moffat FWHM for Moffat2D and JAXMoffat2D ([#144](https://github.com/jpdeleon/prose2/issues/144)) ([ef57be2](https://github.com/jpdeleon/prose2/commit/ef57be2cfce28f2a0a114681373f1c305b134736))
+* **simbad:** finish reductions when SIMBAD is unavailable ([#147](https://github.com/jpdeleon/prose2/issues/147)) ([#159](https://github.com/jpdeleon/prose2/issues/159)) ([aa42a5f](https://github.com/jpdeleon/prose2/commit/aa42a5f57507eb57cd88223498cc23e95016020b))
+
 ## [3.11.0](https://github.com/jpdeleon/prose2/compare/v3.10.0...v3.11.0) (2026-12-14)
 
 
