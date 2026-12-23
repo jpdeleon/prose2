@@ -151,3 +151,53 @@ datasets:
     bands: [r, i, z_s]
     args: [--exclude_after_jd, "2459912.49653", "0",
            --exclude_before_jd, "9999999", "2459912.41319", --avoid_nearby_star]
+
+  # --- instruments without another dataset -------------------------------
+  # MuSCAT (Okayama, three CCDs). g fails on this night: its 90%-light
+  # radius (140 px) leaves no uncontaminated annulus before a neighbour, so
+  # only r and z_s are reduced.
+  - name: v1298tau_muscat_260124
+    kind: auto
+    data_dir: /data/MuSCAT/260124
+    target_name: V1298Tauc
+    target_coord: "61.331754 20.157093"
+    bands: [r, z_s]
+    args: [--avoid_nearby_star]
+
+  # SBIG STL-6303 on a 0.4 m telescope. Two telescopes observed that night;
+  # 0m4-10 took the target.
+  - name: v1298tau_sbig_221107
+    kind: auto
+    data_dir: /data/SBIGSTL6303/221107
+    target_name: V 1298 Tau
+    target_coord: "61.331754 20.157093"
+    bands: [rp]
+    args: [--telescope, 0m4-10, --avoid_nearby_star]
+
+  # QHY600 (central 30x30 arcmin), ingress only.
+  - name: hip67522_qhy600_240628
+    kind: auto
+    data_dir: /data/QHY600CMOS/240628
+    target_name: hip67522
+    target_coord: "207.526001 -40.835896"
+    bands: [rp]
+    args: [--avoid_nearby_star]
+
+  # MuSCAT4 broadband (the other MuSCAT4 dataset is narrowband).
+  - name: hip67522_muscat4_240421
+    kind: auto
+    data_dir: /data/MuSCAT4/240421
+    target_name: HIP 67522
+    target_coord: "207.526001 -40.835896"
+    bands: [gp, rp, ip, zs]
+    args: [--avoid_nearby_star]
+
+  # Sinistro full frame (TOI-942 uses the central 2k binned mode). The folder
+  # also holds frames from another site.
+  - name: v1298tau_sinistro_251128
+    kind: auto
+    data_dir: /data/Sinistro/251128
+    target_name: V1298Tau
+    target_coord: "61.331754 20.157093"
+    bands: [rp]
+    args: [--site, tfn, --avoid_nearby_star]

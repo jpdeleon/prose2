@@ -6,7 +6,10 @@ the host that holds the raw data (ut2); GitHub-hosted runners cannot reach it.
 
 ## Datasets
 
-`datasets.yaml` lists them. Two kinds:
+`datasets.yaml` lists them. Every instrument with a telescope file in
+`data/` has at least one: MuSCAT, MuSCAT2, MuSCAT3, MuSCAT4 (narrowband and
+broadband), Sinistro (central 2k binned and full frame), SBIG and QHY600; a
+test enforces it. Two kinds:
 
 - **fixed**: one aperture and a fixed comparison ensemble, so a difference
   comes from the photometry, not from selection. Pass/fail: frames matched on

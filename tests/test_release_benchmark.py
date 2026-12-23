@@ -348,14 +348,16 @@ def test_gaia_cone_files_of_a_missing_directory_is_empty(tmp_path):
 
 
 # Frame diagonals measured on the benchmark nights' frames.
-FRAME_DIAGONAL_ARCMIN = {"muscat2": 10.6, "muscat3": 13.0, "muscat4": 13.0,
-                         "sinistro": 37.6}  # fmt: skip
+FRAME_DIAGONAL_ARCMIN = {"muscat": 8.6, "muscat2": 10.6, "muscat3": 13.0,
+                         "muscat4": 13.0, "sinistro": 37.6, "sbig": 35.5,
+                         "qhy600": 41.9}  # fmt: skip
 
 
 def test_every_benchmark_target_has_a_committed_gaia_cone(tmp_path):
     """Each dataset's target lies inside a committed cone covering its frame
-    diagonal (MuSCAT2 10.6 arcmin, MuSCAT3/4 up to 13.0, Sinistro 37.6), so
-    the pipeline's requests are served without querying Gaia."""
+    diagonal (MuSCAT 8.6 arcmin, MuSCAT2 10.6, MuSCAT3/4 up to 13.0, SBIG
+    35.5, Sinistro 37.6, QHY600 41.9), so the pipeline's requests are served
+    without querying Gaia."""
     from astropy.coordinates import SkyCoord
 
     from prose import gaia_cache
@@ -564,3 +566,10 @@ def test_repository_transits_are_covered_by_their_nights():
             continue
         assert dataset.kind == "auto", dataset.name
         assert 0 < dataset.transit.depth < 0.2, dataset.name
+
+
+def test_repository_datasets_cover_every_shipped_instrument():
+    """Each instrument with a telescope file in data/ has a dataset."""
+    names = {d.name.split("_")[1] for d in rb.load_datasets(REPO_DATASETS)}
+    assert {"muscat", "muscat2", "muscat3", "muscat4", "sinistro", "sbig",
+            "qhy600"} <= names  # fmt: skip
