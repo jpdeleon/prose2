@@ -16,7 +16,9 @@ the host that holds the raw data (ut2); GitHub-hosted runners cannot reach it.
   (TOI-3884, WASP-104), defocused broadband (V1298 Tau, MuSCAT3) and defocused
   narrowband (TOI-1355) stars, MuSCAT2, MuSCAT3 and Sinistro (TOI-942). Every
   fixed dataset pins `--aper_radii` to one radius, `--annulus`, `--aper_unit`
-  and `--cID`; a test enforces it.
+  and `--cID`, and a multi-band one also `--ref_band`, since each band
+  numbers its own stars and `--cID` names the same stars in every band only
+  in one reference band's numbering; a test enforces it.
 - **auto**: default selection, as users run it. Reported side by side. A band
   is flagged for review, not failed, when the candidate writes no light curve,
   loses more than 1% of frames, its point-to-point or 10-min binned scatter

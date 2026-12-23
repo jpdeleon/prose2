@@ -34,9 +34,12 @@ datasets:
            --aper_unit, pix, --cID, "2", "3", --avoid_nearby_star]
     calib_cache: /data/MuSCAT2/200227_calibrated
 
-  # Defocused broadband (MuSCAT3, 6 mm). Star 0 saturates; 1 and 2 are the
-  # comparisons prose2 3.11.1 selects in g and r. Checks ring-shaped profiles
-  # (#138) with the photometry held fixed.
+  # Defocused broadband (MuSCAT3, 6 mm). Checks ring-shaped profiles (#138)
+  # with the photometry held fixed. Each band numbers its own stars, and the
+  # target is star 3 in gp and rp but star 2 in ip and zs, so --cID is given
+  # in gp's numbering under --ref_band gp and matched to every band by
+  # position: 1 and 2 are the comparisons prose2 3.11.1 selects in gp (star 0
+  # saturates).
   - name: v1298tau_muscat3_231021_fixed
     kind: fixed
     data_dir: /data/MuSCAT3/231021
@@ -44,10 +47,11 @@ datasets:
     target_coord: "61.331754 20.157093"
     bands: [gp, rp, ip, zs]
     args: [--aper_radii, "20,20,1", --annulus, "30,40", --aper_unit, pix,
-           --cID, "1", "2", --avoid_nearby_star]
+           --ref_band, gp, --cID, "1", "2", --avoid_nearby_star]
 
-  # Defocused narrowband (MuSCAT3, four narrow filters). Star 0 is selected
-  # automatically in every band.
+  # Defocused narrowband (MuSCAT3, four narrow filters). Star 0 is the
+  # comparison prose2 3.11.1 selects in every band; --ref_band keeps it the
+  # same star if a release renumbers the stars of one band.
   - name: toi1355_muscat3_261021_fixed
     kind: fixed
     data_dir: /data/MuSCAT3/261021
@@ -55,7 +59,7 @@ datasets:
     target_coord: "331.307643 66.775296"
     bands: [g_narrow, Na_D, i_narrow, z_narrow]
     args: [--aper_radii, "16,16,1", --annulus, "26,36", --aper_unit, pix,
-           --cID, "0", --avoid_nearby_star]
+           --ref_band, g_narrow, --cID, "0", --avoid_nearby_star]
 
   # Sinistro. Star 0 saturates; 3, 5 and 7 are selected by both 3.11.0 and
   # 3.11.1.

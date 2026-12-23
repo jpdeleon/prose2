@@ -396,6 +396,13 @@ def test_repository_fixed_datasets_pin_aperture_annulus_and_comparisons():
             assert option in dataset.args, (dataset.name, option)
         radii = dataset.args[dataset.args.index("--aper_radii") + 1].split(",")
         assert radii[0] == radii[1], dataset.name
+        if len(dataset.bands) > 1:
+            # Each band numbers its own stars (V1298 Tau 231021: the target is
+            # star 3 in gp but 2 in ip), so --cID only names the same stars in
+            # every band when given in one reference band's numbering.
+            assert "--ref_band" in dataset.args, dataset.name
+            ref_band = dataset.args[dataset.args.index("--ref_band") + 1]
+            assert ref_band in dataset.bands, dataset.name
     instruments = {d.name.split("_")[1] for d in fixed}
     assert {"muscat2", "muscat3", "sinistro"} <= instruments
     assert any(len(d.bands) > 1 for d in fixed)
