@@ -32,7 +32,41 @@ datasets:
     # The recorded successful reduction selected IDs 2 and 3 on frame 417.
     args: [--refid, "417", --aper_radii, "13,13,1", --annulus, "20,30",
            --aper_unit, pix, --cID, "2", "3", --avoid_nearby_star]
-    calib_cache: ~/ql/prose/muscat2/200227_calibrated
+    calib_cache: /data/MuSCAT2/200227_calibrated
+
+  # Defocused broadband (MuSCAT3, 6 mm). Star 0 saturates; 1 and 2 are the
+  # comparisons prose2 3.11.1 selects in g and r. Checks ring-shaped profiles
+  # (#138) with the photometry held fixed.
+  - name: v1298tau_muscat3_231021_fixed
+    kind: fixed
+    data_dir: /data/MuSCAT3/231021
+    target_name: V1298Tau
+    target_coord: "61.331754 20.157093"
+    bands: [gp, rp, ip, zs]
+    args: [--aper_radii, "20,20,1", --annulus, "30,40", --aper_unit, pix,
+           --cID, "1", "2", --avoid_nearby_star]
+
+  # Defocused narrowband (MuSCAT3, four narrow filters). Star 0 is selected
+  # automatically in every band.
+  - name: toi1355_muscat3_261021_fixed
+    kind: fixed
+    data_dir: /data/MuSCAT3/261021
+    target_name: TOI1355
+    target_coord: "331.307643 66.775296"
+    bands: [g_narrow, Na_D, i_narrow, z_narrow]
+    args: [--aper_radii, "16,16,1", --annulus, "26,36", --aper_unit, pix,
+           --cID, "0", --avoid_nearby_star]
+
+  # Sinistro. Star 0 saturates; 3, 5 and 7 are selected by both 3.11.0 and
+  # 3.11.1.
+  - name: toi942_sinistro_261102_fixed
+    kind: fixed
+    data_dir: /data/Sinistro/261102
+    target_name: TOI-942 b
+    target_coord: "76.649617 -20.245613"
+    bands: [ip]
+    args: [--telescope, 1m0-12, --aper_radii, "19,19,1", --annulus, "29,39",
+           --aper_unit, pix, --cID, "3", "5", "7", --avoid_nearby_star]
 
   # --- auto -------------------------------------------------------------
   - name: toi3884_muscat3_230605
@@ -51,7 +85,7 @@ datasets:
     bands: [gp]
     # Automatic aperture with the fixed comparison stars above.
     args: [--refid, "417", --cID, "2", "3", --avoid_nearby_star]
-    calib_cache: ~/ql/prose/muscat2/200227_calibrated
+    calib_cache: /data/MuSCAT2/200227_calibrated
 
   - name: v1298tau_muscat3_231021
     kind: auto
@@ -100,3 +134,16 @@ datasets:
     target_coord: "76.649617 -20.245613"
     bands: [ip]
     args: [--telescope, 1m0-12, --avoid_nearby_star]
+
+  # Focus changes at about 22:55 UTC (#153): the smallest-scatter aperture
+  # loses light and its flux steps by 4-7 ppt. Only 21:55-23:55 UTC is kept
+  # (the full night is ~10,000 frames): the two excluded (after, before) JD
+  # windows are (23:55 UTC, far future) and (0, 21:55 UTC).
+  - name: v1298tau_muscat2_221128
+    kind: auto
+    data_dir: /data/MuSCAT2/221128
+    target_name: V1298Tau
+    target_coord: "61.331754 20.157093"
+    bands: [r, i, z_s]
+    args: [--exclude_after_jd, "2459912.49653", "0",
+           --exclude_before_jd, "9999999", "2459912.41319", --avoid_nearby_star]
