@@ -386,3 +386,130 @@ def test_fixed_reports_only_discrepant_candidate_frames(baseline_has_frames):
     (failure,) = rb.compare_fixed(old, new)
     assert "f2.fits -0.003000" in failure
     assert "f1.fits" not in failure
+
+
+# --------------------------------------------------------- known transits
+
+TRANSIT = {
+    "t0_bjd": 2460000.5,
+    "period_days": 3.0,
+    "duration_hours": 2.0,
+    "depth": 0.01,
+    "source": "test ephemeris",
+}
+
+
+def _transit_curve(depth=0.01, shift_min=0.0, hours=6.0, noise=5e-4, seed=2):
+    """A night centred on a transit of TRANSIT's ephemeris (epoch 1)."""
+    rng = np.random.default_rng(seed)
+    tc = TRANSIT["t0_bjd"] + TRANSIT["period_days"] + shift_min / 1440
+    t = tc + np.arange(-hours / 2, hours / 2, 2 / 60) / 24
+    half = TRANSIT["duration_hours"] / 48
+    # Trapezoid with 15-minute ingress and egress.
+    ramp = 15 / 1440
+    shape = np.clip((half - np.abs(t - tc)) / ramp, 0, 1)
+    flux = (1 + 2e-3 * (t - tc)) * (1 - depth * shape)
+    flux = flux + noise * rng.standard_normal(len(t))
+    return pd.DataFrame({"BJD_TDB": t, "Flux": flux, "Err": noise, "GJD_UTC": t})
+
+
+def test_load_datasets_reads_a_known_transit(tmp_path):
+    (dataset,) = rb.load_datasets(_write(tmp_path, _entry(transit=TRANSIT)))
+    assert dataset.transit == rb.Transit(2460000.5, 3.0, 2.0, 0.01, "test ephemeris")
+    (plain,) = rb.load_datasets(_write(tmp_path, VALID))
+    assert plain.transit is None
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        ({"depth": 1.5}, "depth must be between 0 and 1"),
+        ({"period_days": 0}, "period_days must be positive"),
+        ({"duration_hours": "long"}, "duration_hours must be a number"),
+        ({"source": ""}, "source must name"),
+        ({"t0_bjd": None}, "transit missing"),
+    ],
+)
+def test_load_datasets_rejects_invalid_transits(tmp_path, change, message):
+    transit = {k: v for k, v in {**TRANSIT, **change}.items() if v is not None}
+    with pytest.raises(ValueError, match=message):
+        rb.load_datasets(_write(tmp_path, _entry(transit=transit)))
+
+
+def test_transit_fit_recovers_depth_and_mid_time():
+    transit = rb.Transit(**TRANSIT)
+    fit = rb.transit_fit(_transit_curve(shift_min=4.0), transit)
+    assert fit["depth"] == pytest.approx(0.01, rel=0.05)
+    assert fit["offset_min"] == pytest.approx(4.0, abs=1.0)
+
+
+def test_transit_fit_needs_both_sides_of_the_transit():
+    transit = rb.Transit(**TRANSIT)
+    curve = _transit_curve()
+    tc = TRANSIT["t0_bjd"] + TRANSIT["period_days"]
+    assert rb.transit_fit(curve[curve.BJD_TDB < tc + 0.5 / 24], transit) is None
+    assert rb.transit_fit(curve[curve.BJD_TDB > tc - 0.5 / 24], transit) is None
+
+
+@pytest.mark.parametrize(
+    "depth, shift_min, flag",
+    [
+        (0.01, 0.0, None),
+        (0.005, 0.0, "transit depth"),
+        (0.01, 25.0, "transit mid-time"),
+    ],
+)
+def test_transit_flags(depth, shift_min, flag):
+    fit = rb.transit_fit(_transit_curve(depth, shift_min), rb.Transit(**TRANSIT))
+    flags = rb.transit_flags(fit, rb.Transit(**TRANSIT))
+    if flag is None:
+        assert flags == []
+    else:
+        (message,) = flags
+        assert message.startswith(flag)
+
+
+def test_transit_flags_when_the_transit_is_not_covered():
+    assert rb.transit_flags(None, rb.Transit(**TRANSIT)) == [
+        "transit not covered by the light curve"
+    ]
+
+
+def test_evaluate_and_report_score_a_known_transit(tmp_path):
+    (dataset,) = rb.load_datasets(
+        _write(tmp_path, _entry(kind="auto", transit=TRANSIT))
+    )
+    _write_outputs(tmp_path / "baseline", curve=_transit_curve())
+    _write_outputs(tmp_path / "candidate", curve=_transit_curve(depth=0.005))
+    runs = {
+        label: rb.RunResult(tmp_path / label, 0, 1.0, "")
+        for label in ("baseline", "candidate")
+    }
+    (result,) = rb.evaluate(dataset, runs)
+    assert result.baseline["transit_depth"] == pytest.approx(0.01, rel=0.05)
+    assert [f.split(" ")[:2] for f in result.flags] == [["transit", "depth"]]
+    report = rb.render_report([result], "/b", "/c")
+    assert "## Known transits" in report
+    assert "| a | gp | 1.000% (test ephemeris) |" in report
+
+
+def test_fixed_band_with_a_wrong_transit_is_flagged_not_failed(tmp_path):
+    (dataset,) = rb.load_datasets(_write(tmp_path, _entry(transit=TRANSIT)))
+    curve = _transit_curve(depth=0.005)
+    _write_outputs(tmp_path / "baseline", curve=curve)
+    _write_outputs(tmp_path / "candidate", curve=curve)
+    runs = {
+        label: rb.RunResult(tmp_path / label, 0, 1.0, "")
+        for label in ("baseline", "candidate")
+    }
+    (result,) = rb.evaluate(dataset, runs)
+    assert result.failures == ()
+    assert result.flags and result.flags[0].startswith("transit depth")
+
+
+def test_repository_transits_are_covered_by_their_nights():
+    for dataset in rb.load_datasets(REPO_DATASETS):
+        if dataset.transit is None:
+            continue
+        assert dataset.kind == "auto", dataset.name
+        assert 0 < dataset.transit.depth < 0.2, dataset.name
