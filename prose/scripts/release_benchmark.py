@@ -36,6 +36,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -78,6 +79,10 @@ TRANSIT_SEARCH_STEP_MIN = 0.5
 TRANSIT_INGRESS_FRACTION = 0.15
 TRANSIT_MIN_OUT_FRAMES = 10
 TRANSIT_MIN_CENTRE_FRAMES = 5
+# Frames inside the fitted ingress or egress needed to pin the mid-time; with
+# fewer, the template slides freely across the gap and the mid-time is
+# reported as unconstrained.
+TRANSIT_MIN_CONTACT_FRAMES = 3
 TRANSIT_FIELDS = ("t0_bjd", "period_days", "duration_hours", "depth", "source")
 RUN_TIMEOUT_S = 3 * 3600
 # ~/.prose files copied into each private HOME so runs never download them.
@@ -150,6 +155,8 @@ def _load_transit(name: str, entry) -> Transit | None:
         value = entry[key]
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError(f"{name}: transit {key} must be a number")
+        if not math.isfinite(value):
+            raise ValueError(f"{name}: transit {key} must be finite")
         values[key] = float(value)
     for key in ("period_days", "duration_hours"):
         if values[key] <= 0:
@@ -398,7 +405,10 @@ def transit_fit(curve: pd.DataFrame, transit: Transit) -> dict | None:
     to ``TRANSIT_SEARCH_MIN`` minutes, with a linear baseline. The depth is the
     drop of the central half of the transit (ingress and egress excluded)
     below the linear baseline, divided by the baseline. ``None`` when the
-    light curve lacks frames before ingress, after egress or near mid-transit.
+    light curve lacks frames near the predicted mid-transit, or before or
+    after the fitted transit. ``offset_min`` is ``None`` when no frames fall
+    in the fitted ingress or egress: the mid-time is then unconstrained and
+    the depth is measured at the predicted mid-time.
     """
     time_days = curve["BJD_TDB"].to_numpy(dtype=float)
     flux = curve["Flux"].to_numpy(dtype=float)
@@ -408,29 +418,30 @@ def transit_fit(curve: pd.DataFrame, transit: Transit) -> dict | None:
         return None
     predicted = transit.mid_time_near(float(np.median(time_days)))
     half = transit.duration_hours / 48
-    margin = TRANSIT_SEARCH_MIN / 1440
-    before = time_days < predicted - half - margin
-    after = time_days > predicted + half + margin
-    centre = np.abs(time_days - predicted) < half / 2
-    if (
-        before.sum() < TRANSIT_MIN_OUT_FRAMES
-        or after.sum() < TRANSIT_MIN_OUT_FRAMES
-        or centre.sum() < TRANSIT_MIN_CENTRE_FRAMES
-    ):
-        return None
     dt = time_days - predicted
+    if (np.abs(dt) < half / 2).sum() < TRANSIT_MIN_CENTRE_FRAMES:
+        return None
     steps = np.arange(-TRANSIT_SEARCH_MIN, TRANSIT_SEARCH_MIN + 1e-9,
                       TRANSIT_SEARCH_STEP_MIN)  # fmt: skip
     ramp = TRANSIT_INGRESS_FRACTION * 2 * half
 
+    def shape(shift_min: float) -> np.ndarray:
+        return np.clip((half - np.abs(dt - shift_min / 1440)) / ramp, 0, 1)
+
     def chi2(shift_min: float) -> float:
-        shape = np.clip((half - np.abs(dt - shift_min / 1440)) / ramp, 0, 1)
-        design = np.column_stack([np.ones_like(dt), dt, -shape])
+        design = np.column_stack([np.ones_like(dt), dt, -shape(shift_min)])
         return _linear_fit(design, flux)[1]
 
     shift = float(steps[np.argmin([chi2(s) for s in steps])])
+    fitted = shape(shift)
+    constrained = ((fitted > 0) & (fitted < 1)).sum() >= TRANSIT_MIN_CONTACT_FRAMES
+    if not constrained:
+        shift = 0.0
     offset = dt - shift / 1440
     outside = np.abs(offset) > half
+    before, after = (offset < -half).sum(), (offset > half).sum()
+    if min(before, after) < TRANSIT_MIN_OUT_FRAMES:
+        return None
     inner = (np.abs(offset) < half / 2).astype(float)
     use = outside | (inner > 0)
     design = np.column_stack([np.ones(use.sum()), offset[use], -inner[use]])
@@ -438,7 +449,7 @@ def transit_fit(curve: pd.DataFrame, transit: Transit) -> dict | None:
     baseline = level + slope * offset[inner > 0]
     return {
         "depth": float(np.mean(drop / baseline)),
-        "offset_min": float(shift),
+        "offset_min": shift if constrained else None,
         "frames_in_transit": int((np.abs(offset) < half).sum()),
     }
 
@@ -450,7 +461,9 @@ def transit_flags(fit: dict | None, transit: Transit) -> list[str]:
     flags = []
     if abs(fit["depth"] - transit.depth) > TRANSIT_DEPTH_FRACTION * transit.depth:
         flags.append(f"transit depth {fit['depth']:.3%}, published {transit.depth:.3%}")
-    if abs(fit["offset_min"]) > TRANSIT_MIDTIME_MIN:
+    if fit["offset_min"] is None:
+        flags.append("transit mid-time not constrained: no frames in ingress or egress")
+    elif abs(fit["offset_min"]) > TRANSIT_MIDTIME_MIN:
         flags.append(f"transit mid-time {fit['offset_min']:+.1f} min from ephemeris")
     return flags
 
@@ -579,9 +592,11 @@ def evaluate(dataset: Dataset, runs: dict[str, RunResult]) -> list[BandResult]:
 def _transit_cell(summary: dict | None, key: str) -> str:
     if summary is None:
         return "—"
+    if summary.get("transit_depth") is None:
+        return "not covered"
     value = summary.get(key)
     if value is None:
-        return "not covered"
+        return "unconstrained"
     return f"{value:.3%}" if key == "transit_depth" else f"{value:+.1f}"
 
 

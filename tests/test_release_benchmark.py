@@ -428,6 +428,10 @@ def test_load_datasets_reads_a_known_transit(tmp_path):
         ({"duration_hours": "long"}, "duration_hours must be a number"),
         ({"source": ""}, "source must name"),
         ({"t0_bjd": None}, "transit missing"),
+        ({"t0_bjd": float("nan")}, "t0_bjd must be finite"),
+        ({"period_days": float("inf")}, "period_days must be finite"),
+        ({"duration_hours": float("nan")}, "duration_hours must be finite"),
+        ({"depth": float("nan")}, "depth must be finite"),
     ],
 )
 def test_load_datasets_rejects_invalid_transits(tmp_path, change, message):
@@ -449,6 +453,33 @@ def test_transit_fit_needs_both_sides_of_the_transit():
     tc = TRANSIT["t0_bjd"] + TRANSIT["period_days"]
     assert rb.transit_fit(curve[curve.BJD_TDB < tc + 0.5 / 24], transit) is None
     assert rb.transit_fit(curve[curve.BJD_TDB > tc - 0.5 / 24], transit) is None
+
+
+def test_transit_fit_accepts_a_baseline_shorter_than_the_search_window():
+    # 2 h transit with 25 min of baseline on each side: fully covered, even
+    # though the mid-time search reaches 30 min.
+    transit = rb.Transit(**TRANSIT)
+    curve = _transit_curve(shift_min=3.0, hours=2 + 50 / 60)
+    fit = rb.transit_fit(curve, transit)
+    assert fit is not None
+    assert fit["depth"] == pytest.approx(0.01, rel=0.1)
+    assert fit["offset_min"] == pytest.approx(3.0, abs=1.0)
+
+
+def test_transit_fit_reports_an_unconstrained_mid_time_without_contacts():
+    # Only the baselines and the central half are observed: every shift fits
+    # alike, so the mid-time must not be reported as the first search step.
+    transit = rb.Transit(**TRANSIT)
+    curve = _transit_curve(shift_min=5.0)
+    tc = TRANSIT["t0_bjd"] + TRANSIT["period_days"]
+    half_min = TRANSIT["duration_hours"] * 30
+    from_contact = np.abs(np.abs(curve.BJD_TDB - tc) * 1440 - half_min)
+    fit = rb.transit_fit(curve[from_contact > 35], transit)
+    assert fit["offset_min"] is None
+    assert fit["depth"] == pytest.approx(0.01, rel=0.1)
+    assert rb.transit_flags(fit, transit) == [
+        "transit mid-time not constrained: no frames in ingress or egress"
+    ]
 
 
 @pytest.mark.parametrize(

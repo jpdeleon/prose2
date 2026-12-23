@@ -41,7 +41,11 @@ the transit below a linear baseline. The report adds a "Known transits" table,
 and a band is flagged for review, not failed, when the candidate's depth
 differs from the published one by more than 30% or its mid-time from the
 ephemeris by more than 10 min, or when the light curve does not cover the
-transit. The tolerance is wide on purpose: limb darkening makes the central
+transit: fewer than 5 frames in the central half of the predicted transit, or
+fewer than 10 before the fitted ingress or after the fitted egress. With fewer
+than 3 frames inside the fitted ingress and egress the mid-time is reported as
+unconstrained (and flagged), and the depth is measured at the predicted
+mid-time. The tolerance is wide on purpose: limb darkening makes the central
 depth up to ~20% deeper than (Rp/Rs)^2 in blue bands, and the check is meant to
 catch dilution, a wrong target or a broken comparison ensemble, not to fit the
 planet.
