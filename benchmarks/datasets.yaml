@@ -192,12 +192,14 @@ datasets:
     bands: [gp, rp, ip, zs]
     args: [--avoid_nearby_star]
 
-  # Sinistro full frame (TOI-942 uses the central 2k binned mode). The folder
-  # also holds frames from another site.
-  - name: v1298tau_sinistro_251128
+  # Sinistro central 2k, 2x2 binned (CONFMODE central_2k_2x2, 1024 px at
+  # 0.778"/px); TOI-942 above is full frame (4096 px). The headers' CAT-RA/DEC
+  # sit 1.7' from the star, so the coordinate is the TOI catalogue's; the
+  # committed cone, centred on the header position, still covers the field.
+  - name: toi1404_sinistro_260826
     kind: auto
-    data_dir: /data/Sinistro/251128
-    target_name: V1298Tau
-    target_coord: "61.331754 20.157093"
-    bands: [rp]
-    args: [--site, tfn, --avoid_nearby_star]
+    data_dir: /data/Sinistro/260826
+    target_name: TOI-1404
+    target_coord: "292.196087 58.614764"
+    bands: [gp]
+    args: [--avoid_nearby_star]
