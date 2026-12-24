@@ -12,7 +12,13 @@ the host that holds the raw data (ut2); GitHub-hosted runners cannot reach it.
   comes from the photometry, not from selection. Pass/fail: frames matched on
   their midpoint timestamp must agree in flux to 0.001 and in BJD_TDB to 50 ms,
   at most 1% of frames may be lost, no baseline CSV column may disappear, and
-  the target must be located in both runs.
+  the target must be located in both runs. The fixed set covers compact
+  (TOI-3884, WASP-104), defocused broadband (V1298 Tau, MuSCAT3) and defocused
+  narrowband (TOI-1355) stars, MuSCAT2, MuSCAT3 and Sinistro (TOI-942). Every
+  fixed dataset pins `--aper_radii` to one radius, `--annulus`, `--aper_unit`
+  and `--cID`, and a multi-band one also `--ref_band`, since each band
+  numbers its own stars and `--cID` names the same stars in every band only
+  in one reference band's numbering; a test enforces it.
 - **auto**: default selection, as users run it. Reported side by side. A band
   is flagged for review, not failed, when the candidate writes no light curve,
   loses more than 1% of frames, its point-to-point or 10-min binned scatter
