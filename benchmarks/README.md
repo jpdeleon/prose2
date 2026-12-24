@@ -21,6 +21,35 @@ the host that holds the raw data (ut2); GitHub-hosted runners cannot reach it.
   saturates during the night on V1298 Tau 231021 g, which raised the scatter),
   so a flag needs an explanation, not necessarily a fix.
 
+Both kinds compare one release with the other, so a bug present in both
+passes. A dataset that covers a full transit can also declare the published
+answer:
+
+```yaml
+    transit:
+      t0_bjd: 2459550.24314946   # BJD_TDB mid-time of any epoch
+      period_days: 1.09141866569
+      duration_hours: 3.00       # first to fourth contact
+      depth: 0.01388             # (Rp/Rs)^2
+      source: "Sodickson & Grunblatt 2025; Kokori et al. 2023"
+```
+
+Each release's light curve is then fitted at the predicted mid-time: a
+trapezoid of that duration (ingress and egress each 15% of it) is slid by up
+to ±30 min for the mid-time, and the depth is the drop of the central half of
+the transit below a linear baseline. The report adds a "Known transits" table,
+and a band is flagged for review, not failed, when the candidate's depth
+differs from the published one by more than 30% or its mid-time from the
+ephemeris by more than 10 min, or when the light curve does not cover the
+transit: fewer than 5 frames in the central half of the predicted transit, or
+fewer than 10 before the fitted ingress or after the fitted egress. With fewer
+than 3 frames inside the fitted ingress and egress the mid-time is reported as
+unconstrained (and flagged), and the depth is measured at the predicted
+mid-time. The tolerance is wide on purpose: limb darkening makes the central
+depth up to ~20% deeper than (Rp/Rs)^2 in blue bands, and the check is meant to
+catch dilution, a wrong target or a broken comparison ensemble, not to fit the
+planet.
+
 Each run gets a private HOME whose `~/.prose` holds the `*.telescope` files
 from `--telescopes` (default: this checkout's `data/`) plus `centroid.h5`
 copied from your `~/.prose`. Both installs get the same files, so differences
