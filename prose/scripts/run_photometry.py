@@ -2630,10 +2630,12 @@ def _refit_reference_psf(ref, cutout_size: int, centroid_method: str | None):
     return ref
 
 
-def _settle_cutout(ref, size: int, centroid_method: str | None):
+def _settle_cutout(
+    ref, size: int, centroid_method: str | None, min_size: int = CUTOUT_SIZE
+):
     """Re-cut and refit until the cutout ``ref.fwhm`` asks for stops changing."""
     for _ in range(MAX_CUTOUT_ITERATIONS):
-        needed = required_cutout_size(float(ref.fwhm))
+        needed = max(min_size, required_cutout_size(float(ref.fwhm)))
         if needed == size:
             break
         # may also shrink: a clipped ring makes the Gaussian fit too broad
@@ -2653,9 +2655,9 @@ def adapt_cutout_size(
     changing (at most ``MAX_CUTOUT_ITERATIONS`` rounds, within
     ``[MIN_CUTOUT_SIZE, MAX_CUTOUT_SIZE]``). When the starting size is accepted
     at once, the width is measured again in a ``CUTOUT_PROBE_SIZE`` cutout; if
-    that asks for more room, sizing continues from there, otherwise the
-    original fit is kept. An explicit size is kept, with a warning when it is
-    too small. Returns ``(ref, cutout_size)``.
+    that asks for more room, sizing continues with the probe size as the
+    minimum. Otherwise the original fit is kept. An explicit size is kept,
+    with a warning when it is too small. Returns ``(ref, cutout_size)``.
     """
     if cutout_size is not None:
         needed = required_cutout_size(float(ref.fwhm))
@@ -2674,7 +2676,9 @@ def adapt_cutout_size(
                 f"{float(probe.fwhm):.1f} px in a {CUTOUT_PROBE_SIZE} px one; "
                 f"resizing from there"
             )
-            ref, size = _settle_cutout(probe, CUTOUT_PROBE_SIZE, centroid_method)
+            ref, size = _settle_cutout(
+                probe, CUTOUT_PROBE_SIZE, centroid_method, min_size=CUTOUT_PROBE_SIZE
+            )
     if size != CUTOUT_SIZE:
         logger.info(
             f"star cutout resized to {size} px for FWHM {float(ref.fwhm):.1f} px"

@@ -306,6 +306,29 @@ def test_small_and_large_starting_cutouts_give_the_same_width(monkeypatch):
     assert small[1] == large[1]
 
 
+def test_real_ring_fit_can_keep_the_larger_probe():
+    from prose import Image
+    from prose.core.source import PointSource, Sources
+
+    y, x = np.indices((241, 241))
+    radius = np.hypot(x - 120, y - 120)
+    ring = ((radius >= 32) & (radius <= 40)).astype(float)
+    ring = gaussian_filter(ring, 4.0 / 2.3548)
+    core = 0.04 * np.exp(-(radius**2) / 8)
+    image = Image(100 + 2000 * (ring + core))
+    image.sources = Sources([PointSource(coords=(120, 120))])
+    small = rp._refit_reference_psf(image, rp.CUTOUT_SIZE, None)
+    probe = rp._refit_reference_psf(image, rp.CUTOUT_PROBE_SIZE, None)
+    assert pe.required_cutout_size(small.fwhm) == rp.CUTOUT_SIZE
+    assert rp.CUTOUT_SIZE < pe.required_cutout_size(probe.fwhm) < rp.CUTOUT_PROBE_SIZE
+
+    ref, size = rp.adapt_cutout_size(small, None)
+
+    assert size == rp.CUTOUT_PROBE_SIZE
+    assert ref.epsf.data.shape == (size, size)
+    assert ref.fwhm == pytest.approx(probe.fwhm)
+
+
 @pytest.mark.parametrize("fwhm, warns", [(4.0, False), (20.0, True)])
 def test_explicit_cutout_is_kept(monkeypatch, caplog, fwhm, warns):
     calls = []

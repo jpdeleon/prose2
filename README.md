@@ -447,8 +447,10 @@ cutout starts at 35 px and is resized to span ±2.5 FWHM (odd, 35–201 px). The
 reference stars are re-cut and refit until the size settles (at most 4 rounds).
 A width that fits the starting 35 px cutout is measured once more in a 105 px
 one, because a defocused ring wider than the cutout can fit as a narrow core
-that asks for 35 px again (#148); if the larger cutout asks for more room,
-sizing continues from there, otherwise the original fit is kept. The final size is used for all frames, the plots and the default
+that asks for 35 px again (#148). If the probe measures a width that requires
+more than 35 px, later fits use a minimum cutout of 105 px to keep the full
+region measured by the probe. If the probed width fits within 35 px, the
+pipeline keeps the original fit. The final size is used for all frames, the plots and the default
 `--edge_margin`. An explicit `--cutout_size` is kept as given, with a warning
 when it is likely to clip the stars. Each image's fitted ePSF model keeps its
 original pixel grid, so its profile can be plotted after the fitter is reused
