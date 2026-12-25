@@ -315,6 +315,27 @@ def diff(fluxes: np.ndarray, weights: np.ndarray = None, errors: np.ndarray = No
     return diff_fluxes, diff_errors
 
 
+# A comparison at or below zero flux in more than this fraction of frames
+# (off the detector, masked, or lost in the sky) cannot normalise the target:
+# one such star made a whole light curve unusable (#146).
+MAX_NONPOSITIVE_FRACTION = 0.10
+
+
+def usable_comparisons(fluxes):
+    """Stars of a ``(star, time)`` matrix that can serve as comparisons.
+
+    A star must be finite on every frame, positive on average, and at or
+    below zero on at most :data:`MAX_NONPOSITIVE_FRACTION` of the frames.
+    Stars masked by ``Fluxes.mask_stars`` (set to -1) fail the last two.
+    """
+    fluxes = np.asarray(fluxes, dtype=float)
+    finite = np.all(np.isfinite(fluxes), axis=-1)
+    with np.errstate(invalid="ignore"):
+        nonpositive = np.mean(fluxes <= 0, axis=-1)
+        positive_mean = np.mean(fluxes, axis=-1) > 0
+    return finite & positive_mean & (nonpositive <= MAX_NONPOSITIVE_FRACTION)
+
+
 def auto_diff_1d(fluxes, i=None, errors=None):
     """
     Automatic differential photometry on a single light curve.
@@ -342,7 +363,7 @@ def auto_diff_1d(fluxes, i=None, errors=None):
     # to retain minimal set of comparison stars
     if i is not None:
         # Rank comparisons only; the target must not consume a search slot.
-        eligible = np.all(np.isfinite(fluxes), axis=-1) & (np.mean(fluxes, axis=-1) > 0)
+        eligible = usable_comparisons(fluxes)
         eligible[i] = False
         if not np.any(eligible):
             raise ValueError("no valid comparison stars")

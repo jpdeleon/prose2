@@ -35,7 +35,13 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.ndimage import median_filter
 
-from prose.fluxes import MAD_TO_SIGMA, _sum_other, diff, weights as broeg_weights
+from prose.fluxes import (
+    MAD_TO_SIGMA,
+    _sum_other,
+    diff,
+    usable_comparisons,
+    weights as broeg_weights,
+)
 
 ENSEMBLES = ("greedy", "bright")
 CRITERIA = ("target", "check")
@@ -122,10 +128,12 @@ def robust_std(values: np.ndarray, axis: int = -1) -> np.ndarray:
 def eligible_comparisons(fluxes: np.ndarray, target: int) -> np.ndarray:
     """Stars usable as comparisons in a ``(star, time)`` matrix.
 
-    Masked stars (``Fluxes.mask_stars`` sets them to -1), non-finite stars
-    and the target are excluded, as in :func:`prose.fluxes.auto_diff_1d`.
+    Masked stars (``Fluxes.mask_stars`` sets them to -1), non-finite stars,
+    stars at or below zero on many frames
+    (:func:`prose.fluxes.usable_comparisons`) and the target are excluded, as
+    in :func:`prose.fluxes.auto_diff_1d`.
     """
-    eligible = np.all(np.isfinite(fluxes), axis=-1) & (np.mean(fluxes, axis=-1) > 0)
+    eligible = usable_comparisons(fluxes)
     eligible[target] = False
     return eligible
 

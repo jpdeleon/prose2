@@ -4192,6 +4192,25 @@ def _too_sparse_comparisons(fluxes: Fluxes, target_index: int) -> np.ndarray:
     return too_sparse
 
 
+def _exclude_nonpositive_comparisons(
+    fluxes: Fluxes, target_index: int, excluded: np.ndarray
+) -> np.ndarray:
+    """Also exclude comparisons with too many nonpositive frames (#146)."""
+    from prose.fluxes import MAX_NONPOSITIVE_FRACTION
+
+    with np.errstate(invalid="ignore"):
+        nonpositive = (fluxes.fluxes <= 0).any(axis=0).mean(axis=-1)
+    dead = (nonpositive > MAX_NONPOSITIVE_FRACTION) & ~excluded
+    dead[target_index] = False
+    if dead.any():
+        detail = ", ".join(f"{i} ({nonpositive[i]:.0%})" for i in np.flatnonzero(dead))
+        logger.warning(
+            f"excluding comparison candidate(s) at or below zero flux in more "
+            f"than {MAX_NONPOSITIVE_FRACTION:.0%} of frames: {detail}"
+        )
+    return excluded | dead
+
+
 def _impute_comparisons(fluxes: Fluxes, method: str, too_sparse: np.ndarray) -> Fluxes:
     """Impute comparison-star gaps in fluxes and errors along the time axis,
     logging how many frames were imputed per star.
@@ -4219,17 +4238,18 @@ def _impute_comparisons(fluxes: Fluxes, method: str, too_sparse: np.ndarray) -> 
 def _validate_explicit_cids(
     fluxes: Fluxes, cids: list[int], too_sparse: np.ndarray
 ) -> list[int]:
-    """Drop explicit comparisons that are too sparse or still non-finite, so
-    they get the same checks as the automatic pool. An empty result makes the
-    caller fall back to automatic selection."""
+    """Apply the automatic pool's missing and nonpositive flux checks to cIDs.
+
+    An empty result makes the caller fall back to automatic selection.
+    """
     finite = np.all(np.isfinite(fluxes.fluxes), axis=(0, 2))
     rejected = [c for c in cids if too_sparse[c] or not finite[c]]
     if rejected:
         kept = [c for c in cids if c not in rejected]
         logger.warning(
-            f"rejecting explicit comparison ID(s) {rejected}: missing in more "
-            f"than {MAX_COMPARISON_MISSING_FRACTION:.0%} of frames or not finite "
-            f"after imputation; using {kept or 'auto-selection'}"
+            f"rejecting explicit comparison ID(s) {rejected}: missing or at or "
+            f"below zero flux in more than 10% of frames, or not finite after "
+            f"imputation; using {kept or 'auto-selection'}"
         )
         return kept
     return cids
@@ -4289,7 +4309,9 @@ def differential_photometry(
         fluxes = fluxes.mask(valid_target)
 
     too_sparse = _too_sparse_comparisons(fluxes, target_index)
+    too_sparse = _exclude_nonpositive_comparisons(fluxes, target_index, too_sparse)
     fluxes = _impute_comparisons(fluxes, nan_imputation_method, too_sparse)
+    too_sparse = _exclude_nonpositive_comparisons(fluxes, target_index, too_sparse)
 
     n_sources = fluxes.fluxes.shape[1]
     # the auto-selection pool, whichever mode runs: what a datacube may offer
