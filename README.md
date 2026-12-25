@@ -979,7 +979,7 @@ Frames with a nonfinite target measurement in any requested aperture are removed
 
 ### Comparison-star gaps
 
-A comparison candidate missing in more than 10% of frames (in any aperture) is excluded rather than imputed, and the log names it with its missing fraction. Gaps in the remaining comparisons are filled in both fluxes and uncertainties, interpolating against observation time. Before the first or after the last observed sample the nearest observed value is held; values are never extrapolated. The log reports how many frames were imputed per star. Explicit `--cID` comparisons get the same checks: one that is too sparse or still non-finite is rejected with a warning, and if none remain, comparisons are selected automatically.
+A comparison candidate missing in more than 10% of frames (in any aperture) is excluded rather than imputed, and the log names it with its missing fraction. A candidate at or below zero flux in more than 10% of frames (in any aperture) is excluded too, with its fraction in the log: such a star cannot normalise the target, and automatic selection never weights it. Gaps in the remaining comparisons are filled in both fluxes and uncertainties, interpolating against observation time. Before the first or after the last observed sample the nearest observed value is held; values are never extrapolated. The log reports how many frames were imputed per star. Explicit `--cID` comparisons get the same checks: one that is too sparse, at or below zero too often, or still non-finite is rejected with a warning, and if none remain, comparisons are selected automatically.
 
 ### Bad-pixel aperture validity
 

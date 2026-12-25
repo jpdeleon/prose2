@@ -4176,7 +4176,11 @@ def _filled_with_median(values, n_time: int, is_valid) -> np.ndarray | None:
 
 def _too_sparse_comparisons(fluxes: Fluxes, target_index: int) -> np.ndarray:
     """Stars (never the target) missing in more than
-    :data:`MAX_COMPARISON_MISSING_FRACTION` of frames, in any aperture."""
+    :data:`MAX_COMPARISON_MISSING_FRACTION` of frames, or at or below zero flux
+    in more than :data:`prose.fluxes.MAX_NONPOSITIVE_FRACTION` of frames (#146),
+    in any aperture."""
+    from prose.fluxes import MAX_NONPOSITIVE_FRACTION
+
     missing = ~np.isfinite(fluxes.fluxes)
     fraction = missing.any(axis=0).mean(axis=-1)
     too_sparse = fraction > MAX_COMPARISON_MISSING_FRACTION
@@ -4189,7 +4193,17 @@ def _too_sparse_comparisons(fluxes: Fluxes, target_index: int) -> np.ndarray:
             f"excluding comparison candidate(s) missing in more than "
             f"{MAX_COMPARISON_MISSING_FRACTION:.0%} of frames: {detail}"
         )
-    return too_sparse
+    with np.errstate(invalid="ignore"):
+        nonpositive = (fluxes.fluxes <= 0).any(axis=0).mean(axis=-1)
+    dead = (nonpositive > MAX_NONPOSITIVE_FRACTION) & ~too_sparse
+    dead[target_index] = False
+    if dead.any():
+        detail = ", ".join(f"{i} ({nonpositive[i]:.0%})" for i in np.flatnonzero(dead))
+        logger.warning(
+            f"excluding comparison candidate(s) at or below zero flux in more "
+            f"than {MAX_NONPOSITIVE_FRACTION:.0%} of frames: {detail}"
+        )
+    return too_sparse | dead
 
 
 def _impute_comparisons(fluxes: Fluxes, method: str, too_sparse: np.ndarray) -> Fluxes:
@@ -4227,9 +4241,9 @@ def _validate_explicit_cids(
     if rejected:
         kept = [c for c in cids if c not in rejected]
         logger.warning(
-            f"rejecting explicit comparison ID(s) {rejected}: missing in more "
-            f"than {MAX_COMPARISON_MISSING_FRACTION:.0%} of frames or not finite "
-            f"after imputation; using {kept or 'auto-selection'}"
+            f"rejecting explicit comparison ID(s) {rejected}: missing or at or "
+            f"below zero flux in more than 10% of frames, or not finite after "
+            f"imputation; using {kept or 'auto-selection'}"
         )
         return kept
     return cids
