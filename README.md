@@ -282,6 +282,11 @@ the eclipsing-binary colour if any entry is flagged. Each label takes the
 first free spot on rings around its diamond, avoiding other labels, diamonds,
 existing text such as star IDs, and the panel edge
 (`prose/scripts/plot_labels.py`).
+SIMBAD answers are read in both astroquery formats: lowercase columns with
+RA/Dec in degrees (astroquery >= 0.4.8) and uppercase ones with RA in
+sexagesimal hours (older versions, and SIMBAD cache files they wrote). An
+answer that cannot be read is logged as such, not as an outage, and the
+cached table is used.
 
 ### Options
 

@@ -141,6 +141,7 @@ from prose.utils import (
     gaia_query,
     get_frame_saturation,
     get_simbad_data,
+    simbad_coords as simbad_sky_coords,
     header_jd,
     pixel_unit,
     read_filename_per_band,
@@ -5008,9 +5009,7 @@ def plot_ref_image(
         if simbad is not None and not simbad.empty:
             simbad = simbad[simbad.OTYPE != "Star"]
             if not simbad.empty:
-                simbad_coords = SkyCoord(
-                    ra=simbad.RA, dec=simbad.DEC, unit=(u.hourangle, u.deg)
-                )
+                simbad_coords = simbad_sky_coords(simbad)
                 x_pix, y_pix = ref.wcs.wcs_world2pix(
                     np.column_stack([simbad_coords.ra.deg, simbad_coords.dec.deg]), 0
                 ).T
@@ -5828,9 +5827,7 @@ def plot_cutouts(
             simbad = simbad[simbad.OTYPE != "Star"]
             if not simbad.empty:
                 try:
-                    simbad_coords = SkyCoord(
-                        ra=simbad.RA, dec=simbad.DEC, unit=(u.hourangle, u.deg)
-                    )
+                    simbad_coords = simbad_sky_coords(simbad)
                     x_pix_all, y_pix_all = ref.wcs.wcs_world2pix(
                         np.column_stack([simbad_coords.ra.deg, simbad_coords.dec.deg]),
                         0,
