@@ -111,7 +111,7 @@ def test_get_simbad_data_falls_back_to_cache_when_query_fails(
     monkeypatch.setattr(pu.Simbad, "query_region", _raise_offline)  # offline
 
     result = pu.get_simbad_data(coord, "muscat4", fov_arcmin=5)
-    pd.testing.assert_frame_equal(result, cached)
+    pd.testing.assert_frame_equal(result, pu.normalize_simbad_table(cached))
 
 
 def test_get_simbad_data_returns_none_when_query_fails_and_no_cache(
@@ -133,7 +133,7 @@ def test_get_simbad_data_uses_cache_when_field_setup_fails(
     with caplog.at_level("WARNING", logger="prose"):
         result = pu.get_simbad_data(coord, "muscat4", fov_arcmin=5)
 
-    pd.testing.assert_frame_equal(result, cached)
+    pd.testing.assert_frame_equal(result, pu.normalize_simbad_table(cached))
     assert "SIMBAD query unavailable" in caplog.text
 
 

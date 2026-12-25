@@ -118,6 +118,60 @@ def save_cached_df(path, df):
 
 _simbad_cache: dict = {}
 
+# astroquery >= 0.4.8 returns lowercase columns with RA and Dec in degrees;
+# older versions, and cache files they wrote, use uppercase names with RA in
+# sexagesimal hours (#160).
+_SIMBAD_COLUMNS = {"main_id": "MAIN_ID", "ra": "RA", "dec": "DEC", "otype": "OTYPE"}
+
+
+def simbad_coords(df) -> SkyCoord:
+    """Sky positions of a SIMBAD table, whether RA/DEC are degrees or sexagesimal."""
+    ra, dec = df["RA"], df["DEC"]
+    if pd.api.types.is_numeric_dtype(ra) and pd.api.types.is_numeric_dtype(dec):
+        return SkyCoord(ra.to_numpy(float), dec.to_numpy(float), unit="deg")
+    return SkyCoord(
+        ra.astype(str).to_numpy(), dec.astype(str).to_numpy(), unit=(u.hourangle, u.deg)
+    )
+
+
+def normalize_simbad_table(df):
+    """SIMBAD table with ``MAIN_ID``, ``RA`` and ``DEC`` (degrees) and ``OTYPE``.
+
+    Accepts the lowercase format of astroquery >= 0.4.8 and the uppercase one
+    of older versions; normalising twice changes nothing. Raises
+    ``ValueError`` when the coordinates or object types are missing.
+    """
+    renamed = df.rename(
+        columns={c: _SIMBAD_COLUMNS[c.lower()] for c in df.columns if c.lower() in _SIMBAD_COLUMNS}
+    )
+    missing = {"RA", "DEC", "OTYPE"} - set(renamed.columns)
+    if missing:
+        raise ValueError(f"SIMBAD table lacks {sorted(missing)}; columns: {list(df.columns)}")
+    if renamed.empty:
+        return renamed
+    coords = simbad_coords(renamed)
+    return renamed.assign(RA=coords.ra.deg, DEC=coords.dec.deg)
+
+
+def _cached_simbad(cache_path):
+    """Normalised cached SIMBAD table, or ``None`` when absent or unreadable."""
+    df = load_cached_df(cache_path)
+    if df is None:
+        return None
+    try:
+        return normalize_simbad_table(df)
+    except ValueError:
+        return None
+
+
+def _simbad_fallback(cache_path, problem):
+    """Log why the live answer is unusable and return the cached table."""
+    result_df = _cached_simbad(cache_path)
+    outcome = f"using cached result {cache_path}" if result_df is not None else "no cache available"
+    logging.getLogger("prose").warning(f"{problem}; {outcome}")
+    return result_df
+
+
 def get_simbad_data(target_coord, inst, fov_arcmin=None):
     """
     Query SIMBAD sources around a sky coordinate.
@@ -158,25 +212,27 @@ def get_simbad_data(target_coord, inst, fov_arcmin=None):
     try:
         print(f"Querying SIMBAD sources within {fov:.2f} arcmin of ({target_coord.to_string('decimal')})")
         result = _run_with_timeout(query, NETWORK_TIMEOUT_S)
-        if result is None:
-            print("No sources found.")
-            result_df = None
-        else:
-            df = result.to_pandas()
-            coords = SkyCoord(ra=df.RA, dec=df.DEC, unit=(u.hourangle, u.deg))
-            result_df = df[coords.separation(target_coord) < fov * u.arcmin]
-            save_cached_df(cache_path, result_df)  # refresh cache whenever online
-            print(f"For description of Simbad object types, see\n{url}")
     except Exception as exc:  # noqa: BLE001 - degrade to cached result when offline
-        result_df = load_cached_df(cache_path)
-        if result_df is not None:
-            outcome = f"using cached result {cache_path}"
-        else:
-            outcome = "no cache available"
         reason = str(exc) or type(exc).__name__
-        logging.getLogger("prose").warning(
-            f"SIMBAD query unavailable ({reason}); {outcome}"
-        )
+        result_df = _simbad_fallback(cache_path, f"SIMBAD query unavailable ({reason})")
+    else:
+        try:
+            result_df = None
+            if result is not None and len(result) > 0:
+                df = normalize_simbad_table(result.to_pandas())
+                inside = simbad_coords(df).separation(target_coord) < fov * u.arcmin
+                result_df = df[inside]
+        except Exception as exc:  # noqa: BLE001 - a format change is not an outage
+            reason = str(exc) or type(exc).__name__
+            result_df = _simbad_fallback(
+                cache_path, f"SIMBAD answer could not be read ({reason})"
+            )
+        else:
+            if result_df is None:
+                print("No sources found.")
+            else:
+                save_cached_df(cache_path, result_df)  # refresh cache whenever online
+                print(f"For description of Simbad object types, see\n{url}")
 
     _simbad_cache[cache_key] = result_df
     return result_df
