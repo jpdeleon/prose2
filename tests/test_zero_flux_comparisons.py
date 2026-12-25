@@ -78,3 +78,17 @@ def test_explicit_dead_comparison_is_rejected(caplog):
         "rejecting explicit comparison ID(s) [4]" in r.getMessage()
         for r in caplog.records
     )
+
+
+def test_explicit_comparison_is_rejected_when_gap_filling_adds_zeros(caplog):
+    fluxes = _fluxes()
+    fluxes.fluxes[:, DEAD] = fluxes.fluxes[:, 2]
+    fluxes.fluxes[:, DEAD, :10] = np.nan
+    fluxes.fluxes[:, DEAD, 10:20] = 0.0
+
+    with caplog.at_level(logging.WARNING, logger="prose_run_photometry"):
+        diff = rp.differential_photometry(fluxes, TARGET, cids=[DEAD])
+
+    assert np.all(diff.weights[:, DEAD] == 0)
+    assert np.all(np.isfinite(diff.flux[diff.aperture]))
+    assert "rejecting explicit comparison ID(s) [4]" in caplog.text
