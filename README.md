@@ -286,7 +286,8 @@ SIMBAD answers are read in both astroquery formats: lowercase columns with
 RA/Dec in degrees (astroquery >= 0.4.8) and uppercase ones with RA in
 sexagesimal hours (older versions, and SIMBAD cache files they wrote). An
 answer that cannot be read is logged as such, not as an outage, and the
-cached table is used.
+cached table is used. A successful query with zero sources returns no markers
+for that run and preserves any existing disk cache for a later offline run.
 
 ### Options
 

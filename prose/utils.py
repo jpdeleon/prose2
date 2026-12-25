@@ -216,19 +216,20 @@ def get_simbad_data(target_coord, inst, fov_arcmin=None):
         reason = str(exc) or type(exc).__name__
         result_df = _simbad_fallback(cache_path, f"SIMBAD query unavailable ({reason})")
     else:
-        if result is None:
-            print("No sources found.")
+        try:
             result_df = None
-        else:
-            try:
+            if result is not None and len(result) > 0:
                 df = normalize_simbad_table(result.to_pandas())
                 inside = simbad_coords(df).separation(target_coord) < fov * u.arcmin
                 result_df = df[inside]
-            except Exception as exc:  # noqa: BLE001 - a format change is not an outage
-                reason = str(exc) or type(exc).__name__
-                result_df = _simbad_fallback(
-                    cache_path, f"SIMBAD answer could not be read ({reason})"
-                )
+        except Exception as exc:  # noqa: BLE001 - a format change is not an outage
+            reason = str(exc) or type(exc).__name__
+            result_df = _simbad_fallback(
+                cache_path, f"SIMBAD answer could not be read ({reason})"
+            )
+        else:
+            if result_df is None:
+                print("No sources found.")
             else:
                 save_cached_df(cache_path, result_df)  # refresh cache whenever online
                 print(f"For description of Simbad object types, see\n{url}")

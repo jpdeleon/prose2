@@ -97,6 +97,15 @@ def test_old_cache_file_is_read_when_offline(isolated, monkeypatch):
     assert result.OTYPE.tolist() == ["TTauri*"]
 
 
+def test_empty_modern_answer_preserves_the_cache(isolated, monkeypatch):
+    path = pu.coord_cache_path("simbad", TARGET, "muscat4", "5")
+    pu.save_cached_df(path, OLD)
+    monkeypatch.setattr(pu.Simbad, "query_region", _answer(NEW.iloc[:0]))
+
+    assert pu.get_simbad_data(TARGET, "muscat4", fov_arcmin=5) is None
+    pd.testing.assert_frame_equal(pu.load_cached_df(path), OLD)
+
+
 def test_unreadable_answer_is_not_reported_as_an_outage(isolated, monkeypatch, caplog):
     bad = pd.DataFrame({"main_id": ["x"], "otype": ["Star"]})
     monkeypatch.setattr(pu.Simbad, "query_region", _answer(bad))
