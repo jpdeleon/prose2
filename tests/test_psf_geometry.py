@@ -268,7 +268,42 @@ def test_focused_star_keeps_default_cutout(monkeypatch):
 
     out, size = rp.adapt_cutout_size(ref, None)
 
-    assert (out, size, calls) == (ref, rp.CUTOUT_SIZE, [])
+    # One check in a larger cutout agrees, so the original fit is kept as is.
+    assert (out, size) == (ref, rp.CUTOUT_SIZE)
+    assert calls == [rp.CUTOUT_PROBE_SIZE]
+
+
+def _collapsing_refit(true_fwhm, calls):
+    """Fake refit of a defocused ring (#148): a stamp narrower than twice the
+    ring fits a narrow core, 4.4 px, as KELT-9 z did at 35 px."""
+
+    def refit(ref, size, centroid_method):
+        calls.append(size)
+        return SimpleNamespace(fwhm=4.4 if size < 2 * true_fwhm else true_fwhm)
+
+    return refit
+
+
+def test_ring_wider_than_the_first_cutout_is_measured_again_larger(monkeypatch):
+    # The 35 px fit asks for 35 px, which used to end the search at once.
+    calls = []
+    monkeypatch.setattr(rp, "_refit_reference_psf", _collapsing_refit(35.0, calls))
+
+    ref, size = rp.adapt_cutout_size(SimpleNamespace(fwhm=4.4), None)
+
+    assert ref.fwhm == 35.0
+    assert size == pe.required_cutout_size(35.0)
+    assert calls[0] == rp.CUTOUT_PROBE_SIZE
+
+
+def test_small_and_large_starting_cutouts_give_the_same_width(monkeypatch):
+    monkeypatch.setattr(rp, "_refit_reference_psf", _collapsing_refit(35.0, []))
+
+    small = rp.adapt_cutout_size(SimpleNamespace(fwhm=4.4), None)  # fit at 35 px
+    large = rp.adapt_cutout_size(SimpleNamespace(fwhm=35.0), None)  # fit at 165 px
+
+    assert small[0].fwhm == large[0].fwhm
+    assert small[1] == large[1]
 
 
 @pytest.mark.parametrize("fwhm, warns", [(4.0, False), (20.0, True)])

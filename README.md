@@ -444,8 +444,11 @@ sky annulus, assuming r99 grows in proportion to FWHM. The check only warns.
 stars. A fixed 35 px cutout clips any star wider than about 17 px in radius,
 and the PSF fit is then wrong. By default (`--cutout_size` not given) the
 cutout starts at 35 px and is resized to span ±2.5 FWHM (odd, 35–201 px). The
-reference stars are re-cut and refit until the size settles (at most 4 rounds),
-and the final size is used for all frames, the plots and the default
+reference stars are re-cut and refit until the size settles (at most 4 rounds).
+A width that fits the starting 35 px cutout is measured once more in a 105 px
+one, because a defocused ring wider than the cutout can fit as a narrow core
+that asks for 35 px again (#148); if the larger cutout asks for more room,
+sizing continues from there, otherwise the original fit is kept. The final size is used for all frames, the plots and the default
 `--edge_margin`. An explicit `--cutout_size` is kept as given, with a warning
 when it is likely to clip the stars. Each image's fitted ePSF model keeps its
 original pixel grid, so its profile can be plotted after the fitter is reused
