@@ -1,5 +1,20 @@
 # Changelog
 
+## [3.12.0](https://github.com/jpdeleon/prose2/compare/v3.11.1...v3.12.0) (2026-12-25)
+
+
+### Features
+
+* **benchmark:** check known transits against published depth and mid-time ([#164](https://github.com/jpdeleon/prose2/issues/164)) ([#165](https://github.com/jpdeleon/prose2/issues/165)) ([80f35c6](https://github.com/jpdeleon/prose2/commit/80f35c6a11b7dc012dc298dc6f911092f635a3a7))
+
+
+### Bug Fixes
+
+* **comparisons:** never use a star at zero flux on most exposures ([#146](https://github.com/jpdeleon/prose2/issues/146)) ([#168](https://github.com/jpdeleon/prose2/issues/168)) ([0a8d087](https://github.com/jpdeleon/prose2/commit/0a8d0874ca8f5242f82dad3eaa891afe26748b4a))
+* **cutouts:** check a width that fits the first cutout in a larger one ([#148](https://github.com/jpdeleon/prose2/issues/148)) ([#170](https://github.com/jpdeleon/prose2/issues/170)) ([aeddb53](https://github.com/jpdeleon/prose2/commit/aeddb53526ba45b4d34120c3fd8293da60b58bb6))
+* **photometry:** avoid apertures that lose light when focus changes ([#153](https://github.com/jpdeleon/prose2/issues/153)) ([#162](https://github.com/jpdeleon/prose2/issues/162)) ([ab6f4b6](https://github.com/jpdeleon/prose2/commit/ab6f4b65ac16c7524b386ed8abf8a20e53a83420))
+* **simbad:** read astroquery 0.4.11 tables instead of discarding them ([#160](https://github.com/jpdeleon/prose2/issues/160)) ([#169](https://github.com/jpdeleon/prose2/issues/169)) ([5bed9cc](https://github.com/jpdeleon/prose2/commit/5bed9ccc437cb45340f043a04d4586c990058ca7))
+
 ## [3.11.1](https://github.com/jpdeleon/prose2/compare/v3.11.0...v3.11.1) (2026-12-21)
 
 
