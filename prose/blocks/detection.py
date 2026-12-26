@@ -8,6 +8,7 @@ from scipy.interpolate import interp1d
 from skimage.measure import label, regionprops
 
 from prose import Block, Image
+from prose.compact_detections import too_compact, validate_min_area_sigma
 from prose.core.image import Buffer
 from prose.console_utils import info
 from prose.core.source import *
@@ -51,6 +52,7 @@ class _SourceDetection(Block):
         min_sources: int = 0,
         name: str = None,
         min_axis_ratio: float = 0.0,
+        min_area_sigma: float = 0.0,
     ):
         """Base class for sources detection.
 
@@ -85,9 +87,18 @@ class _SourceDetection(Block):
             ``image.computed["axis_ratio_rejected"]`` and logged at DEBUG; a
             WARNING flags cuts that remove a large share of the detections.
             By default 0 (no cut)
+        min_area_sigma : float, optional
+            rejects detections whose thresholded area is more than this many
+            robust sigma below the frame's log(area)-log(peak) relation, such
+            as cosmic-ray hits, which reach a star-like peak in a few pixels
+            (see :mod:`prose.compact_detections`). Needs a compact PSF and at
+            least 10 detections; leave it off for defocused data. Removed
+            regions are stored in ``image.computed["compact_rejected"]``.
+            By default 0 (no cut)
         """
         super().__init__(name=name, read=["data"])
         self.min_axis_ratio = _validate_axis_ratio(min_axis_ratio)
+        self.min_area_sigma = validate_min_area_sigma(min_area_sigma)
         self.n = n
         self.sort = sort
         self.min_separation = min_separation
@@ -224,12 +235,45 @@ class _SourceDetection(Block):
         ]
         if self.min_axis_ratio == 0:
             self._record_axis_ratio_rejections(image, [], len(regions))
-            return regions
-        kept = [r for r in regions if _axis_ratio(r) >= self.min_axis_ratio]
-        rejected = [r for r in regions if _axis_ratio(r) < self.min_axis_ratio]
-        self._record_axis_ratio_rejections(image, rejected, len(regions))
+        else:
+            rejected = [r for r in regions if _axis_ratio(r) < self.min_axis_ratio]
+            regions = [r for r in regions if _axis_ratio(r) >= self.min_axis_ratio]
+            self._record_axis_ratio_rejections(
+                image, rejected, len(regions) + len(rejected)
+            )
+        return self._without_compact(image, regions)
 
-        return kept
+    def _without_compact(self, image, regions):
+        """Drop regions too compact for their peak (``min_area_sigma``) and
+        store them in ``image.computed["compact_rejected"]``."""
+        compact = too_compact(
+            [r.area for r in regions],
+            [r.intensity_max for r in regions],
+            self.min_area_sigma,
+        )
+        records = [
+            {
+                "x": float(r.centroid[1]),
+                "y": float(r.centroid[0]),
+                "peak": float(r.intensity_max),
+                "area": float(r.area),
+            }
+            for r, is_compact in zip(regions, compact)
+            if is_compact
+        ]
+        if hasattr(image, "computed"):
+            image.computed["compact_rejected"] = records
+        if records:
+            logging.getLogger("prose").debug(
+                f"min_area_sigma={self.min_area_sigma:g} rejected {len(records)} "
+                "compact detection(s): "
+                + ", ".join(
+                    f"({d['x']:.0f}, {d['y']:.0f}) peak={d['peak']:.0f} "
+                    f"area={d['area']:.0f}"
+                    for d in records
+                )
+            )
+        return [r for r, is_compact in zip(regions, compact) if not is_compact]
 
     def _record_axis_ratio_rejections(self, image, rejected, n_candidates):
         """Store regions removed by ``min_axis_ratio`` on the image and log them.
@@ -288,6 +332,7 @@ class AutoSourceDetection(_SourceDetection):
         minor_length=0,
         min_sources=0,
         min_axis_ratio=0.0,
+        min_area_sigma=0.0,
     ):
         """Detect all sources.
 
@@ -315,6 +360,9 @@ class AutoSourceDetection(_SourceDetection):
             name of the block, by default None
         min_axis_ratio : float, optional
             minimum minor/major axis ratio of a detection, by default 0 (no cut)
+        min_area_sigma : float, optional
+            rejects detections this many robust sigma too small in area for
+            their peak, such as cosmic rays; about 10, by default 0 (no cut)
         """
         super().__init__(
             threshold=threshold,
@@ -326,6 +374,7 @@ class AutoSourceDetection(_SourceDetection):
             minor_length=minor_length,
             min_sources=min_sources,
             min_axis_ratio=min_axis_ratio,
+            min_area_sigma=min_area_sigma,
         )
 
     def run(self, image):
@@ -335,7 +384,9 @@ class AutoSourceDetection(_SourceDetection):
 
 
 class PointSourceDetection(_SourceDetection):
-    def __init__(self, unit_euler=False, min_area=3, minor_length=2, min_sources=0, **kwargs):
+    def __init__(
+        self, unit_euler=False, min_area=3, minor_length=2, min_sources=0, **kwargs
+    ):
         """Detect point sources (as :py:class:`~prose.core.source.PointSource`).
 
         |read| :code:`Image.data`
@@ -363,6 +414,9 @@ class PointSourceDetection(_SourceDetection):
         min_axis_ratio : float, optional
             minimum minor/major axis ratio of a detection; about 0.1 rejects
             meteor and satellite streaks, by default 0 (no cut)
+        min_area_sigma : float, optional
+            rejects detections this many robust sigma too small in area for
+            their peak, such as cosmic rays; about 10, by default 0 (no cut)
         name : str, optional
             name of the block, by default None
         """
@@ -523,7 +577,9 @@ class Peaks(Block):
 
 
 class _SimplePointSourceDetection(_SourceDetection):
-    def __init__(self, n_stars=None, min_separation=None, sort=True, min_sources=0, name=None):
+    def __init__(
+        self, n_stars=None, min_separation=None, sort=True, min_sources=0, name=None
+    ):
         super().__init__(
             n=n_stars,
             sort=sort,
@@ -610,7 +666,13 @@ except ImportError as e:
 
 class SEDetection(_SimplePointSourceDetection):
     def __init__(
-        self, threshold=2.5, n_stars=None, min_separation=None, sort=True, min_sources=0, name=None
+        self,
+        threshold=2.5,
+        n_stars=None,
+        min_separation=None,
+        sort=True,
+        min_sources=0,
+        name=None,
     ):
         """
         Source Extractor detection.
