@@ -62,6 +62,9 @@ class PrecisionOptions:
     no star clipping, no scintillation term). ``scintillation`` is the
     coefficient C_Y of :func:`prose.scintillation.scintillation_sigma`;
     ``None`` leaves scintillation out of the per-star errors.
+    ``cosmic_rays`` finds cosmic-ray hits in the apertures by comparing
+    exposures (:mod:`prose.cosmic`, #129): hit comparison samples leave their
+    frame's ensemble and frames with a hit target are dropped.
     """
 
     ensemble: str = "greedy"
@@ -71,6 +74,7 @@ class PrecisionOptions:
     clip_sigma: float | None = None
     clip_window: int = DEFAULT_CLIP_WINDOW
     scintillation: float | None = None
+    cosmic_rays: bool = False
 
     def __post_init__(self):
         if self.ensemble not in ENSEMBLES:
@@ -450,6 +454,8 @@ def ensemble_diff(
 
     Same as :func:`prose.fluxes.diff`, except that an ``excluded`` ``(star,
     time)`` sample has zero weight in that frame's comparison ensemble (#107).
+    ``excluded`` may also be ``(aperture, star, time)``, one mask per
+    aperture (cosmic-ray hits differ between apertures, #129).
     Each star is normalized by its mean over every frame, with its excluded
     samples filled by :func:`_interpolate_flagged`, so every star is
     normalized on the same frames and the spike does not bias its level;
@@ -469,6 +475,21 @@ def ensemble_diff(
     if excluded is None or not np.any(excluded):
         return diff(flux, w, err)
     excluded = np.asarray(excluded, dtype=bool)
+    if excluded.ndim == 3:
+        # one (star, time) mask per aperture
+        parts = [
+            ensemble_diff(
+                flux[k : k + 1],
+                w[k : k + 1],
+                None if err is None else err[k : k + 1],
+                excluded[k],
+            )
+            for k in range(flux.shape[0])
+        ]
+        fluxes_out = np.concatenate([p[0] for p in parts])
+        if err is None:
+            return fluxes_out, None
+        return fluxes_out, np.concatenate([p[1] for p in parts])
     mean = _filled_mean(flux, excluded, w)
     norm = flux / mean
     kept = w[..., None] * ~excluded

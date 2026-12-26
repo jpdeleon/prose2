@@ -59,6 +59,8 @@ class BandCube:
     #: (star, frame) samples flagged by per-star clipping; ``None`` -> none
     clipped: np.ndarray | None = None
 
+    hits: np.ndarray | None = None
+
     def __post_init__(self):
         if self.clipped is None:
             object.__setattr__(
@@ -133,6 +135,7 @@ def capture(
     final: Fluxes,
     selectable: np.ndarray,
     clipped: np.ndarray | None = None,
+    hits: np.ndarray | None = None,
 ) -> dict:
     """Arrays for the datacube from differential photometry's inputs.
 
@@ -143,18 +146,33 @@ def capture(
     ``clipped`` is the ``(star, frame)`` mask of samples per-star clipping
     flagged in ``full`` (all False when omitted).
     """
-    frames = np.isin(full.time, final.time)
-    if int(frames.sum()) != len(final.time):
-        raise ValueError("frame times are not unique; cannot align datacube frames")
+    frames = _final_frames(full, final)
     if clipped is None:
         clipped = np.zeros(full.fluxes.shape[1:], dtype=bool)
     return {
         "fluxes": full.fluxes[..., frames],
         "errors": None if full.errors is None else full.errors[..., frames],
         "time": np.asarray(full.time)[frames],
+        "hits": None if hits is None else hits[..., frames],
         "selectable": np.asarray(selectable, dtype=bool),
         "clipped": np.asarray(clipped, dtype=bool)[..., frames],
     }
+
+
+def _final_frames(full, final) -> np.ndarray:
+    """Exposures of ``full`` that ``final`` kept, in order.
+
+    Matched by the exposure index differencing carries (``_frame_index``),
+    so two exposures with the same timestamp stay distinct. Without it, by
+    time, which needs unique timestamps.
+    """
+    index = getattr(final, "data", {}).get("_frame_index")
+    if index is not None:
+        return np.asarray(index, dtype=int)
+    frames = np.isin(full.time, final.time)
+    if int(frames.sum()) != len(final.time):
+        raise ValueError("frame times are not unique; cannot align datacube frames")
+    return frames
 
 
 def _display_ids(n_stars: int, ref_band_star_ids) -> np.ndarray:
@@ -201,6 +219,7 @@ def band_cube_from_reduction(
         weights=np.array(weights),
         aperture=int(diff.aperture),
         clipped=raw.get("clipped"),
+        hits=raw.get("hits"),
     )
 
 
@@ -213,7 +232,19 @@ def _difference(cube: BandCube, local: np.ndarray, aperture: int, weights: np.nd
         else cube.errors[[aperture]][:, stars, :].astype(float)
     )
     excluded = np.asarray(cube.clipped, dtype=bool)[stars]
+    if cube.hits is not None:
+        cosmic = cube.hits[aperture, stars]
+        excluded = excluded | (cosmic & (weights[:, None] > 0))
     flux, err = ensemble_diff(sub, weights[None, :], sub_err, excluded)
+    if cube.hits is not None:
+        unavailable = (cosmic & (weights[:, None] > 0)).any(axis=0) & ~(
+            (weights[:, None] > 0) & ~excluded
+        ).any(axis=0)
+        if aperture != cube.aperture:
+            unavailable |= cosmic[0]
+        flux[..., unavailable] = np.nan
+        if err is not None:
+            err[..., unavailable] = np.nan
     return flux[0, 0], (None if err is None else err[0, 0])
 
 
@@ -278,6 +309,8 @@ def save_datacube(
             out[p + "errors"] = c.errors.astype(STORE_DTYPE)
         for name in _ARRAY_FIELDS:
             out[p + name] = np.asarray(getattr(c, name))
+        if c.hits is not None:
+            out[p + "hits"] = c.hits
         out[p + "clipped"] = np.asarray(c.clipped, dtype=bool)
         out[p + "aper_unit"] = np.array(c.aper_unit)
         out[p + "target_index"] = np.array(c.target_index)
@@ -304,6 +337,7 @@ def load_datacube(path: Path) -> Datacube:
                 aperture=int(z[p + "aperture"]),
                 # absent from cubes written before #107: nothing marked
                 clipped=z[p + "clipped"] if p + "clipped" in z else None,
+                hits=z[p + "hits"] if p + "hits" in z else None,
                 **{name: z[p + name] for name in _ARRAY_FIELDS},
             )
         return Datacube(
