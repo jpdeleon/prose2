@@ -122,7 +122,11 @@ from prose.scripts.psf_extent import (
 )
 from prose.reference_wcs import WcsVerdict, has_celestial_wcs, verify_reference_wcs
 from prose.scripts.solve_wcs_astrometry import logger as _wcs_logger
-from prose.scripts.solve_wcs_astrometry import inject_wcs_into_file, load_wcs_fits
+from prose.scripts.solve_wcs_astrometry import (
+    inject_wcs_into_file,
+    load_wcs_fits,
+    add_local_solver_arguments,
+)
 from prose.target_epoch import (
     gaia_epochs,
     TARGET_GAIA_MATCH_ARCSEC,
@@ -6677,6 +6681,16 @@ def _calibration_args(
     if bands:
         calib_args.extend(["--bands", *bands])
     calib_args.extend(["--solve_wcs", args.wcs_method])
+    if args.wcs_method == "astrometry-local":
+        for attribute, flag in (
+            ("astrometry_config", "--astrometry-config"),
+            ("astrometry_temp_dir", "--astrometry-temp-dir"),
+            ("solve_field", "--solve-field"),
+            ("astrometry_timeout", "--astrometry-timeout"),
+        ):
+            value = getattr(args, attribute, None)
+            if value is not None:
+                calib_args.extend([flag, str(value)])
     if getattr(args, "target_coord", None) is not None:
         # The plate solve uses it as its position hint: the header pointing
         # can be a fixed placeholder far from the field (#99).
@@ -7120,15 +7134,16 @@ def parse_args(argv=None) -> argparse.Namespace:
         action="store_true",
         help="Use barycorrpy for BJD-TDB (default: astropy light-travel).",
     )
+    add_local_solver_arguments(ap)
     ap.add_argument(
         "--wcs_method",
         "--wcs-method",
         dest="wcs_method",
-        choices=["twirl", "astrometry.net"],
+        choices=["twirl", "astrometry.net", "astrometry-local"],
         default="astrometry.net",
         help="WCS solving method for calibration: 'twirl' (twirl+Gaia, no API key "
         "needed) or 'astrometry.net' (nova.astrometry.net, requires ASTROMETRY_NET_API_KEY). "
-        "Default: %(default)s.",
+        "Use astrometry-local for offline solve-field. Default: %(default)s.",
     )
     ap.add_argument(
         "--test_run",
