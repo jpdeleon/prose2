@@ -8,13 +8,14 @@ replacement instead of failing or falling back to a mismatched local set.
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
 import numpy as np
 
-from prose.utils import frames_from_obslog
+from prose.utils import frames_from_obslog, scan_fits_headers
 
 # Mirrors calibrate_muscat2.EXPOSURE_RTOL/EXPOSURE_ATOL: only exact exposure
 # matches are trustworthy without a master bias.
@@ -22,6 +23,16 @@ EXPOSURE_RTOL = 1e-3
 EXPOSURE_ATOL = 1e-2
 
 NIGHT_DATE_FORMAT = "%y%m%d"
+
+# Median sky [raw pixel units] below which a calibrated frame is suspicious.
+# Bias drift within a night moves the sky by a few units only.
+NEGATIVE_SKY_LIMIT = -20.0
+
+# Increase when a change alters the pixels of calibrated frames, so that frames
+# saved by an older version are calibrated again instead of reused.
+# 2: unmatched darks are subtracted unscaled (#150).
+CALIBRATION_VERSION = 2
+CALIBRATION_VERSION_KEY = "CALVER"
 
 
 def night_distance_days(night_a: str, night_b: str) -> int | None:
@@ -112,3 +123,37 @@ def find_frames_in_other_nights(
             return sorted(set(matches)), night_name
 
     return [], None
+
+
+def count_outdated_calibrated_frames(calib_dir: Path, raw_files: list) -> int:
+    """Count saved calibrations of *raw_files* made by an older version.
+
+    Every frame is checked because an interrupted recalibration leaves old and
+    new frames side by side. Frames without a saved calibration are not counted.
+    """
+    expected = (Path(calib_dir) / f"{Path(f).stem}_calibrated.fits" for f in raw_files)
+    headers = scan_fits_headers(
+        [path for path in expected if path.is_file()],
+        keys=(CALIBRATION_VERSION_KEY,),
+        description="Checking calibrated frames",
+    )
+    current = str(CALIBRATION_VERSION)
+    return sum(h.get(CALIBRATION_VERSION_KEY) != current for _, h in headers)
+
+
+def warn_if_sky_negative(calibration, image, band: str, logger: logging.Logger) -> bool:
+    """Warn when *calibration* leaves a clearly negative sky in *image*.
+
+    This points to a dark that does not match the science frames. *image* is
+    calibrated in place. *logger* is the caller's, so that the warning reaches
+    the log file of the target. Returns whether the warning was logged.
+    """
+    calibration.run(image)
+    sky = float(np.nanmedian(image.data))
+    if not sky < NEGATIVE_SKY_LIMIT:
+        return False
+    logger.warning(
+        f"[{band}] negative sky after calibration (median {sky:.0f}); "
+        "check that the darks match the science frames"
+    )
+    return True

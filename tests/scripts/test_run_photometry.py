@@ -46,16 +46,24 @@ def _write_wcs_sidecar(path, wcs):
     hdu.writeto(path, overwrite=True)
 
 
-def test_resolve_simbad_target_uses_decimal_degree_columns(monkeypatch):
+@pytest.mark.parametrize(
+    "columns",
+    [
+        {"ra": [130.125], "dec": [-12.5]},
+        {"RA": ["08 40 30"], "DEC": ["-12 30 00"]},
+    ],
+    ids=["decimal-degrees", "legacy-sexagesimal"],
+)
+def test_resolve_simbad_target(monkeypatch, columns):
     class FakeSimbad:
         def query_object(self, name):
             assert name == "EPIC 211945201"
-            return Table({"ra": [130.123], "dec": [-12.456]})
+            return Table(columns)
 
     monkeypatch.setattr(rp, "Simbad", FakeSimbad)
     coord = rp._resolve_simbad_target("EPIC 211945201")
-    assert coord.ra.deg == pytest.approx(130.123)
-    assert coord.dec.deg == pytest.approx(-12.456)
+    assert coord.ra.deg == pytest.approx(130.125)
+    assert coord.dec.deg == pytest.approx(-12.5)
 
 
 @pytest.mark.parametrize(
@@ -435,6 +443,20 @@ class _FakeDiff:
         return self._df.copy()
 
 
+def test_photometry_df_identifies_frames_after_rejection_and_masking():
+    # The sequence discarded exposure 1, then cleaning removed exposure 2.
+    fluxes = rp.Fluxes(
+        np.ones(3),
+        time=np.arange(3),
+        errors=np.ones(3),
+        data={"frame": np.array(["frame-0.fits", "frame-2.fits", "frame-3.fits"])},
+    )
+    diff = fluxes.mask(np.array([True, False, True]))
+    df = rp.photometry_df(diff, diff.time)
+    assert df["Frame"].tolist() == ["frame-0.fits", "frame-3.fits"]
+    assert "frame" not in fluxes.bin(2).data
+
+
 def test_photometry_df_renames_columns_and_adds_bjd():
     n = 4
     base = pd.DataFrame(
@@ -450,7 +472,10 @@ def test_photometry_df_renames_columns_and_adds_bjd():
         }
     )
     bjd = base["time"].to_numpy() + 0.0005
-    out = rp.photometry_df(_FakeDiff(base, error=np.full(n, 0.001)), bjd)
+    diff = _FakeDiff(base, error=np.full(n, 0.001))
+    assert "GJD_UTC" not in rp.photometry_df(diff, bjd)
+    out = rp.photometry_df(diff, bjd, include_gjd_utc=True)
+    np.testing.assert_array_equal(out["GJD_UTC"], base["time"])
 
     for col in (
         "GJD_UTC",
@@ -530,6 +555,43 @@ def test_aper_radii_pix_fwhm_unit_scales_by_reference_fwhm():
     radii, rin, rout = rp.aper_radii_pix(r)
     np.testing.assert_allclose(radii, [4.0, 8.0])
     assert (rin, rout) == (12.0, 20.0)
+
+
+@pytest.mark.parametrize("n_lost, warns", [(0, False), (5, False), (30, True)])
+def test_frame_losses_are_recorded_and_large_ones_warned(caplog, n_lost, warns):
+    phot = rp.SimpleNamespace(
+        discards={"AlignReferenceSources": [str(i) for i in range(n_lost)]}
+    )
+    outcome = {}
+    with caplog.at_level("WARNING"):
+        rp._record_frame_losses("rp", phot, 100, outcome)
+    assert outcome == dict(frames_total=100, frames_discarded=n_lost)
+    assert ("30 of 100 frames (30%)" in caplog.text) is warns
+    assert ("AlignReferenceSources=30" in caplog.text) is warns
+
+
+@pytest.mark.parametrize(
+    "value, shown",
+    [
+        (9.6, "10"),
+        (19.8, "20"),
+        (40.24, "40"),
+        (50.2, "50"),
+        (100.3, "100"),
+        (40.0, "40"),
+        (38.6, "39"),
+        (0.0, "0"),
+        (0.2, "0"),
+    ],
+)
+def test_format_pix_value_keeps_trailing_zeros(value, shown):
+    assert rp._format_pix_value(value) == shown
+
+
+def test_aperture_geometry_title_with_fractional_radii():
+    radii = np.array([14.24, 27.24, 40.24])
+    title = rp.aperture_geometry_title(radii, 50.2, 103.4)
+    assert title == "apertures: r=(14, 40) dr=13; annuli=(50, 103) pix"
 
 
 def test_aperture_geometry_title_formats_pixel_grid():
@@ -873,12 +935,14 @@ def test_build_reference_target_index_override_bypasses_gaia(tmp_path, monkeypat
         rout=12.0,
         target_index_override=1,
     )
+    assert result["identification_method"] == "explicit_index"
     assert result["target_index"] == 1
     assert not called, "find_target_index should not have been called"
 
 
+@pytest.mark.parametrize("override", [2, "append"])
 def test_build_reference_target_override_appends_target_at_next_index(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, override
 ):
     """A manual ID immediately after detected sources denotes a forced target."""
     _patch_ref_seq(monkeypatch)
@@ -892,9 +956,10 @@ def test_build_reference_target_override_appends_target_at_next_index(
         aper_radii=np.array([3.0, 4.0, 5.0]),
         rin=8.0,
         rout=12.0,
-        target_index_override=2,
+        target_index_override=override,
     )
 
+    assert result["identification_method"] == "force_added_coordinate"
     assert result["target_index"] == 2
     assert len(result["ref"].sources) == 3
 
@@ -921,13 +986,16 @@ def test_build_reference_target_override_rejects_larger_missing_index(
 def test_build_reference_target_index_override_None_still_calls_find(
     tmp_path, monkeypatch
 ):
-    """When ``target_index_override`` is None the normal Gaia path runs."""
+    """When ``target_index_override`` is None the WCS cross-match picks the
+    detected source at the target coordinate."""
     _patch_ref_seq(monkeypatch)
     fpath = _write_minimal_fits(tmp_path)
 
-    from astropy.coordinates import SkyCoord
+    from astropy.io import fits
+    from astropy.wcs import WCS
 
-    coord = SkyCoord(0, 0, unit="deg")
+    # Source 1 of _FakeRefSeq sits at pixel (10, 10).
+    coord = WCS(fits.getheader(fpath)).pixel_to_world(10.0, 10.0)
     result = rp.build_reference(
         fpath,
         coord,
@@ -936,24 +1004,21 @@ def test_build_reference_target_index_override_None_still_calls_find(
         rout=12.0,
         target_index_override=None,
     )
-    assert isinstance(result["target_index"], int)
-    assert result["target_index"] >= 0
+    assert result["identification_method"] == "wcs_match"
+    assert result["target_index"] == 1
 
 
-def test_build_reference_falls_back_to_source0_when_target_unmatched(
-    tmp_path, monkeypatch, caplog
-):
+def test_build_reference_fails_when_target_unmatched(tmp_path, monkeypatch):
     """When the target can't be matched to a detected source (here it sits ~180
-    deg away / the TAN projection is degenerate), build_reference warns and falls
-    back to a real detected source instead of fabricating one at the center. The
-    kept source coordinates stay finite and the returned index is in range."""
+    deg away), build_reference must fail the band and ask for --tID instead of
+    silently reducing source 0 (#55 A2)."""
     _patch_ref_seq(monkeypatch)
     fpath = _write_minimal_fits(tmp_path)
 
     from astropy.coordinates import SkyCoord
 
-    with caplog.at_level("WARNING", logger="prose_run_photometry"):
-        result = rp.build_reference(
+    with pytest.raises(rp.TargetNotFoundError, match="--tID"):
+        rp.build_reference(
             fpath,
             SkyCoord(180, 0, unit="deg"),
             aper_radii=np.array([3.0, 4.0, 5.0]),
@@ -961,11 +1026,6 @@ def test_build_reference_falls_back_to_source0_when_target_unmatched(
             rout=12.0,
             target_index_override=None,
         )
-
-    coords = np.array([s.coords for s in result["ref"].sources], dtype=float)
-    assert np.all(np.isfinite(coords))
-    assert 0 <= result["target_index"] < len(result["ref"].sources)
-    assert any("Falling back to source 0" in r.message for r in caplog.records)
 
 
 def test_plot_ref_image_handles_empty_simbad_and_omits_avoided_sources(
@@ -1052,10 +1112,8 @@ def test_plot_ref_image_labels_defaulted_target(tmp_path, monkeypatch):
     ref.sources = Sources(np.array([[10, 10], [5, 5]]))
     target_coord = __import__("astropy").coordinates.SkyCoord(0, 0, unit="deg")
     out1 = tmp_path / "ref1.png"
-    out2 = tmp_path / "ref2.png"
 
-    # Test case 1: defaulted_to_brightest=False -> should annotate "Target"
-    r1 = {"ref": ref, "band": "gp", "target_index": 0, "defaulted_to_brightest": False}
+    r1 = {"ref": ref, "band": "gp", "target_index": 0}
     # Mock ax.annotate to capture the label
     annotations = []
     import matplotlib.pyplot as plt
@@ -1070,12 +1128,7 @@ def test_plot_ref_image_labels_defaulted_target(tmp_path, monkeypatch):
 
     rp.plot_ref_image(r1, target_coord, "muscat4", out1)
     assert "Target" in annotations
-
-    # Test case 2: defaulted_to_brightest=True -> should annotate "Target???"
-    annotations.clear()
-    r2 = {"ref": ref, "band": "gp", "target_index": 0, "defaulted_to_brightest": True}
-    rp.plot_ref_image(r2, target_coord, "muscat4", out2)
-    assert "Target???" in annotations
+    assert "Target???" not in annotations
 
 
 def test_plot_ref_image_simbad_eclbin_color(tmp_path, monkeypatch):
@@ -1548,7 +1601,7 @@ def test_build_reference_warns_when_target_near_edge(tmp_path, monkeypatch, capl
     assert any("within 6 px of a CCD edge" in r.message for r in caplog.records)
 
 
-def test_find_target_index_falls_back_when_over_5_arcsec(monkeypatch):
+def test_find_target_index_raises_when_over_5_arcsec(monkeypatch):
     class FakeRef:
         def __init__(self):
             self.sources = [_FakeSrc([10.0, 10.0])]
@@ -1567,7 +1620,42 @@ def test_find_target_index_falls_back_when_over_5_arcsec(monkeypatch):
 
     ref = FakeRef()
     target_coord = SkyCoord(0.0, 0.0, unit="deg")
-    assert rp.find_target_index(ref, target_coord) == 0
+    with pytest.raises(rp.TargetNotFoundError) as excinfo:
+        rp.find_target_index(ref, target_coord)
+    message = str(excinfo.value)
+    assert "--tID" in message
+    # The nearest detected source and its separation are named so the user
+    # can pick the target ID without re-running.
+    assert "idx 0" in message and "arcsec" in message
+
+
+def test_find_target_index_raises_without_wcs():
+    class NoWcsRef:
+        sources = [_FakeSrc([10.0, 10.0])]
+        wcs = None
+
+    from astropy.coordinates import SkyCoord
+
+    with pytest.raises(rp.TargetNotFoundError, match="no usable WCS"):
+        rp.find_target_index(NoWcsRef(), SkyCoord(0.0, 0.0, unit="deg"))
+
+
+def test_find_target_index_returns_match_within_5_arcsec():
+    class Ref:
+        sources = [_FakeSrc([1.0, 1.0]), _FakeSrc([10.0, 10.0])]
+
+        @property
+        def wcs(self):
+            return self
+
+        def pixel_to_world(self, x, y):
+            from astropy.coordinates import SkyCoord
+
+            return SkyCoord([5.0, 0.0], [5.0, 0.0005], unit="deg")
+
+    from astropy.coordinates import SkyCoord
+
+    assert rp.find_target_index(Ref(), SkyCoord(0.0, 0.0, unit="deg")) == 1
 
 
 def test_order_bands_for_target_id_inference_delays_no_wcs_bands():
@@ -1682,8 +1770,8 @@ def test_build_reference_target_pixel_override_uses_nearest_source(
         target_pixel_override=np.array([9.7, 10.2]),
     )
 
+    assert result["identification_method"] == "other_band_pixel"
     assert result["target_index"] == 1
-    assert result["defaulted_to_brightest"] is False
     assert not called
 
 
@@ -1736,23 +1824,21 @@ def test_build_reference_uses_pixel_fallback_when_own_wcs_match_fails(
         target_pixel_fallback=np.array([9.7, 10.2]),  # near source 1
     )
 
+    assert result["identification_method"] == "other_band_pixel"
     assert result["target_index"] == 1
-    assert result["defaulted_to_brightest"] is False
     assert not called
 
 
-def test_build_reference_pixel_fallback_too_far_defaults_to_source0(
-    tmp_path, monkeypatch, caplog
-):
+def test_build_reference_pixel_fallback_too_far_fails(tmp_path, monkeypatch):
     """When even the borrowed pixel position is too far from any detected
-    source, fall back to source 0 exactly as with no fallback at all."""
+    source, the band fails and asks for --tID exactly as with no fallback."""
     _patch_ref_seq(monkeypatch)
     fpath = _write_minimal_fits(tmp_path)
 
     from astropy.coordinates import SkyCoord
 
-    with caplog.at_level("WARNING", logger="prose_run_photometry"):
-        result = rp.build_reference(
+    with pytest.raises(rp.TargetNotFoundError, match="--tID"):
+        rp.build_reference(
             fpath,
             SkyCoord(180, 0, unit="deg"),
             aper_radii=np.array([3.0, 4.0, 5.0]),
@@ -1760,12 +1846,6 @@ def test_build_reference_pixel_fallback_too_far_defaults_to_source0(
             rout=12.0,
             target_pixel_fallback=np.array([200.0, 200.0]),
         )
-
-    assert result["target_index"] == 0
-    assert result["defaulted_to_brightest"] is True
-    assert any(
-        "target pixel fallback also unusable" in r.message for r in caplog.records
-    )
 
 
 def test_run_band_relaxes_edge_exclusion_when_empty_comparisons(tmp_path, monkeypatch):
@@ -1805,8 +1885,10 @@ def test_run_band_relaxes_edge_exclusion_when_empty_comparisons(tmp_path, monkey
                     def fluxes(self):
                         class FakeFluxes:
                             def __init__(self):
-                                self._fluxes = np.ones((5, 2, 2))
+                                # (aperture, star, time), matching time
+                                self._fluxes = np.ones((2, 2, 5))
                                 self._time = np.arange(5)
+                                self.errors = None
 
                             def copy(self):
                                 return self
@@ -1821,6 +1903,7 @@ def test_run_band_relaxes_edge_exclusion_when_empty_comparisons(tmp_path, monkey
                                 class FakeDiff:
                                     def __init__(self):
                                         self.time = np.arange(5)
+                                        self.metadata = {}
 
                                 return FakeDiff()
 
@@ -1828,6 +1911,7 @@ def test_run_band_relaxes_edge_exclusion_when_empty_comparisons(tmp_path, monkey
                                 class FakeDiff:
                                     def __init__(self):
                                         self.time = np.arange(5)
+                                        self.metadata = {}
 
                                 return FakeDiff()
 
@@ -1862,7 +1946,8 @@ def test_run_band_relaxes_edge_exclusion_when_empty_comparisons(tmp_path, monkey
     assert result["avoid_cids"] is None or 0 not in result["avoid_cids"]
 
 
-def test_run_band_remaps_target_index_from_reference_band(tmp_path, monkeypatch):
+@pytest.mark.parametrize("scale", [False, True])
+def test_run_band_remaps_target_index_from_reference_band(tmp_path, monkeypatch, scale):
     from prose import Fluxes
     from prose.core.source import Sources
     from astropy.coordinates import SkyCoord
@@ -1882,13 +1967,13 @@ def test_run_band_remaps_target_index_from_reference_band(tmp_path, monkeypatch)
     reference = {
         "ref": FakeImage(),
         "target_index": 0,
-        "aper_radii": np.array([3.0]),
+        "identification_method": "wcs_match",
+        "aper_radii": np.array([3.0, 5.0]),
         "rin": 8.0,
         "rout": 12.0,
-        "scale": False,
+        "scale": scale,
         "edge_cids": [],
         "gaia_df": None,
-        "defaulted_to_brightest": False,
     }
 
     monkeypatch.setattr(rp, "build_reference", lambda *a, **kw: reference)
@@ -1914,7 +1999,13 @@ def test_run_band_remaps_target_index_from_reference_band(tmp_path, monkeypatch)
         return MockPhot()
 
     def mock_diff(
-        fluxes, target_index, cids=None, avoid_cids=None, nan_imputation_method="linear"
+        fluxes,
+        target_index,
+        cids=None,
+        avoid_cids=None,
+        nan_imputation_method="linear",
+        keep_datacube=False,
+        precision=None,
     ):
         captured["diff_target_index"] = target_index
 
@@ -1922,13 +2013,20 @@ def test_run_band_remaps_target_index_from_reference_band(tmp_path, monkeypatch)
             def __init__(self):
                 self.time = np.arange(4, dtype=float)
                 self.target = target_index
+                self.comparisons = np.array([0])
+                self.aperture = 0
+                self.apertures = np.array([[2.0], [4.0]])
+                self.flux = np.ones(4)
+                self.error = np.full(4, 0.01)
 
         return FakeDiff()
 
     monkeypatch.setattr(rp, "photometry_sequence", mock_photometry_sequence)
     monkeypatch.setattr(rp, "differential_photometry", mock_diff)
 
+    outcome = {}
     result = rp.run_band(
+        outcome=outcome,
         band="gp",
         files=[str(_write_minimal_fits(tmp_path, "science.fits"))],
         ref_file=str(_write_minimal_fits(tmp_path, "reference.fits")),
@@ -1936,6 +2034,17 @@ def test_run_band_remaps_target_index_from_reference_band(tmp_path, monkeypatch)
         ref_source_positions=ref_band_positions,
     )
 
+    assert outcome == dict(
+        identification_method="shared_reference_wcs_match",
+        target_index=1,
+        comparison_stars=[0],
+        aperture_index=0,
+        aperture_radius_px=3.0,
+        peak_search_radius=5.0,
+        peak_search_radius_unit="fwhm" if scale else "pix",
+        frames_total=1,
+        frames_discarded=0,
+    )
     assert result is not None
     assert captured["sequence_target_index"] == 1
     assert captured["diff_target_index"] == 1
@@ -1968,7 +2077,6 @@ def test_run_band_remaps_cids_and_avoid_cids_from_reference_band(tmp_path, monke
         "scale": False,
         "edge_cids": [],
         "gaia_df": None,
-        "defaulted_to_brightest": False,
     }
 
     monkeypatch.setattr(rp, "build_reference", lambda *a, **kw: reference)
@@ -1992,7 +2100,13 @@ def test_run_band_remaps_cids_and_avoid_cids_from_reference_band(tmp_path, monke
         return MockPhot()
 
     def mock_diff(
-        fluxes, target_index, cids=None, avoid_cids=None, nan_imputation_method="linear"
+        fluxes,
+        target_index,
+        cids=None,
+        avoid_cids=None,
+        nan_imputation_method="linear",
+        keep_datacube=False,
+        precision=None,
     ):
         captured["diff_cids"] = cids
         captured["diff_avoid_cids"] = avoid_cids
@@ -2291,9 +2405,7 @@ def test_main_exclude_after_jd_drops_only_matching_frames(tmp_path, caplog):
     with caplog.at_level("INFO", logger="prose_run_photometry"):
         rp.main(argv)
 
-    assert any(
-        "excluded 1 of 2 frame" in r.message for r in caplog.records
-    )
+    assert any("excluded 1 of 2 frame" in r.message for r in caplog.records)
     # the filter itself did not abort the run (only 'drop.fits' was excluded,
     # 'keep.fits' survives) -- any eventual failure is downstream (MAST/etc.)
     assert not any(
@@ -2304,9 +2416,7 @@ def test_main_exclude_after_jd_drops_only_matching_frames(tmp_path, caplog):
 
 def test_main_exclude_before_jd_excludes_everything_aborts(tmp_path, caplog):
     _write_minimal_fits(tmp_path, "a.fits")
-    fits.setval(
-        tmp_path / "a.fits", "DATE-OBS", value="2025-04-16T00:00:00"
-    )
+    fits.setval(tmp_path / "a.fits", "DATE-OBS", value="2025-04-16T00:00:00")
 
     argv = [
         "--target_name",
@@ -2328,9 +2438,7 @@ def test_main_exclude_before_jd_excludes_everything_aborts(tmp_path, caplog):
     )
 
 
-def test_main_exclude_jd_paired_window_drops_only_frames_inside_it(
-    tmp_path, caplog
-):
+def test_main_exclude_jd_paired_window_drops_only_frames_inside_it(tmp_path, caplog):
     before_path = _write_sinistro_fits(tmp_path, "before.fits", "lsc")
     inside_path = _write_sinistro_fits(tmp_path, "inside.fits", "lsc")
     after_path = _write_sinistro_fits(tmp_path, "after.fits", "lsc")
@@ -2354,14 +2462,10 @@ def test_main_exclude_jd_paired_window_drops_only_frames_inside_it(
     with caplog.at_level("INFO", logger="prose_run_photometry"):
         rp.main(argv)
 
-    assert any(
-        "excluded 1 of 3 frame" in r.message for r in caplog.records
-    )
+    assert any("excluded 1 of 3 frame" in r.message for r in caplog.records)
 
 
-def test_main_exclude_jd_window_outside_data_span_warns_but_continues(
-    tmp_path, caplog
-):
+def test_main_exclude_jd_window_outside_data_span_warns_but_continues(tmp_path, caplog):
     fpath = _write_sinistro_fits(tmp_path, "a.fits", "lsc")
     fits.setval(fpath, "DATE-OBS", value="2025-04-16T00:00:00")
     # JD(a) = 2460781.5 -- nowhere near the window below
@@ -2380,9 +2484,7 @@ def test_main_exclude_jd_window_outside_data_span_warns_but_continues(
         rp.main(argv)
 
     # always logged, even when the count is zero
-    assert any(
-        "excluded 0 of 1 frame" in r.message for r in caplog.records
-    )
+    assert any("excluded 0 of 1 frame" in r.message for r in caplog.records)
     warnings = [r for r in caplog.records if r.levelname == "WARNING"]
     assert any(
         "excluded 0 frames" in r.message and "do not overlap" in r.message
@@ -2429,8 +2531,7 @@ def test_main_exclude_before_jd_applies_before_test_run_truncation(tmp_path, cap
     # truncated 2-frame test-run sample
     assert any("excluded 3 of 6 frame" in r.message for r in caplog.records)
     assert any(
-        "test-run: limiting to 2 frames per band" in r.message
-        for r in caplog.records
+        "test-run: limiting to 2 frames per band" in r.message for r in caplog.records
     )
     assert not any(
         "after --exclude_after_jd/--exclude_before_jd; aborting" in r.message
@@ -2672,6 +2773,99 @@ def test_plot_raw_flux_adds_utc_secondary_axis(tmp_path, monkeypatch):
     assert from_jd(t0) == pytest.approx(0.0)
 
 
+def _raw_flux_band_results(tmp_path, fluxes):
+    from astropy.io import fits
+    from astropy.wcs import WCS
+    from prose import FITSImage
+    from prose.core.source import Sources
+
+    w = WCS(naxis=2)
+    w.wcs.crpix = [10, 10]
+    w.wcs.cdelt = [0.01, 0.01]
+    w.wcs.crval = [0.0, 0.0]
+    w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    hdr = w.to_header()
+    hdr["TELESCOP"] = "2m0a"
+    hdr["INSTRUME"] = "ep09"
+    hdr["SITEID"] = "coj"
+    hdr["OBJECT"] = "test"
+    hdr["EXPTIME"] = 1
+    hdr["FILTER"] = "gp"
+    hdr["AIRMASS"] = 1.0
+    hdr["JD"] = 2460000.0
+    hdr["DATE-OBS"] = "2025-04-16T00:00:00"
+    fpath = tmp_path / "test.fits"
+    fits.writeto(fpath, np.ones((20, 20)), header=hdr)
+
+    n_stars, n = fluxes.shape
+    ref = FITSImage(fpath)
+    ref.sources = Sources(np.array([[10 - k, 10 - k] for k in range(n_stars)]))
+    ref.telescope.jd_scale = "jd"
+    time = 2460000.0 + np.linspace(0.0, 0.1, n)
+
+    diff = SimpleNamespace(
+        time=time, target=0, comparisons=list(range(1, n_stars)), aperture=0
+    )
+    flux_obj = SimpleNamespace(time=time, fluxes=fluxes[None, :, :])
+    return {"gp": {"ref": ref, "diff": diff, "fluxes": flux_obj}}
+
+
+@pytest.mark.parametrize("outlier", [False, True])
+def test_plot_raw_flux_labels_stay_inside_axes(tmp_path, monkeypatch, outlier):
+    """Star ID labels must stay inside the panel for few, low-dispersion curves."""
+    rng = np.random.default_rng(1)
+    n = 200
+    # Uniform noise spans only ~±1.7 sigma, so mean + 4 sigma falls above
+    # the top curve's data range and used to push the label out of the axes.
+    fluxes = rng.uniform(990.0, 1010.0, size=(3, n))
+    if outlier:
+        fluxes[2, 5] = 1500.0
+    band_results = _raw_flux_band_results(tmp_path, fluxes)
+
+    captured = {}
+    monkeypatch.setattr(rp, "_savefig", lambda fig, path: captured.update(fig=fig))
+    rp.plot_raw_flux(band_results, tmp_path / "raw.png", "T", "inst", "d", 0)
+
+    _assert_labels_inside_axes(captured["fig"], n_axes=1, n_labels=3)
+
+
+def _assert_labels_inside_axes(fig, n_axes, n_labels):
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    # Secondary x-axes are also in fig.axes; keep only the panels with labels.
+    panels = [ax for ax in fig.axes if ax.texts]
+    assert len(panels) == n_axes
+    for ax in panels:
+        ax_box = ax.get_window_extent(renderer)
+        labels = [t for t in ax.texts if t.get_text()]
+        assert len(labels) == n_labels
+        for text in labels:
+            box = text.get_window_extent(renderer)
+            assert box.y1 <= ax_box.y1 + 0.5, text.get_text()
+            assert box.y0 >= ax_box.y0 - 0.5, text.get_text()
+
+
+def test_plot_covariates_labels_stay_inside_shared_axes(tmp_path, monkeypatch):
+    """With sharey=True, every panel's top label must fit the shared y-limit."""
+    rng = np.random.default_rng(2)
+    n = 200
+    signals = ["flux", "fwhm", "peak", "airmass", "bkg", "dx", "dy"]
+    band_results = _raw_flux_band_results(tmp_path, rng.normal(size=(2, n)))
+    ref = band_results["gp"]["ref"]
+    time = band_results["gp"]["diff"].time
+    results = {}
+    for band in ("gp", "ip"):
+        # Uniform noise keeps each curve within ~±1.7 sigma of its mean.
+        df = pd.DataFrame({s: rng.uniform(0.0, 1.0, n) for s in signals})
+        results[band] = {"ref": ref, "diff": SimpleNamespace(df=df, time=time)}
+
+    captured = {}
+    monkeypatch.setattr(rp, "_savefig", lambda fig, path: captured.update(fig=fig))
+    rp.plot_covariates(results, tmp_path / "cov.png", "T", "inst", "d", 0)
+
+    _assert_labels_inside_axes(captured["fig"], n_axes=2, n_labels=len(signals))
+
+
 def test_plot_stacks_draws_saturation_axhline(tmp_path, monkeypatch):
     from astropy.io import fits
     from astropy.wcs import WCS
@@ -2750,6 +2944,9 @@ def test_plot_ref_image_custom_cmap(tmp_path, monkeypatch):
     from astropy.io import fits
     from astropy.wcs import WCS
 
+    # Colormap rendering must not depend on SIMBAD availability.
+    monkeypatch.setattr(rp, "get_simbad_data", lambda *a, **kw: None)
+
     w = WCS(naxis=2)
     w.wcs.crpix = [10, 10]
     w.wcs.cdelt = [0.01, 0.01]
@@ -2804,6 +3001,7 @@ def test_plot_ref_image_custom_cmap(tmp_path, monkeypatch):
 
     assert show_kwargs.get("cmap") == "Greys"
     assert "crimson" in scatter_colors
+    assert out.is_file()
 
 
 def test_nearby_stars_csv_generation(tmp_path, monkeypatch):
@@ -3285,39 +3483,45 @@ def test_persistent_reference_sources_rejects_transient_with_telescope_drift():
     assert diagnostics["kept"] == 5
 
 
-def test_persistent_reference_sources_protects_explicit_target_index():
+def test_quality_selection_restores_and_maps_explicit_target_label(monkeypatch):
     stars = np.array(
         [[10.0, 10.0], [30.0, 12.0], [15.0, 35.0], [42.0, 38.0], [55.0, 20.0]]
     )
     tier2 = [
         rp.FramePixelQuality(
             path=Path("anchor.fits"),
-            source_coords=np.vstack([stars, [100.0, 100.0]]),
+            source_coords=np.vstack([stars, [85.0, 80.0], [100.0, 100.0]]),
         ),
         rp.FramePixelQuality(path=Path("f1.fits"), source_coords=stars + [2.0, 1.0]),
         rp.FramePixelQuality(path=Path("f2.fits"), source_coords=stars + [-1.0, 2.0]),
     ]
 
-    keep, _ = rp.persistent_reference_sources(tier2, 0, protected_source_index=5)
+    monkeypatch.setattr(rp, "pixel_validate_candidates", lambda *args: tier2)
+    files = [candidate.path for candidate in tier2]
+    options = dict(instrument="muscat2", top_k=3, target_coord=None)
+    _, original = rp.select_reference_frame(files, **options)
+    assert original["persistent_source_indices"] == [0, 1, 2, 3, 4]
 
-    assert keep == [0, 1, 2, 3, 4, 5]
+    _, rerun = rp.select_reference_frame(files, protected_source_index=6, **options)
+    kept = rerun["persistent_source_indices"]
+    assert kept == [0, 1, 2, 3, 4, 6]
+    assert rp.map_tid_to_kept(6, kept, rerun["persistence"]["detected"], False) == 5
 
 
 def test_select_source_indices_filters_and_renumbers_sources():
-    image = SimpleNamespace(
-        sources=rp.Sources(
-            [
-                rp.PointSource(coords=np.array([float(i), float(i)]), i=i)
-                for i in range(4)
-            ],
-            type="PointSource",
-        )
+    from prose import Image
+
+    image = Image(data=np.zeros((8, 8)))
+    image.sources = rp.Sources(
+        [rp.PointSource(coords=np.array([float(i), float(i)]), i=i) for i in range(4)],
+        type="PointSource",
     )
 
     rp.SelectSourceIndices([0, 2, 99]).run(image)
 
     assert np.array_equal(image.sources.coords, [[0.0, 0.0], [2.0, 2.0]])
     assert [source.i for source in image.sources] == [0, 1]
+    assert image.computed["override_ids"] == [0, 2]
 
 
 def test_format_ref_selection_report_position_mode_is_minimal():
@@ -3471,6 +3675,7 @@ def _example_shared_reference(seed=3):
 
     shared = example_image(seed=seed)
     ny, nx = shared.data.shape
+    shared.telescope = SimpleNamespace(saturation=None)
     shared._sources = _fake_sources([[nx / 2, ny / 2], [nx / 3, ny / 3]])
     w = WCS(naxis=2)
     w.wcs.crpix = [nx / 2, ny / 2]
@@ -3487,6 +3692,10 @@ def test_build_display_reference_single_frame_real_construction(monkeypatch):
     from astropy.io.fits import Header
 
     shared = _example_shared_reference()
+    rp.blocks.Cutouts(shape=35).run(shared)
+    shared = rp._refit_reference_psf(shared, 71, None)
+    assert shared.computed["cutouts"] is shared.cutouts
+    assert shared.cutouts[0].data.shape == (71, 71)
     own_header = Header()
     own_header["OBJECT"] = "TOI-1"
     warped = np.full(shared.data.shape, 7.0)
@@ -3494,6 +3703,7 @@ def test_build_display_reference_single_frame_real_construction(monkeypatch):
     class FakeImg:
         def __init__(self, _path):
             self.header = own_header
+            self.telescope = SimpleNamespace(saturation=None)
             self.data = np.ones(shared.data.shape)
 
     monkeypatch.setattr(rp, "FITSImage", FakeImg)
@@ -3520,6 +3730,8 @@ def test_build_display_reference_single_frame_real_construction(monkeypatch):
     # Per-source cutouts were recomputed on the display data.
     assert "cutouts" in disp.computed
     assert len(disp.computed["cutouts"]) == len(shared.sources.coords)
+    assert disp.cutouts[0].data.shape == (21, 21)
+    np.testing.assert_allclose(disp.cutouts[0].data, 7.0)
 
 
 def test_build_display_reference_median_stacks_aligned_frames(monkeypatch):
@@ -3531,6 +3743,7 @@ def test_build_display_reference_median_stacks_aligned_frames(monkeypatch):
             from astropy.io.fits import Header
 
             self.header = Header()
+            self.telescope = SimpleNamespace(saturation=None)
             self.data = np.ones(shared.data.shape)
 
     warps = iter(
@@ -3575,6 +3788,7 @@ def test_build_display_reference_real_detection_and_warp(monkeypatch):
         w.wcs.crval = [10.0, 20.0]
         w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
         im.wcs = w
+        im.telescope = SimpleNamespace(saturation=None)
         return im
 
     shared = make_frame()
@@ -3688,7 +3902,6 @@ def test_run_band_forwards_display_stack_nframes(tmp_path, monkeypatch):
         "scale": False,
         "edge_cids": [],
         "gaia_df": None,
-        "defaulted_to_brightest": False,
     }
     monkeypatch.setattr(rp, "build_reference", lambda *a, **kw: reference)
 
@@ -3709,7 +3922,13 @@ def test_run_band_forwards_display_stack_nframes(tmp_path, monkeypatch):
         return MockPhot()
 
     def mock_diff(
-        fluxes, target_index, cids=None, avoid_cids=None, nan_imputation_method="linear"
+        fluxes,
+        target_index,
+        cids=None,
+        avoid_cids=None,
+        nan_imputation_method="linear",
+        keep_datacube=False,
+        precision=None,
     ):
         class FakeDiff:
             def __init__(self):
@@ -3768,7 +3987,6 @@ def test_run_band_skips_display_reference_for_reference_band(tmp_path, monkeypat
         "scale": False,
         "edge_cids": [],
         "gaia_df": None,
-        "defaulted_to_brightest": False,
     }
     monkeypatch.setattr(rp, "build_reference", lambda *a, **kw: reference)
 
@@ -3789,7 +4007,13 @@ def test_run_band_skips_display_reference_for_reference_band(tmp_path, monkeypat
         return MockPhot()
 
     def mock_diff(
-        fluxes, target_index, cids=None, avoid_cids=None, nan_imputation_method="linear"
+        fluxes,
+        target_index,
+        cids=None,
+        avoid_cids=None,
+        nan_imputation_method="linear",
+        keep_datacube=False,
+        precision=None,
     ):
         return SimpleNamespace(time=np.arange(4, dtype=float), target=target_index)
 
@@ -3897,9 +4121,7 @@ def test_check_refid_exptime_consistency_warns_for_bands_without_exptime(
     assert "rp" in warnings[0] and "EXPTIME" in warnings[0]
 
 
-def test_check_refid_exptime_consistency_no_warning_when_all_present(
-    tmp_path, caplog
-):
+def test_check_refid_exptime_consistency_no_warning_when_all_present(tmp_path, caplog):
     refs = {
         "gp": _write_fits_with_exptime(tmp_path / "a.fits", 30.0),
         "rp": _write_fits_with_exptime(tmp_path / "b.fits", 30.0),
@@ -4106,3 +4328,252 @@ def test_test_run_window_by_time_centres_each_band_on_matching_time(tmp_path):
     assert gp[5] in windows["gp"]
     assert ip[10] in windows["ip"]
     assert all(len(v) == 4 for v in windows.values())
+
+
+# ------------------------- _stacks plot labels/units -------------------------
+
+
+def _gaussian_star(shape=(60, 60), amp=1000.0, sigma=2.0, sky=100.0):
+    y, x = np.indices(shape)
+    cy, cx = shape[0] / 2, shape[1] / 2
+    return sky + amp * np.exp(-((x - cx) ** 2 + (y - cy) ** 2) / (2 * sigma**2))
+
+
+def test_enclosed_flux_profile_levels_off_at_one_by_inner_annulus():
+    data = _gaussian_star()
+    center = np.array(data.shape)[::-1] / 2
+    enclosed = rp._enclosed_flux_profile(data, center, rin=15.0, rout=25.0)
+    assert enclosed is not None
+    assert enclosed[14] == pytest.approx(1.0)
+    assert enclosed[2] < 0.9  # still rising inside ~1.5 sigma
+    assert np.all(np.diff(enclosed[:15]) >= -1e-9)
+
+
+def test_enclosed_flux_profile_returns_none_for_flat_sky():
+    data = np.full((40, 40), 50.0)
+    assert rp._enclosed_flux_profile(data, np.array([20.0, 20.0]), 8, 12) is None
+
+
+@pytest.mark.parametrize(
+    "display, expected",
+    [
+        (None, "radial profile"),
+        (
+            SimpleNamespace(computed={"n_stacked": 1}),
+            "radial profile (1 aligned frame)",
+        ),
+        (
+            SimpleNamespace(computed={"n_stacked": 7}),
+            "radial profile (median of 7 aligned frames)",
+        ),
+    ],
+)
+def test_stacks_profile_title_names_stack_depth(display, expected):
+    assert rp._stacks_profile_title({"display_ref": display}) == expected
+
+
+def _cutout_wcs(shape=(60, 60), arcsec_per_pix=1.0):
+    w = WCS(naxis=2)
+    w.wcs.crpix = [shape[1] / 2 + 1, shape[0] / 2 + 1]  # FITS 1-based -> centre
+    w.wcs.cdelt = [-arcsec_per_pix / 3600, arcsec_per_pix / 3600]
+    w.wcs.crval = [150.0, 20.0]
+    w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    return w
+
+
+def _gaia_at_offsets(offsets_pix, mags, w):
+    """Gaia-like table placing sources at pixel offsets from the cutout centre."""
+    xy = np.array([[30.0 + dx, 30.0 + dy] for dx, dy in offsets_pix])
+    sky = w.pixel_to_world(xy[:, 0], xy[:, 1])
+    return pd.DataFrame({"ra": sky.ra.deg, "dec": sky.dec.deg, "phot_g_mean_mag": mags})
+
+
+def _stacks_result(header, saturation, pixel_scale=None, wcs=None, gaia_df=None):
+    class FakeCutout:
+        def __init__(self):
+            self.data = _gaussian_star()
+            self.wcs = wcs
+
+    class FakeImg:
+        def __init__(self):
+            self.header = header
+            self.telescope = SimpleNamespace(
+                saturation=saturation, pixel_scale=pixel_scale
+            )
+            self.sources = _fake_sources([[30.0, 30.0]])
+
+        def cutout(self, coords, shape, reset_index=False):
+            return FakeCutout()
+
+    return dict(
+        ref=FakeImg(),
+        diff=SimpleNamespace(aperture=0),
+        target_index=0,
+        aper_radii=np.array([6.0]),
+        rin=15.0,
+        rout=25.0,
+        scale=False,
+        gaia_df=gaia_df,
+        display_ref=None,
+    )
+
+
+def _render_stacks(monkeypatch, tmp_path, result, **kwargs):
+    captured = {}
+    monkeypatch.setattr(rp, "_savefig", lambda fig, path: captured.update(fig=fig))
+    rp.plot_stacks({"gp": result}, tmp_path / "s.png", "T", "inst", "d", 0, **kwargs)
+    (subfig,) = captured["fig"].subfigs
+    img_ax, profile_ax, twin_ax = subfig.axes
+    assert profile_ax.get_legend() is None  # legend is shared by the whole row
+    (row_legend,) = subfig.legends
+    legend = [t.get_text() for t in row_legend.get_texts()]
+    return profile_ax, twin_ax, legend
+
+
+def test_nearest_gaia_neighbour_skips_target_and_picks_closest():
+    w = _cutout_wcs()
+    gaia = _gaia_at_offsets([(0, 0), (12, 5), (-3, 4), (20, 0)], [10, 11, 13.5, 9], w)
+    cutout = SimpleNamespace(data=np.zeros((60, 60)), wcs=w)
+    target = w.pixel_to_world(30.0, 30.0)
+
+    nn = rp._nearest_gaia_neighbour(cutout, gaia, target_coord=target)
+
+    assert nn.dist == pytest.approx(5.0, abs=1e-3)
+    assert nn.dmag == pytest.approx(3.5)
+    assert (nn.x, nn.y) == pytest.approx((27.0, 34.0), abs=1e-3)
+
+
+def test_nearest_gaia_neighbour_without_target_coord_uses_centre_source():
+    w = _cutout_wcs()
+    gaia = _gaia_at_offsets([(0.5, 0), (8, 0)], [12, 14], w)
+    cutout = SimpleNamespace(data=np.zeros((60, 60)), wcs=w)
+
+    nn = rp._nearest_gaia_neighbour(cutout, gaia)
+
+    assert nn.dist == pytest.approx(8.0, abs=1e-3)
+    assert nn.dmag == pytest.approx(2.0)
+
+
+@pytest.mark.parametrize(
+    "gaia_offsets, wcs",
+    [([(0, 0)], _cutout_wcs()), ([(0, 0), (5, 0)], None)],
+    ids=["target-only", "no-wcs"],
+)
+def test_nearest_gaia_neighbour_returns_none_without_a_neighbour(gaia_offsets, wcs):
+    gaia = _gaia_at_offsets(gaia_offsets, [10] * len(gaia_offsets), _cutout_wcs())
+    cutout = SimpleNamespace(data=np.zeros((60, 60)), wcs=wcs)
+    assert rp._nearest_gaia_neighbour(cutout, gaia) is None
+
+
+def test_plot_stacks_marks_nearest_gaia_star_in_gaia_marker_colour(
+    monkeypatch, tmp_path
+):
+    w = _cutout_wcs()
+    gaia = _gaia_at_offsets([(0, 0), (0, 18)], [11.0, 12.5], w)
+    result = _stacks_result({}, None, pixel_scale=0.5, wcs=w, gaia_df=gaia)
+    ax, twin, legend = _render_stacks(monkeypatch, tmp_path, result)
+
+    label = "nearest Gaia star 18 px (9.0″), ΔG = +1.5"
+    assert label in legend
+    (line,) = [ln for ln in ax.get_lines() if ln.get_label() == label]
+    assert line.get_xdata()[0] == pytest.approx(18.0, abs=1e-3)
+    assert line.get_color() == rp.COLOR_GAIA
+    # Overlay off: the neighbour still gets its own "+" on the cutout.
+    img_ax = ax.figure.axes[0]
+    (marker,) = img_ax.collections
+    assert tuple(marker.get_offsets()[0]) == pytest.approx((30.0, 48.0), abs=1e-3)
+
+
+def test_plot_stacks_enclosed_flux_uses_its_own_colour(monkeypatch, tmp_path):
+    result = _stacks_result({}, None)
+    _, twin, _ = _render_stacks(monkeypatch, tmp_path, result)
+    (curve,) = twin.get_lines()
+    assert curve.get_color() == rp.COLOR_ENCLOSED_FLUX
+    assert rp.COLOR_ENCLOSED_FLUX not in set(rp.BAND_COLORS.values())
+    assert rp.COLOR_ENCLOSED_FLUX not in set(rp.get_plot_colors().values())
+
+
+def test_plot_stacks_labels_pixels_in_electrons_for_banzai_frames(
+    monkeypatch, tmp_path
+):
+    result = _stacks_result({"GAIN": 1.0, "SATURATE": 120000.0}, 120000.0, 0.27)
+    ax, twin, legend = _render_stacks(monkeypatch, tmp_path, result)
+
+    assert ax.get_ylabel() == "pixel value (e-)"
+    assert "saturation 120,000 e- (single frame)" in legend
+    assert "aperture r = 6 px (1.6″)" in legend
+    assert "sky annulus 15–25 px" in legend
+    assert {"max pixel in ring", "mean pixel in ring"} <= set(legend)
+    assert "enclosed flux (sky-sub.)" in legend
+    assert twin.get_ylabel() == "enclosed flux / flux(<r_in)"
+    assert "flux" not in ax.get_ylabel()
+    assert ax.get_title() == "radial profile"
+    peak_texts = [t.get_text() for t in ax.texts]
+    assert peak_texts == ["peak 1,100 e- (1% sat.)"]
+
+
+def test_plot_stacks_defaults_to_adu_without_saturation(monkeypatch, tmp_path):
+    result = _stacks_result({"GAIN": 1.9}, None)
+    ax, _, legend = _render_stacks(monkeypatch, tmp_path, result)
+
+    assert ax.get_ylabel() == "pixel value (ADU)"
+    assert "aperture r = 6 px" in legend
+    assert not any(label.startswith("saturation") for label in legend)
+    assert [t.get_text() for t in ax.texts] == ["peak 1,100 ADU"]
+
+
+# ----------------------------- resolve_saturation -----------------------------
+
+_MUSCAT2_HEADER = {"TELESCOP": "TCS 1.52m tel.", "INSTRUME": "MuSCAT2", "FILTER": "g"}
+
+
+@pytest.mark.parametrize(
+    "header, instrument, telescope, expected",
+    [
+        # MuSCAT2: no GAIN/SATURATE -> the matched telescope file's limit.
+        (
+            _MUSCAT2_HEADER,
+            "muscat2",
+            SimpleNamespace(name="MuSCAT2_i", saturation=62000, _default=False),
+            (62000.0, "MuSCAT2_i telescope file"),
+        ),
+        (
+            {"INSTRUME": "MuSCAT", "FILTER": "g"},
+            "muscat",
+            SimpleNamespace(name="MuSCAT_g", saturation=55000, _default=False),
+            (55000.0, "MuSCAT_g telescope file"),
+        ),
+        # "muscat" must not borrow a MuSCAT2 file (prefix match is exact).
+        (
+            {"INSTRUME": "MuSCAT", "FILTER": "g"},
+            "muscat",
+            SimpleNamespace(name="MuSCAT2_g", saturation=62000, _default=False),
+            (None, "unknown"),
+        ),
+        # Unmatched camera: Telescope()'s generic 55000 is not a real limit.
+        (
+            _MUSCAT2_HEADER,
+            "muscat2",
+            SimpleNamespace(name="default_TCS 1.52m tel.", saturation=55000),
+            (None, "unknown"),
+        ),
+        # Other instruments without a header limit get no fallback.
+        (
+            {"FILTER": "gp"},
+            "unknown",
+            SimpleNamespace(name="Unknown_x", saturation=55000),
+            (None, "unknown"),
+        ),
+    ],
+    ids=["muscat2", "muscat", "muscat-vs-muscat2-file", "unmatched", "other"],
+)
+def test_resolve_saturation_falls_back_to_telescope_file_for_muscat(
+    header, instrument, telescope, expected
+):
+    assert rp.resolve_saturation(header, instrument, telescope) == expected
+
+
+def test_resolve_saturation_prefers_header_value():
+    telescope = SimpleNamespace(name="MuSCAT2_g", saturation=62000)
+    header = {"TELID": "1m0a", "SITEID": "coj", "FILTER": "g", "SATURATE": 50000}
+    assert rp.resolve_saturation(header, "muscat2", telescope) == (50000, "header")

@@ -1,5 +1,7 @@
 import csv
+import pickle
 import inspect
+import logging
 import urllib
 from datetime import datetime, timedelta
 from functools import wraps
@@ -18,6 +20,8 @@ from astropy.time import Time
 from astropy.visualization import ZScaleInterval
 from scipy import ndimage
 from astroquery.simbad import Simbad
+
+from prose.target_epoch import GAIA_RELEASE_EPOCHS
 
 earth2sun = (c.R_earth / c.R_sun).value
 
@@ -114,6 +118,60 @@ def save_cached_df(path, df):
 
 _simbad_cache: dict = {}
 
+# astroquery >= 0.4.8 returns lowercase columns with RA and Dec in degrees;
+# older versions, and cache files they wrote, use uppercase names with RA in
+# sexagesimal hours (#160).
+_SIMBAD_COLUMNS = {"main_id": "MAIN_ID", "ra": "RA", "dec": "DEC", "otype": "OTYPE"}
+
+
+def simbad_coords(df) -> SkyCoord:
+    """Sky positions of a SIMBAD table, whether RA/DEC are degrees or sexagesimal."""
+    ra, dec = df["RA"], df["DEC"]
+    if pd.api.types.is_numeric_dtype(ra) and pd.api.types.is_numeric_dtype(dec):
+        return SkyCoord(ra.to_numpy(float), dec.to_numpy(float), unit="deg")
+    return SkyCoord(
+        ra.astype(str).to_numpy(), dec.astype(str).to_numpy(), unit=(u.hourangle, u.deg)
+    )
+
+
+def normalize_simbad_table(df):
+    """SIMBAD table with ``MAIN_ID``, ``RA`` and ``DEC`` (degrees) and ``OTYPE``.
+
+    Accepts the lowercase format of astroquery >= 0.4.8 and the uppercase one
+    of older versions; normalising twice changes nothing. Raises
+    ``ValueError`` when the coordinates or object types are missing.
+    """
+    renamed = df.rename(
+        columns={c: _SIMBAD_COLUMNS[c.lower()] for c in df.columns if c.lower() in _SIMBAD_COLUMNS}
+    )
+    missing = {"RA", "DEC", "OTYPE"} - set(renamed.columns)
+    if missing:
+        raise ValueError(f"SIMBAD table lacks {sorted(missing)}; columns: {list(df.columns)}")
+    if renamed.empty:
+        return renamed
+    coords = simbad_coords(renamed)
+    return renamed.assign(RA=coords.ra.deg, DEC=coords.dec.deg)
+
+
+def _cached_simbad(cache_path):
+    """Normalised cached SIMBAD table, or ``None`` when absent or unreadable."""
+    df = load_cached_df(cache_path)
+    if df is None:
+        return None
+    try:
+        return normalize_simbad_table(df)
+    except ValueError:
+        return None
+
+
+def _simbad_fallback(cache_path, problem):
+    """Log why the live answer is unusable and return the cached table."""
+    result_df = _cached_simbad(cache_path)
+    outcome = f"using cached result {cache_path}" if result_df is not None else "no cache available"
+    logging.getLogger("prose").warning(f"{problem}; {outcome}")
+    return result_df
+
+
 def get_simbad_data(target_coord, inst, fov_arcmin=None):
     """
     Query SIMBAD sources around a sky coordinate.
@@ -134,7 +192,6 @@ def get_simbad_data(target_coord, inst, fov_arcmin=None):
         pandas.DataFrame : filtered SIMBAD table with objects in radius
     """
     url = "https://simbad.cds.unistra.fr/Pages/guide/otypes.htx"
-    Simbad.add_votable_fields("otype")
 
     if inst.lower() == 'sinistro':
         inst += '_2x2'
@@ -146,112 +203,155 @@ def get_simbad_data(target_coord, inst, fov_arcmin=None):
         return _simbad_cache[cache_key]
 
     cache_path = coord_cache_path("simbad", target_coord, inst, f"{fov:g}")
+
+    def query():
+        # Also contacts the server, so an outage must reach the fallback below.
+        Simbad.add_votable_fields("otype")
+        return Simbad.query_region(target_coord, radius=fov * u.arcmin)
+
     try:
         print(f"Querying SIMBAD sources within {fov:.2f} arcmin of ({target_coord.to_string('decimal')})")
-        result = _run_with_timeout(
-            lambda: Simbad.query_region(target_coord, radius=fov * u.arcmin),
-            NETWORK_TIMEOUT_S,
-        )
-        if result is None:
-            print("No sources found.")
-            result_df = None
-        else:
-            df = result.to_pandas()
-            coords = SkyCoord(ra=df.RA, dec=df.DEC, unit=(u.hourangle, u.deg))
-            result_df = df[coords.separation(target_coord) < fov * u.arcmin]
-            save_cached_df(cache_path, result_df)  # refresh cache whenever online
-            print(f"For description of Simbad object types, see\n{url}")
+        result = _run_with_timeout(query, NETWORK_TIMEOUT_S)
     except Exception as exc:  # noqa: BLE001 - degrade to cached result when offline
-        result_df = load_cached_df(cache_path)
-        if result_df is not None:
-            print(f"SIMBAD query unavailable ({exc}); using cached result {cache_path}")
+        reason = str(exc) or type(exc).__name__
+        result_df = _simbad_fallback(cache_path, f"SIMBAD query unavailable ({reason})")
+    else:
+        try:
+            result_df = None
+            if result is not None and len(result) > 0:
+                df = normalize_simbad_table(result.to_pandas())
+                inside = simbad_coords(df).separation(target_coord) < fov * u.arcmin
+                result_df = df[inside]
+        except Exception as exc:  # noqa: BLE001 - a format change is not an outage
+            reason = str(exc) or type(exc).__name__
+            result_df = _simbad_fallback(
+                cache_path, f"SIMBAD answer could not be read ({reason})"
+            )
         else:
-            print(f"SIMBAD query unavailable ({exc}); no cache available")
+            if result_df is None:
+                print("No sources found.")
+            else:
+                save_cached_df(cache_path, result_df)  # refresh cache whenever online
+                print(f"For description of Simbad object types, see\n{url}")
 
     _simbad_cache[cache_key] = result_df
     return result_df
 
-def get_saturation_from_header(h) -> dict:
-    """Only works for LCO data header"""
-    gain = h['GAIN']
+_ELECTRON_BUNITS = {"e", "e-", "electron", "electrons"}
+_ADU_BUNITS = {"adu", "count", "counts", "dn"}
+
+
+def pixel_unit(h) -> str:
+    """Unit of the pixel values stored in a frame: ``"e-"`` or ``"ADU"``.
+
+    The pipeline never applies gain, so pixels keep the unit of the input FITS.
+    ``BUNIT`` wins when present. Otherwise BANZAI-reduced LCO frames are
+    recognised by ``GAIN`` of 1 with a ``SATURATE`` keyword, which means the
+    data were normalized to electrons. Anything else is treated as raw ADU.
+    """
+    bunit = str(h.get("BUNIT", "") or "").strip()
+    if bunit:
+        if bunit.lower() in _ELECTRON_BUNITS:
+            return "e-"
+        if bunit.lower() in _ADU_BUNITS:
+            return "ADU"
+        return bunit
+    try:
+        gain = float(h.get("GAIN", np.nan))
+    except (TypeError, ValueError):
+        gain = np.nan
+    if gain == 1.0 and "SATURATE" in h:
+        return "e-"
+    return "ADU"
+
+
+def _lco_frame_saturation(h) -> tuple[float, tuple[str, ...]]:
+    """Validated LCO frame limit and the bands its camera can schedule.
+
+    The limit is in the units of the stored pixels: BANZAI scales SATURATE
+    alongside the image when normalizing gain, so the header value must not be
+    divided by the original detector gain. Raw frames likewise use their own
+    SATURATE (in ADU). Missing or invalid
+    limits are unknown, never replaced with another camera's full well.
+    MAXLIN is diagnostic only; this function describes saturation.
+    """
+    base_limit = float(h["SATURATE"])
+    if not np.isfinite(base_limit) or base_limit <= 0:
+        raise ValueError("SATURATE must be finite and positive")
     # 2m0a telescopes (MuSCAT)
-    if h['TELID'] == '2m0a':
-        is_narrow = h['filter'].endswith('_narrow')
-        nb_names = ['g_narrow','Na_D','i_narrow','z_narrow']
-        bb_names = ['gp','rp','ip','zs']
-        sat_m3 = [120_000/1.9, int(120_000/1.88), int(82_000/1.8), int(100_000/2.0)]
-        sat_m4 = [64_000, 64_000, 46_000, 64_000]
+    if h["TELID"] == "2m0a":
+        nb_names = ["g_narrow", "Na_D", "i_narrow", "z_narrow"]
+        bb_names = ["gp", "rp", "ip", "zs"]
         url = "https://lco.global/observatory/instruments/muscat/"
-        
-        if h['SITEID'] == 'coj':  # MuSCAT4
-            if is_narrow:
-                saturation_limits = {b: s for b,s in zip(nb_names,sat_m4)}  
-            else: 
-                saturation_limits = {b: s for b,s in zip(bb_names,sat_m4)}
-        elif h['SITEID'] == 'ogg':  # MuSCAT3
-            if is_narrow:
-                saturation_limits = {b: s for b,s in zip(nb_names,sat_m3)}  
-            else: 
-                saturation_limits = {b: s for b,s in zip(bb_names,sat_m3)}
-        else:
+        if h["SITEID"] not in ("coj", "ogg"):
             raise ValueError("Site ID must be 'coj' or 'ogg' for 2m0a telescopes")
-    
+        band_names = bb_names + nb_names
+
     # 1m0a telescopes (Sinistro)
-    elif h['TELID'] == '1m0a':
-        sinistro_sites = ['lsc', 'cpt', 'coj', 'tfn', 'elp']
-        if h['SITEID'] not in sinistro_sites:
-            raise ValueError(f"Site ID must be one of {sinistro_sites} for 1m0a telescopes")
-        
+    elif h["TELID"] == "1m0a":
+        sinistro_sites = ["lsc", "cpt", "coj", "tfn", "elp"]
+        if h["SITEID"] not in sinistro_sites:
+            raise ValueError(
+                f"Site ID must be one of {sinistro_sites} for 1m0a telescopes"
+            )
+
         url = "https://lco.global/observatory/instruments/sinistro/"
-        if float(h.get('GAIN', 1.0)) == 1.0 and 'SATURATE' in h:
-            base_limit = h['SATURATE']
-            gain = 1.0
-        else:
-            gain = 6.6 if h.get('CONFMODE') == 'central_2k_2x2' else 1.0
-            base_limit = 340_000 / gain
         # up/Y/w are schedulable on the SOPHIA-equipped units (ep60+); one limit
         # per frame comes from SATURATE, so it is the same for every band.
-        saturation_limits = {
-            b: base_limit for b in ('up', 'gp', 'rp', 'ip', 'zs', 'Y', 'w')
-        }
+        band_names = ["up", "gp", "rp", "ip", "zs", "Y", "w"]
 
     # 0m4x telescopes (LCO 0.4m network: SBIG STL-6303 and QHY600+DeltaRho 350)
-    elif h['TELID'].startswith('0m4'):
-        network_04m_sites = ['lsc', 'cpt', 'coj', 'tfn', 'elp', 'ogg']
-        if h['SITEID'] not in network_04m_sites:
-            raise ValueError(f"Site ID must be one of {network_04m_sites} for 0m4 telescopes")
+    elif h["TELID"].startswith("0m4"):
+        network_04m_sites = ["lsc", "cpt", "coj", "tfn", "elp", "ogg"]
+        if h["SITEID"] not in network_04m_sites:
+            raise ValueError(
+                f"Site ID must be one of {network_04m_sites} for 0m4 telescopes"
+            )
 
         url = "https://lco.global/observatory/instruments/qhy600-delta-rho-350/"
-        if float(h.get('GAIN', 1.0)) == 1.0 and 'SATURATE' in h:
-            base_limit = h['SATURATE']
-            gain = 1.0
-        else:
-            # Verified on real archive SBIG headers: GAIN is always 1.0 (BANZAI
-            # normalizes to electrons). No raw ADU full-well constant is known
-            # for either 0.4m camera generation, so fail loudly rather than
-            # invent one (unlike the 1m0a/6.6-gain 2x2-binning fallback above).
-            raise ValueError(
-                "Unexpected non-unity GAIN for a 0m4 telescope; no raw full-well "
-                "constant is known for SBIG/QHY600 to compute saturation from ADU."
-            )
         # Union of both camera generations' schedulable filters (LCO
         # instrument pages + live configdb); base_limit is the same across
         # bands since it comes straight from the per-frame SATURATE keyword.
-        filter_names = [
-            'up', 'gp', 'rp', 'ip', 'zs', 'B', 'V', 'w',
-            'OIII', "S[II]", 'Astrodon-Exo', 'H-Alpha',
+        band_names = [
+            "up",
+            "gp",
+            "rp",
+            "ip",
+            "zs",
+            "B",
+            "V",
+            "w",
+            "OIII",
+            "S[II]",
+            "Astrodon-Exo",
+            "H-Alpha",
         ]
-        saturation_limits = {f: base_limit for f in filter_names}
 
     else:
-        raise ValueError("This doesn't look like LCO data. Function only works with LCO telescopes.")
-    
+        raise ValueError(
+            "This doesn't look like LCO data. Function only works with LCO telescopes."
+        )
+
     # Print reference info
-    unit = 'e-' if gain==1 else 'ADU'
-    print(f"Header saturation: {h['SATURATE']:,} [{unit}], Max linearity: {h['MAXLIN']:,} [{unit}]")
+    unit = pixel_unit(h)
+    print(
+        f"Header saturation: {base_limit:,} [{unit}], Max linearity: {h.get('MAXLIN', 'unknown')} [{unit}]"
+    )
     print(f"Reference: {url}")
-    
-    return saturation_limits
+
+    return base_limit, tuple(band_names)
+
+
+def get_frame_saturation(h) -> float:
+    """LCO frame saturation limit in stored pixel units, for any filter."""
+    return _lco_frame_saturation(h)[0]
+
+
+def get_saturation_from_header(h) -> dict:
+    """The frame's saturation limit keyed by each schedulable camera band."""
+    limit, band_names = _lco_frame_saturation(h)
+    return {band: limit for band in band_names}
+
 
 # common FITS header FILTER value -> canonical band name aliases
 _FILTER_ALIASES: dict[str, str] = {
@@ -866,32 +966,117 @@ def check_skycoord(skycoord):
 def _run_with_timeout(func, timeout):
     """Run *func* (blocking I/O) under a hard wall-clock *timeout* in seconds.
 
-    astroquery's synchronous TAP calls have no timeout and hang indefinitely
-    when the remote service stalls, blocking the whole pipeline. We run the
-    call in a worker thread and abandon it if it overruns. ``socket`` default
-    timeout is set so the abandoned thread's connection actually closes instead
-    of lingering. Raises ``concurrent.futures.TimeoutError`` on overrun.
+    A stalled library call must neither block fallback to the next service
+    nor be joined during interpreter shutdown after photometry succeeds.
     """
     import concurrent.futures
-    import socket
+    import threading
 
-    previous_timeout = socket.getdefaulttimeout()
-    socket.setdefaulttimeout(timeout)
-    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-    try:
-        return executor.submit(func).result(timeout=timeout)
-    finally:
-        socket.setdefaulttimeout(previous_timeout)
-        executor.shutdown(wait=False)
+    result = concurrent.futures.Future()
+
+    def run():
+        try:
+            result.set_result(func())
+        except BaseException as exc:
+            result.set_exception(exc)
+
+    threading.Thread(target=run, daemon=True).start()
+    return result.result(timeout=timeout)
 
 
-def gaia_query(center, fov, *args, limit=10000, circular=True, timeout=NETWORK_TIMEOUT_S):
-    """
+ESA_TAP_URL = "https://gea.esac.esa.int/tap-server/tap"
+ARI_TAP_URL = "https://gaia.ari.uni-heidelberg.de/tap"
+VIZIER_TAP_URL = "https://tapvizier.u-strasbg.fr/TAPVizieR/tap"
+#: Gaia release read from the official archive and the ARI mirror (#131); ARI
+#: no longer serves DR2 or DR3
+GAIA_RELEASE = "DR4"
+GAIA_TABLE = "gaiadr4.gaia_source"
+#: VizieR's Gaia catalogue, a DR2 last resort until a DR4 one is confirmed
+VIZIER_GAIA_RELEASE = "DR2"
+VIZIER_GAIA_TABLE = '"I/345/gaia2"'
+#: reference epoch of each release [Julian years], defined in prose.target_epoch
+GAIA_EPOCH_JYEAR = GAIA_RELEASE_EPOCHS
+# Gaia archive names and their counterparts in VizieR I/345/gaia2.
+_VIZIER_GAIA_COLUMNS = {
+    "designation": "DR2Name",
+    "source_id": "Source",
+    "ra": "RA_ICRS",
+    "dec": "DE_ICRS",
+    "pmra": "pmRA",
+    "pmdec": "pmDE",
+    "parallax": "Plx",
+    "phot_g_mean_mag": "Gmag",
+}
+
+
+def _query_esa(query):
+    # Importing astroquery.gaia prints ESA status messages, including entire
+    # maintenance pages (#117). The public TAP endpoint needs no Gaia client.
+    return _query_tap(ESA_TAP_URL, query)
+
+
+def _query_tap(url, query):
+    from astroquery.utils.tap import TapPlus
+
+    return TapPlus(url=url).launch_job(query).get_results()
+
+
+def _with_release(table, release):
+    """Record the Gaia release and give every row its reference epoch, so a
+    caller can propagate rows from any service to its own date."""
+    table.meta["gaia_release"] = release
+    for name in table.colnames:
+        if name.lower() == "ref_epoch" and name != "ref_epoch":
+            table.rename_column(name, "ref_epoch")
+    if "ref_epoch" not in table.colnames:
+        table["ref_epoch"] = np.full(len(table), GAIA_EPOCH_JYEAR[release])
+    else:
+        epochs = np.ma.asarray(table["ref_epoch"], dtype=float)
+        missing = ~np.isfinite(epochs.filled(np.nan))
+        if missing.any():
+            table["ref_epoch"][missing] = GAIA_EPOCH_JYEAR[release]
+    return table
+
+
+def _with_designation_column(table):
+    """Spell the designation column ``DESIGNATION``, whichever service answered
+    (ARI returns it in lowercase and column names are case-sensitive)."""
+    for name in table.colnames:
+        if name.lower() == "designation" and name != "DESIGNATION":
+            table.rename_column(name, "DESIGNATION")
+    return table
+
+
+def gaia_query(
+    center,
+    fov,
+    *args,
+    limit=10000,
+    circular=True,
+    timeout=NETWORK_TIMEOUT_S,
+    after_source_id=None,
+    prefer=None,
+):
+    """Query Gaia around *center*, brightest sources first.
+
+    The official archive and the ARI mirror serve Gaia DR4 (J2017.5); VizieR,
+    the last resort, serves DR2 (J2015.5). Every table has a ``ref_epoch``
+    column and ``table.meta["gaia_release"]``, so rows can be propagated
+    from their own epoch whichever service answered (#131).
+
+    With *after_source_id* the rows are instead those with a larger
+    ``source_id``, in ``source_id`` order, so a large cone can be read in
+    pages of *limit* rows (keyset paging).
+
+    The ESA archive is tried first, then the ARI Heidelberg mirror, then VizieR,
+    each bounded by *timeout* seconds. *prefer* ("ESA", "ARI" or "VizieR")
+    moves that service to the front, so the pages of one cone can stay on the
+    service that answered the first page instead of re-waiting on a stalled
+    one. The answering service is recorded in ``table.meta["gaia_service"]``.
+    The error of the last service is raised when all of them fail.
+
     https://gea.esac.esa.int/archive/documentation/GEDR3/Gaia_archive/chap_datamodel/sec_dm_main_tables/ssec_dm_gaia_source.html
     """
-
-    from astroquery.gaia import Gaia
-
     if isinstance(center, SkyCoord):
         ra = center.ra.to(u.deg).value
         dec = center.dec.to(u.deg).value
@@ -912,55 +1097,79 @@ def gaia_query(center, fov, *args, limit=10000, circular=True, timeout=NETWORK_T
 
     radius = np.min([ra_fov, dec_fov]) / 2
 
-    fields = ",".join(args) if isinstance(args, (tuple, list)) else args
+    fields = ",".join(args) or "*"
 
-    if circular:
-        official_query = (
-            f"select top {limit} {fields} from gaiadr2.gaia_source where "
-            "1=CONTAINS("
-            f"POINT('ICRS', {ra}, {dec}), "
-            f"CIRCLE('ICRS',ra, dec, {radius}))"
-            "order by phot_g_mean_mag"
+    def _adql(table_name, projection, ra_col, dec_col, mag_col, id_col):
+        if circular:
+            condition = (
+                f"1=CONTAINS(POINT('ICRS', {ra_col}, {dec_col}), "
+                f"CIRCLE('ICRS', {ra}, {dec}, {radius}))"
+            )
+        else:
+            condition = (
+                f"{ra_col} BETWEEN {ra-ra_fov/2} AND {ra+ra_fov/2} AND "
+                f"{dec_col} BETWEEN {dec-dec_fov/2} AND {dec+dec_fov/2}"
+            )
+        order_col = mag_col
+        if after_source_id is not None:
+            condition = f"{condition} AND {id_col} > {int(after_source_id)}"
+            order_col = id_col
+        return (
+            f"select top {limit} {projection} from {table_name} where "
+            f"{condition} order by {order_col}"
         )
-        vizier_query = (
-            f"select top {limit} {fields} from \"I/345/gaia2\" where "
-            "1=CONTAINS("
-            f"POINT('ICRS', {ra}, {dec}), "
-            f"CIRCLE('ICRS',ra, dec, {radius}))"
-            "order by phot_g_mean_mag"
-        )
-    else:
-        official_query = (
-            f"select top {limit} {fields} from gaiadr2.gaia_source where "
-            f"ra BETWEEN {ra-ra_fov/2} AND {ra+ra_fov/2} AND "
-            f"dec BETWEEN {dec-dec_fov/2} AND {dec+dec_fov/2} "
-            "order by phot_g_mean_mag"
-        )
-        vizier_query = (
-            f"select top {limit} {fields} from \"I/345/gaia2\" where "
-            f"ra BETWEEN {ra-ra_fov/2} AND {ra+ra_fov/2} AND "
-            f"dec BETWEEN {dec-dec_fov/2} AND {dec+dec_fov/2} "
-            "order by phot_g_mean_mag"
-        )
-
-    def _official():
-        return Gaia.launch_job(official_query).get_results()
 
     def _vizier():
-        from astroquery.utils.tap import TapPlus
-
-        vizier_tap = TapPlus(url="https://tapvizier.u-strasbg.fr/TAPVizieR/tap")
-        return vizier_tap.launch_job(vizier_query).get_results()
-
-    try:
-        return _run_with_timeout(_official, timeout)
-    except Exception as e:
-        import logging
-
-        logging.getLogger("prose").warning(
-            f"Official Gaia TAP query failed ({e}); trying VizieR mirror"
+        # VizieR has no epoch column. For an epoch-only request, select
+        # the source ID to preserve the number of rows, then drop it.
+        requested = [
+            field.strip()
+            for field in fields.split(",")
+            if field.strip().lower() != "ref_epoch"
+        ]
+        projection = (
+            ",".join(
+                _VIZIER_GAIA_COLUMNS.get(field.lower(), field) for field in requested
+            )
+            or "Source"
         )
-        return _run_with_timeout(_vizier, timeout)
+        query = _adql(
+            VIZIER_GAIA_TABLE, projection, "RA_ICRS", "DE_ICRS", "Gmag", "Source"
+        )
+        table = _query_tap(VIZIER_TAP_URL, query)
+        for canonical, native in _VIZIER_GAIA_COLUMNS.items():
+            if native in table.colnames:
+                table.rename_column(native, canonical)
+        table = _with_release(table, VIZIER_GAIA_RELEASE)
+        return table if requested else table[["ref_epoch"]]
+
+    official_query = _adql(
+        GAIA_TABLE, fields, "ra", "dec", "phot_g_mean_mag", "source_id"
+    )
+    services = (
+        ("ESA", lambda: _with_release(_query_esa(official_query), GAIA_RELEASE)),
+        (
+            "ARI",
+            lambda: _with_release(
+                _query_tap(ARI_TAP_URL, official_query), GAIA_RELEASE
+            ),
+        ),
+        ("VizieR", _vizier),
+    )
+    # stable sort: the preferred service first, the others in their usual order
+    services = sorted(services, key=lambda service: service[0] != prefer)
+
+    for name, query_service in services:
+        try:
+            table = _with_designation_column(_run_with_timeout(query_service, timeout))
+            table.meta["gaia_service"] = name
+            return table
+        except Exception as exc:  # noqa: BLE001 - try the next service
+            logging.getLogger("prose").warning(
+                f"{name} Gaia TAP query failed ({exc})"
+            )
+            last_error = exc
+    raise last_error
 
 
 def full_class_name(o):
@@ -1083,3 +1292,62 @@ def binned_nanstd(x, bins: int = 12):
         )
 
     return compute
+
+
+# Globals a saved Image or Fluxes pickle may reference. Everything else (os,
+# subprocess, eval, __import__, ...) is refused, so a crafted file cannot run code.
+_PICKLE_CLASS_MODULES = (
+    "numpy",
+    "astropy",
+    "pandas",
+    "collections",
+    "datetime",
+    "prose",
+)
+_PICKLE_FUNCTIONS = frozenset(
+    {
+        ("numpy.core.multiarray", "_reconstruct"),
+        ("numpy._core.multiarray", "_reconstruct"),
+        ("numpy.core.multiarray", "scalar"),
+        ("numpy._core.multiarray", "scalar"),
+        ("copyreg", "_reconstructor"),
+    }
+)
+# Builtin *types* only (e.g. defaultdict(list) references builtins.list). The
+# callable builtins (eval, exec, getattr, __import__, ...) are not listed.
+_PICKLE_BUILTINS = frozenset(
+    {
+        "list",
+        "dict",
+        "tuple",
+        "set",
+        "frozenset",
+        "int",
+        "float",
+        "complex",
+        "bool",
+        "str",
+        "bytes",
+        "bytearray",
+        "range",
+        "slice",
+    }
+)
+
+
+class _RestrictedUnpickler(pickle.Unpickler):
+    def find_class(self, module, name):
+        if module == "builtins" and name in _PICKLE_BUILTINS:
+            return super().find_class(module, name)
+        if (module, name) in _PICKLE_FUNCTIONS:
+            return super().find_class(module, name)
+        if module.split(".")[0] in _PICKLE_CLASS_MODULES:
+            obj = super().find_class(module, name)
+            if isinstance(obj, type):
+                return obj
+        raise pickle.UnpicklingError(f"refusing to unpickle {module}.{name}")
+
+
+def safe_pickle_load(file):
+    """``pickle.load`` for saved frames and fluxes, refusing non-data globals."""
+    return _RestrictedUnpickler(file).load()

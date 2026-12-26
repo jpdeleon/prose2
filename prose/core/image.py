@@ -1,3 +1,4 @@
+import logging
 import pickle
 from copy import deepcopy
 from dataclasses import asdict, dataclass
@@ -23,6 +24,8 @@ from matplotlib import gridspec
 from prose import utils, viz
 from prose.core.source import Sources
 from prose.telescope import Telescope
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -240,6 +243,39 @@ class Image:
         return self.metadata["jd"]
 
     @property
+    def midpoint_jd(self):
+        """Exposure midpoint in the same JD/MJD representation as ``jd``.
+
+        Raw ``jd`` stays unchanged for header selection and exclusion filters.
+        Unknown generic JD conventions are preserved unless configured.
+        """
+        if self.jd is None or not np.isfinite(float(self.jd)):
+            raise ValueError("photometry requires a finite observation timestamp")
+        reference = self.metadata.get("time_reference", "auto")
+        if reference not in {"auto", "start", "midpoint", "end"}:
+            raise ValueError(f"invalid time_reference: {reference!r}")
+        if reference == "auto":
+            if self.header is not None and "TIMEPIXR" in self.header:
+                fraction = float(self.header["TIMEPIXR"])
+                if not np.isfinite(fraction) or not 0 <= fraction <= 1:
+                    raise ValueError("TIMEPIXR must lie between zero and one")
+            else:
+                keyword = str(self.metadata.get("time_keyword", "JD")).upper()
+                fraction = (
+                    0.0 if keyword in {"MJD-STRT", "MJD-OBS", "DATE-OBS"} else 0.5
+                )
+        else:
+            fraction = {"start": 0.0, "midpoint": 0.5, "end": 1.0}[reference]
+        if fraction == 0.5:
+            return float(self.jd)
+        exposure = self.metadata.get("exposure")
+        if exposure is None or not np.isfinite(float(exposure)) or float(exposure) <= 0:
+            raise ValueError(
+                "midpoint photometry requires a positive finite exposure time"
+            )
+        return float(self.jd) + (0.5 - fraction) * float(exposure) / 86400.0
+
+    @property
     def pixel_scale(self):
         """Pixel scale (or plate scale) as an astropy Quantity"""
         return self._from_metadata_with_unit("pixel_scale")
@@ -282,7 +318,8 @@ class Image:
         -------
         datetime.datetime
         """
-        return dparser.parse(self.metadata["date"])
+        date = self.metadata["date"]
+        return dparser.parse(date) if date is not None else None
 
     @property
     def night_date(self):
@@ -399,7 +436,7 @@ class Image:
                     _s.coords = _s.coords - [x0, y0] + new_image.origin_cutout
                     new_sources.append(_s)
 
-        image = Image(new_image.data, deepcopy(self.metadata), deepcopy(self.computed))
+        image = Image(new_image.data, metadata=deepcopy(self.metadata))
         image._sources = Sources(new_sources)
         image.wcs = new_image.wcs
         image.origin = tuple(np.array(new_image.bbox_original).T[0][::-1])
@@ -569,7 +606,8 @@ class Image:
             The loaded image.
         """
 
-        return cls(**pickle.load(open(filepath, "rb")))
+        with open(filepath, "rb") as f:
+            return cls(**utils.safe_pickle_load(f))
 
     def _symetric_profile(self, source, binn=1.0):
         x, y = source.coords
@@ -708,6 +746,16 @@ def _header_positive_float(header, keyword, default):
     return value if np.isfinite(value) and value > 0 else default
 
 
+def banzai_wcs_solved(header):
+    """Return the BANZAI solve flag, or None for a camera without WCSERR."""
+    if "WCSERR" not in header:
+        return None
+    try:
+        return float(header["WCSERR"]) == 0
+    except (TypeError, ValueError):
+        return False
+
+
 def FITSImage(
     filepath_or_hdu: Union[str, Path, _BaseHDU],
     verbose: bool = False,
@@ -755,17 +803,27 @@ def FITSImage(
 
     if telescope is None:
         telescope = Telescope.from_names(
-            header.get("INSTRUME", ""), header.get("TELESCOP", ""), verbose=verbose
+            header.get("INSTRUME", ""),
+            header.get("TELESCOP", ""),
+            verbose=verbose,
+            band=header.get("FILTER"),
         )
 
+    obs_date = telescope.date(header)
     metadata = {
         "telescope": telescope.name,
         "exposure": header.get(telescope.keyword_exposure_time, None),
         "ra": header.get(telescope.keyword_ra, None),
         "dec": header.get(telescope.keyword_dec, None),
         "filter": header.get(telescope.keyword_filter, None),
-        "date": telescope.date(header).isoformat(),
+        "date": obs_date.isoformat() if obs_date is not None else None,
         "jd": header.get(telescope.keyword_jd, None),
+        "time_keyword": (
+            telescope.keyword_jd
+            if header.get(telescope.keyword_jd) is not None
+            else telescope.keyword_observation_date
+        ),
+        "time_reference": telescope.time_reference,
         "object": header.get(telescope.keyword_object, None),
         "pixel_scale": telescope.pixel_scale,
         "gain": _header_positive_float(header, telescope.keyword_gain, telescope.gain),
@@ -791,9 +849,15 @@ def FITSImage(
 
     image = Image(values, metadata, {})
     if image.metadata["jd"] is None:
-        image.metadata["jd"] = Time(image.date).jd
+        if obs_date is None:
+            logger.warning(
+                f"{path or 'frame'}: no usable DATE-OBS and no JD keyword; "
+                "the frame has no JD"
+            )
+        else:
+            image.metadata["jd"] = Time(obs_date).jd
     image.header = header
-    if not skip_wcs:
+    if not skip_wcs and banzai_wcs_solved(header) is not False:
         image.wcs = WCS(header)
     image.telescope = telescope
 

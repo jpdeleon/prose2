@@ -1,10 +1,15 @@
+import pickle
 import sys
 from collections import OrderedDict
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
+from io import BytesIO
 from functools import partial
 from pathlib import Path
 
 import multiprocess as mp
 import numpy as np
+from multiprocess.reduction import ForkingPickler
 import yaml
 from tabulate import tabulate
 
@@ -23,6 +28,30 @@ def progress(name, x, **kwargs):
         total=kwargs.get("total"),
         disable=kwargs.get("disable", False),
     )
+
+
+_BLOCK_NAME_PREFIX = "blocks."
+
+
+def _resolve_block_class(name):
+    """The ``prose.blocks`` class named by a ``"blocks.<Class>"`` string.
+
+    Looked up by attribute, never evaluated: anything that is not a Block
+    subclass in ``prose.blocks`` is rejected.
+    """
+    from prose import blocks as block_module
+    from prose.core.block import Block
+
+    text = str(name)
+    class_name = text[len(_BLOCK_NAME_PREFIX) :]
+    block_class = (
+        getattr(block_module, class_name, None)
+        if text.startswith(_BLOCK_NAME_PREFIX)
+        else None
+    )
+    if not (isinstance(block_class, type) and issubclass(block_class, Block)):
+        raise ValueError(f"unknown block {text!r}; expected 'blocks.<ClassName>'")
+    return block_class
 
 
 class Sequence:
@@ -198,10 +227,9 @@ class Sequence:
 
         blocks = []
         for block_dict in args:
-            block_class = block_dict["block"]
-            del block_dict["block"]
-            block = eval(block_class).from_args(block_dict)
-            blocks.append(block)
+            options = dict(block_dict)
+            block_class = _resolve_block_class(options.pop("block"))
+            blocks.append(block_class(**options))
 
         return cls(blocks)
 
@@ -265,7 +293,18 @@ class SequenceParallel(Sequence):
         A name for the sequence.
     """
 
-    def __init__(self, blocks, data_blocks=None, name=""):
+    def __init__(self, blocks, data_blocks=None, name="", processes=None, chunksize=1):
+        for label, value in (("processes", processes), ("chunksize", chunksize)):
+            if value is None and label == "processes":
+                continue
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, np.integer))
+                or value < 1
+            ):
+                raise ValueError(f"{label} must be a positive integer")
+        self.processes = processes
+        self.chunksize = chunksize
         super().__init__(blocks, name=name)
         if data_blocks is None:
             self.data = None
@@ -290,22 +329,52 @@ class SequenceParallel(Sequence):
         self.check_data_blocks()
 
         self.n_processed_images = 0
+        self.errors = []
         n = len(self.images)
-        processed_blocks = self.blocks
         images_i = list(enumerate(self.images))
+        # Serialize the blocks once here rather than once per image: they can
+        # hold a full reference image, and re-pickling them for every task
+        # made the parent process the bottleneck however many workers ran.
+        payload = bytes(ForkingPickler.dumps((self.blocks, loader)))
 
-        with mp.Pool() as pool:
-            for image in self.progress(
-                pool.imap(
-                    partial(_run_all, blocks=processed_blocks, loader=loader), images_i
-                ),
-                total=n,
-            ):
-                if not image.discard:
-                    if self._has_data:
-                        self.data.run(image, terminate=False, show_progress=False)
-                else:
-                    self._add_discard(image.discard_block, image.i)
+        # ProcessPoolExecutor rather than Pool.imap: if a worker process dies
+        # (OOM kill, segfault in native code) Pool replaces it but never
+        # returns the lost task, so the parent waits forever. The executor
+        # raises BrokenProcessPool instead. The multiprocess context keeps the
+        # dill-based pickling that blocks and images rely on.
+        n_returned = 0
+        try:
+            with ProcessPoolExecutor(
+                max_workers=self.processes,
+                mp_context=mp.get_context(),
+                initializer=_init_worker,
+                initargs=(payload,),
+            ) as pool:
+                for image in self.progress(
+                    pool.map(_run_all_in_worker, images_i, chunksize=self.chunksize),
+                    total=n,
+                ):
+                    n_returned += 1
+                    if not image.discard:
+                        if self._has_data:
+                            self.data.run(image, terminate=False, show_progress=False)
+                    else:
+                        self._add_discard(image.discard_block, image.i)
+                        frame_error = getattr(image, "frame_error", None)
+                        if frame_error is not None:
+                            self.errors.append(frame_error)
+                            warning(f"frame {image.i} discarded: {frame_error}")
+        except BrokenProcessPool as exc:
+            raise RuntimeError(
+                "a worker process died (e.g. killed for memory, or crashed in "
+                f"native code) after {n_returned} of {n} frames returned; "
+                "the sequence cannot complete"
+            ) from exc
+
+        if n > 0 and len(self.errors) == n:
+            # Every frame failing points at a systemic problem (bad input set,
+            # a bug in a block) rather than a bad frame: fail with its reason.
+            raise RuntimeError(f"all {n} frames failed; first error: {self.errors[0]}")
 
     def terminate(self):
         super().terminate()
@@ -313,11 +382,57 @@ class SequenceParallel(Sequence):
             self.data.terminate()
 
 
+_worker_payload = None
+_worker_shared_arrays = ()
+
+
+class _WorkerPickler(ForkingPickler):
+    def persistent_id(self, obj):
+        return self.shared_ids.get(id(obj))
+
+
+def _init_worker(payload):
+    global _worker_payload, _worker_shared_arrays
+    blocks, loader = ForkingPickler.loads(payload)
+    arrays = []
+    for block in blocks:
+        for value in getattr(block, "worker_shared_arrays", ()):
+            if not isinstance(value, np.ndarray) or value.dtype.hasobject:
+                raise TypeError("worker_shared_arrays must contain numeric arrays")
+            value.flags.writeable = False
+            arrays.append(value)
+    _worker_shared_arrays = tuple(arrays)
+    stream = BytesIO()
+    pickler = _WorkerPickler(stream)
+    pickler.shared_ids = {id(value): index for index, value in enumerate(arrays)}
+    pickler.dump((blocks, loader))
+    _worker_payload = stream.getvalue()
+
+
+def _run_all_in_worker(image_i):
+    # Unpickling preserves fresh closure state as well as mutable attributes.
+    # Large opted-in constants are resolved from this worker's read-only store.
+    unpickler = pickle.Unpickler(BytesIO(_worker_payload))
+    unpickler.persistent_load = lambda index: _worker_shared_arrays[index]
+    blocks, loader = unpickler.load()
+    return _run_all(image_i, blocks=blocks, loader=loader)
+
+
 def _run_all(image_i, blocks=None, loader=None):
+    """Run ``blocks`` on one frame.
+
+    An exception while loading the frame or in any block discards that frame
+    (recording the stage and the error) instead of propagating, so one bad
+    frame cannot abort the whole sequence.
+    """
     i, image = image_i
+    label = str(image) if isinstance(image, (str, Path)) else f"image {i}"
 
     if isinstance(image, (str, Path)):
-        image = loader(image)
+        try:
+            image = loader(image)
+        except Exception as exc:
+            return _failed_frame(i, label, "load", exc)
 
     image.i = i
 
@@ -325,9 +440,21 @@ def _run_all(image_i, blocks=None, loader=None):
         # This allows to discard image in any Block
         if image.discard:
             return image
-        else:
+        try:
             block._run(image)
-            if image.discard:
-                image.discard_block = type(block).__name__
+        except Exception as exc:
+            return _failed_frame(i, label, type(block).__name__, exc)
+        if image.discard:
+            image.discard_block = type(block).__name__
 
+    return image
+
+
+def _failed_frame(i, label, stage, exc):
+    """A discarded placeholder for frame ``i`` that raised in ``stage``."""
+    image = Image(np.zeros((1, 1)))
+    image.i = i
+    image.discard = True
+    image.discard_block = stage
+    image.frame_error = f"{label}: {stage} raised {type(exc).__name__}: {exc}"
     return image

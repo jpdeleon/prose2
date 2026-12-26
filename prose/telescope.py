@@ -105,6 +105,11 @@ class Telescope:
     jd_scale: str = "utc"
     """unit of the value of `JD`, default is :code:`"utc"`"""
 
+    time_reference: str = "auto"
+    """Timestamp position: auto, start, midpoint, or end. Auto recognizes
+    MJD-STRT, MJD-OBS and DATE-OBS as exposure starts; generic JD is unchanged.
+    FITS TIMEPIXR, when present, takes precedence in auto mode."""
+
     bjd_scale: str = "utc"
     """ unit of the value of `BJD`, default is :code:`"utc"`"""
 
@@ -178,9 +183,13 @@ class Telescope:
     @classmethod
     def from_dict(cls, env):
         """Load from a dict ensuring that only class attributes are used"""
-        return cls(
-            **{k: v for k, v in env.items() if k in inspect.signature(cls).parameters}
-        )
+        values = {
+            k: v for k, v in env.items() if k in inspect.signature(cls).parameters
+        }
+        # Configuration dictionaries omit this internal flag. Preserve it when
+        # restoring a serialized Telescope, so defaults cannot become configured.
+        values.setdefault("_default", False)
+        return cls(**values)
 
     @property
     def earth_location(self):
@@ -226,12 +235,22 @@ class Telescope:
         return telescope
 
     @staticmethod
-    def from_names(instrument_name, telescope_name, verbose=True, strict=True):
+    def from_names(
+        instrument_name, telescope_name, verbose=True, strict=True, band=None
+    ):
         # we first check by instrument name
         telescope = Telescope.from_name(instrument_name, verbose=False, strict=True)
+        matched_name = instrument_name
         # if not found we check telescope name
         if telescope is None:
             telescope = Telescope.from_name(telescope_name, verbose=verbose)
+            matched_name = telescope_name
+
+        # Per-band files share aliases; prefer the one for this frame's band.
+        if telescope is not None and band:
+            variant = CONFIG.match_telescope_variant(matched_name, band)
+            if variant is not None and variant.get("name") != telescope.name:
+                telescope = Telescope.from_dict(variant)
 
         if telescope is None:
             if not strict:
@@ -241,14 +260,17 @@ class Telescope:
         return telescope
 
     def date(self, header):
+        """Observation datetime from the header, or ``None`` when it has none.
+
+        A missing date used to become 1800-01-02, which turned into a bogus JD
+        downstream without any warning.
+        """
         header_date_str = header.get(self.keyword_observation_date, None)
-        if header_date_str is not None:
-            if self.date_string_format is not None:
-                return datetime.strptime(header_date_str, self.date_string_format)
-            else:
-                return dparser.parse(header_date_str)
-        else:
-            return datetime(1800, 1, 2)
+        if header_date_str is None:
+            return None
+        if self.date_string_format is not None:
+            return datetime.strptime(header_date_str, self.date_string_format)
+        return dparser.parse(header_date_str)
 
     def image_type(self, header):
         return header.get(self.keyword_image_type, "").lower()

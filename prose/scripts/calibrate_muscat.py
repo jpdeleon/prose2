@@ -43,8 +43,15 @@ from prose import FITSImage, blocks, __version__ as PROSE_VERSION
 from prose.console_utils import info
 from prose.core.sequence import SequenceParallel
 from prose.scripts.calibration_fallback import (
+    CALIBRATION_VERSION,
+    CALIBRATION_VERSION_KEY,
     find_frames_in_other_nights,
     night_distance_days,
+    warn_if_sky_negative,
+)
+from prose.scripts.test_window import (
+    DEFAULT_TEST_RUN_FRAMES,
+    select_test_run_frames,
 )
 from prose.scripts.solve_wcs_astrometry import (
     add_local_solver_arguments,
@@ -87,11 +94,10 @@ def _band_from(filter_value, ccd) -> str | None:
     return CCD_BANDS.get(ccd)
 
 
-# Exposure-time matching for dark selection. ``blocks.Calibration`` rescales the
-# master dark by the science exposure (``dark_rate * exp_time``) assuming a
-# zero-bias pedestal. With no master bias supplied (the MuSCAT case), that model
-# is only exact when the darks share the science frames' exposure, so we select
-# exposure-matched darks rather than mixing exposures.
+# Exposure-time matching for dark selection. These nights have no master bias, so
+# ``blocks.Calibration`` subtracts the master dark as measured, without scaling
+# it by exposure. Exposure-matched darks remove the bias and the dark current
+# exactly; unmatched darks remove the bias but leave a small dark-current error.
 EXPOSURE_KEY = "EXPTIME"
 EXPOSURE_RTOL = 1e-3
 EXPOSURE_ATOL = 1e-2
@@ -171,6 +177,10 @@ class SaveCalibratedFITS(blocks.Block):
             header.pop(k, None)
         hdu.header = header
         hdu.header["CALSTAGE"] = "calibrated"
+        hdu.header[CALIBRATION_VERSION_KEY] = (
+            CALIBRATION_VERSION,
+            "prose calibration version",
+        )
         hdu.header["WCSMTHD"] = self.wcs_method or ("twirl" if self.wcs else "none")
         hdu.header["PRSVERS"] = PROSE_VERSION
         if self.site is not None:
@@ -401,11 +411,11 @@ def select_darks_for_exposure(
     """Return the darks whose exposure matches *science_exposure*.
 
     Falls back to all darks (with a warning) when the science exposure is unknown
-    or no dark matches it, because ``blocks.Calibration`` rescales the master dark
-    by exposure assuming a zero-bias pedestal — only exposure-matched darks are
-    guaranteed correct when no master bias is supplied. Returns ``(darks, status)``
-    where status is one of ``matched``, ``no-darks``, ``science-exposure-unknown``
-    or ``no-match``.
+    or no dark matches it. ``blocks.Calibration`` then subtracts them unscaled,
+    because the bias level they contain does not depend on exposure.
+
+    Returns ``(darks, status)`` where status is one of ``matched``, ``no-darks``,
+    ``science-exposure-unknown`` or ``no-match``.
     """
     if not darks:
         return darks, "no-darks"
@@ -448,9 +458,9 @@ def select_darks_for_exposure(
     available = sorted({e for e in exposures.values() if e is not None})
     logger.warning(
         f"[{band}] no darks match science exposure {science_exposure:g}s "
-        f"(dark exposures present: {available}s). Master dark will be "
-        "exposure-rescaled assuming a zero-bias pedestal; supply exposure-matched "
-        "darks or a master bias to avoid a scaling error."
+        f"(dark exposures present: {available}s). The master dark will be "
+        "subtracted unscaled, which removes the bias level but not any "
+        "difference in dark current."
     )
     return darks, "no-match"
 
@@ -599,13 +609,18 @@ def _solve_astrometry_net(
     band: str,
     output_dir: Path,
     calibrated_paths: list[Path],
+    target_radec: tuple[float, float] | None = None,
     *,
     method: str = "astrometry.net",
     **local_options,
 ) -> None:
-    """Solve WCS once via astrometry.net (retrying on the middle and last frame
-    if the first fails) and inject it into every calibrated frame for *band* (pointing is shared
-    across exposure groups)."""
+    """Solve WCS once (retrying on the middle and last frame if the first
+    fails) and inject it into every calibrated frame for *band* (pointing is
+    shared across exposure groups). *method* is ``"astrometry.net"`` (nova)
+    or ``"astrometry-local"``. *target_radec* (degrees), when given, is the
+    position hint in place of the header pointing (#99). A frame whose
+    injection fails is named, so the batch is never reported as complete
+    while frames still lack a WCS."""
     info(f"[{band}] solving WCS via {method} (first, middle, last frame as needed)")
     from prose.scripts.solve_wcs_astrometry import (
         _api_key,
@@ -628,26 +643,41 @@ def _solve_astrometry_net(
 
     if method == "astrometry-local":
         wcs = solve_first_valid(
-            calibrated_files, None, "muscat", backend="local", **local_options
+            calibrated_files,
+            None,
+            "muscat",
+            target_radec=target_radec,
+            backend="local",
+            **local_options,
         )
     else:
-        wcs = solve_first_valid(calibrated_files, api_key, "muscat")
+        wcs = solve_first_valid(
+            calibrated_files, api_key, "muscat", target_radec=target_radec
+        )
     if wcs is None:
         info(f"[{band}] WCS solving failed via {method}; continuing without astrometry")
         return
 
-    for fp in calibrated_files:
-        if method == "astrometry-local":
-            inject_wcs_into_file(fp, wcs, method=method)
-        else:
-            inject_wcs_into_file(fp, wcs)
+    def inject(fp: Path) -> bool:
+        if method == "astrometry.net":
+            return inject_wcs_into_file(fp, wcs)
+        return inject_wcs_into_file(fp, wcs, method=method)
+
+    failed = [fp for fp in calibrated_files if not inject(fp)]
     sp = _wcs_sidecar_path(output_dir, band, method)
     hdu = fits.PrimaryHDU()
     hdu.header.update(wcs.to_header(relax=True))
     hdu.writeto(str(sp), overwrite=True)
+    injected = len(calibrated_files) - len(failed)
+    if failed:
+        logger.warning(
+            f"[{band}] WCS solved via {method} but could not be written to "
+            f"{len(failed)} of {len(calibrated_files)} files, which still need "
+            f"WCS: {', '.join(fp.name for fp in failed)}"
+        )
     info(
-        f"[{band}] WCS solved via {method} and "
-        f"injected into {len(calibrated_files)} files"
+        f"[{band}] WCS solved via {method} and injected into "
+        f"{injected} of {len(calibrated_files)} files"
     )
 
 
@@ -659,9 +689,12 @@ def calibrate_band(
     band: str,
     solve_wcs: str | bool | None = None,
     test_run: bool = False,
+    test_run_frames: int = DEFAULT_TEST_RUN_FRAMES,
+    test_run_center: int | None = None,
     data_dir: Path | None = None,
     fallback_calib_days: int = 30,
     local_astrometry: dict | None = None,
+    target_radec: tuple[float, float] | None = None,
 ) -> tuple[np.ndarray | None, np.ndarray | None]:
     """Build master dark + flat and calibrate all science frames for one band.
 
@@ -698,7 +731,7 @@ def calibrate_band(
     if solve_wcs is True:  # backward compat: old bool True -> astrometry.net
         solve_wcs = "astrometry.net"
     if test_run:
-        sciences = sciences[:10]
+        sciences = select_test_run_frames(sciences, test_run_frames, test_run_center)
 
     darks = _fill_missing_calibration(
         darks, "DARK", band, data_dir, fallback_calib_days
@@ -752,6 +785,7 @@ def calibrate_band(
             mf = calib.get_master("flat")
             if master_dark is None:
                 master_dark, master_flat = md, mf
+            warn_if_sky_negative(calib, FITSImage(group_sciences[0]), band, logger)
 
             wcs, group_calibrated = _calibrate_science_group(
                 calib, group_sciences, output_dir, band, solve_wcs, wcs
@@ -765,6 +799,7 @@ def calibrate_band(
             band,
             output_dir,
             calibrated_paths,
+            target_radec=target_radec,
             method=solve_wcs,
             **(local_astrometry or {}),
         )
@@ -800,7 +835,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--test_run",
         "--test-run",
         action="store_true",
-        help="Run on first 10 frames (darks, flats, sciences) per band for quick validation",
+        help="Run on a small subset of science frames per band for quick validation "
+        "(the first --test_run_frames, or a window around --test_run_center)",
+    )
+    ap.add_argument(
+        "--test_run_frames",
+        "--test-run-frames",
+        type=int,
+        default=DEFAULT_TEST_RUN_FRAMES,
+        help="Frames per band calibrated under --test_run (default: %(default)s)",
+    )
+    ap.add_argument(
+        "--test_run_center",
+        "--test-run-center",
+        type=int,
+        default=None,
+        help="Under --test_run, centre the frame window on this FITS frame "
+        "number instead of taking the first frames; errors if the frame is absent",
     )
     ap.add_argument("--verbose", action="store_true", help="Log to console")
     ap.add_argument(
@@ -822,6 +873,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "$ASTROMETRY_NET_API_KEY), or astrometry-local (offline solve-field). "
         "The WCS is solved once per band and applied "
         "to all calibrated frames. Omit the flag entirely to skip WCS solving.",
+    )
+    ap.add_argument(
+        "--target_coord",
+        "--target-coord",
+        nargs=2,
+        type=float,
+        default=None,
+        metavar=("RA_DEG", "DEC_DEG"),
+        help="Target RA Dec in degrees. Used as the astrometry.net position "
+        "hint instead of the header pointing, which can be wrong.",
     )
     ap.add_argument(
         "--fallback_calib_days",
@@ -881,8 +942,11 @@ def main(argv: list[str] | None = None) -> int:
             solve_wcs=args.solve_wcs,
             local_astrometry=local_solver_options(args),
             test_run=args.test_run,
+            test_run_frames=args.test_run_frames,
+            test_run_center=args.test_run_center,
             data_dir=args.data_dir,
             fallback_calib_days=args.fallback_calib_days,
+            target_radec=args.target_coord,
         )
         if md is not None and mf is not None:
             master_darks.append((band, md))

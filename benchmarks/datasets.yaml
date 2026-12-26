@@ -1,0 +1,205 @@
+# Release benchmark datasets (prose.scripts.release_benchmark).
+#
+# Paths are on ut2. A dataset whose data_dir is missing is skipped and listed
+# in the report. Seeded from the v3.5.3 -> v3.8.0 comparison in
+# muscat-team/muscatdb#448.
+#
+# kind: fixed -> one aperture and fixed comparison stars; checked pass/fail.
+# kind: auto  -> default selection; reported side by side, flagged for review.
+# args: extra run_photometry arguments. calib_cache: calibrated MuSCAT/MuSCAT2
+# frames, copied into each run so the engine never modifies the cache.
+
+datasets:
+  # --- fixed ------------------------------------------------------------
+  # g-band FWHM is about 7.6-7.9 px on both nights; one aperture of about
+  # 1.6 FWHM with a (20, 30) px annulus.
+  - name: toi3884_muscat3_230605_fixed
+    kind: fixed
+    data_dir: /data/MuSCAT3/230605
+    target_name: TOI-3884
+    target_coord: "181.57265454 12.50691217"
+    bands: [gp]
+    # Star 1 is the one prose2 3.5.3 selects automatically on this night.
+    args: [--aper_radii, "12,12,1", --annulus, "20,30", --aper_unit, pix,
+           --cID, "1", --avoid_nearby_star]
+
+  - name: wasp104_muscat2_200227_fixed
+    kind: fixed
+    data_dir: /data/MuSCAT2/200227
+    target_name: WASP104b
+    target_coord: "160.602369 7.435077"
+    bands: [gp]
+    # The recorded successful reduction selected IDs 2 and 3 on frame 417.
+    args: [--refid, "417", --aper_radii, "13,13,1", --annulus, "20,30",
+           --aper_unit, pix, --cID, "2", "3", --avoid_nearby_star]
+    calib_cache: /data/MuSCAT2/200227_calibrated
+
+  # Defocused broadband (MuSCAT3, 6 mm). Checks ring-shaped profiles (#138)
+  # with the photometry held fixed. Each band numbers its own stars, and the
+  # target is star 3 in gp and rp but star 2 in ip and zs, so --cID is given
+  # in gp's numbering under --ref_band gp and matched to every band by
+  # position: 1 and 2 are the comparisons prose2 3.11.1 selects in gp (star 0
+  # saturates).
+  - name: v1298tau_muscat3_231021_fixed
+    kind: fixed
+    data_dir: /data/MuSCAT3/231021
+    target_name: V1298Tau
+    target_coord: "61.331754 20.157093"
+    bands: [gp, rp, ip, zs]
+    args: [--aper_radii, "20,20,1", --annulus, "30,40", --aper_unit, pix,
+           --ref_band, gp, --cID, "1", "2", --avoid_nearby_star]
+
+  # Defocused narrowband (MuSCAT3, four narrow filters). Star 0 is the
+  # comparison prose2 3.11.1 selects in every band; --ref_band keeps it the
+  # same star if a release renumbers the stars of one band.
+  - name: toi1355_muscat3_261021_fixed
+    kind: fixed
+    data_dir: /data/MuSCAT3/261021
+    target_name: TOI1355
+    target_coord: "331.307643 66.775296"
+    bands: [g_narrow, Na_D, i_narrow, z_narrow]
+    args: [--aper_radii, "16,16,1", --annulus, "26,36", --aper_unit, pix,
+           --ref_band, g_narrow, --cID, "0", --avoid_nearby_star]
+
+  # Sinistro. Star 0 saturates; 3, 5 and 7 are selected by both 3.11.0 and
+  # 3.11.1.
+  - name: toi942_sinistro_261102_fixed
+    kind: fixed
+    data_dir: /data/Sinistro/261102
+    target_name: TOI-942 b
+    target_coord: "76.649617 -20.245613"
+    bands: [ip]
+    args: [--telescope, 1m0-12, --aper_radii, "19,19,1", --annulus, "29,39",
+           --aper_unit, pix, --cID, "3", "5", "7", --avoid_nearby_star]
+
+  # --- auto -------------------------------------------------------------
+  - name: toi3884_muscat3_230605
+    kind: auto
+    data_dir: /data/MuSCAT3/230605
+    target_name: TOI-3884
+    target_coord: "181.57265454 12.50691217"
+    bands: [gp]
+    args: [--avoid_nearby_star]
+
+  - name: wasp104_muscat2_200227
+    kind: auto
+    data_dir: /data/MuSCAT2/200227
+    target_name: WASP104b
+    target_coord: "160.602369 7.435077"
+    bands: [gp]
+    # Automatic aperture with the fixed comparison stars above.
+    args: [--refid, "417", --cID, "2", "3", --avoid_nearby_star]
+    calib_cache: /data/MuSCAT2/200227_calibrated
+
+  - name: v1298tau_muscat3_231021
+    kind: auto
+    data_dir: /data/MuSCAT3/231021
+    target_name: V1298Tau
+    target_coord: "61.331754 20.157093"
+    bands: [gp, rp, ip, zs]
+    args: [--avoid_nearby_star]
+
+  - name: v1298tau_muscat3_241128
+    kind: auto
+    data_dir: /data/MuSCAT3/241128
+    target_name: V1298Tau
+    target_coord: "61.331754 20.157093"
+    bands: [gp, rp, ip, zs]
+    args: [--avoid_nearby_star]
+
+  - name: toi1355_muscat3_261021
+    kind: auto
+    data_dir: /data/MuSCAT3/261021
+    target_name: TOI1355
+    target_coord: "331.307643 66.775296"
+    bands: [g_narrow, Na_D, i_narrow, z_narrow]
+    args: [--avoid_nearby_star]
+
+  - name: toi1355_muscat3_261114_tid1_cid0
+    kind: auto
+    data_dir: /data/MuSCAT3/261114
+    target_name: TOI1355
+    target_coord: "331.307643 66.775296"
+    bands: [g_narrow, Na_D, i_narrow, z_narrow]
+    args: [--tID, "1", --cID, "0", --avoid_nearby_star]
+
+  - name: toi5012_muscat4_260802
+    kind: auto
+    data_dir: /data/MuSCAT4/260802
+    target_name: TOI-5012
+    target_coord: "252.21492665 -44.21964925"
+    bands: [g_narrow, Na_D, i_narrow, z_narrow]
+    args: [--avoid_nearby_star]
+
+  - name: toi942_sinistro_261102
+    kind: auto
+    data_dir: /data/Sinistro/261102
+    target_name: TOI-942 b
+    target_coord: "76.649617 -20.245613"
+    bands: [ip]
+    args: [--telescope, 1m0-12, --avoid_nearby_star]
+
+  # Focus changes at about 22:55 UTC (#153): the smallest-scatter aperture
+  # loses light and its flux steps by 4-7 ppt. Only 21:55-23:55 UTC is kept
+  # (the full night is ~10,000 frames): the two excluded (after, before) JD
+  # windows are (23:55 UTC, far future) and (0, 21:55 UTC).
+  - name: v1298tau_muscat2_221128
+    kind: auto
+    data_dir: /data/MuSCAT2/221128
+    target_name: V1298Tau
+    target_coord: "61.331754 20.157093"
+    bands: [r, i, z_s]
+    args: [--exclude_after_jd, "2459912.49653", "0",
+           --exclude_before_jd, "9999999", "2459912.41319", --avoid_nearby_star]
+
+  # --- instruments without another dataset -------------------------------
+  # MuSCAT (Okayama, three CCDs). g fails on this night: its 90%-light
+  # radius (140 px) leaves no uncontaminated annulus before a neighbour, so
+  # only r and z_s are reduced.
+  - name: v1298tau_muscat_260124
+    kind: auto
+    data_dir: /data/MuSCAT/260124
+    target_name: V1298Tauc
+    target_coord: "61.331754 20.157093"
+    bands: [r, z_s]
+    args: [--avoid_nearby_star]
+
+  # SBIG STL-6303 on a 0.4 m telescope. Two telescopes observed that night;
+  # 0m4-10 took the target.
+  - name: v1298tau_sbig_221107
+    kind: auto
+    data_dir: /data/SBIGSTL6303/221107
+    target_name: V 1298 Tau
+    target_coord: "61.331754 20.157093"
+    bands: [rp]
+    args: [--telescope, 0m4-10, --avoid_nearby_star]
+
+  # QHY600 (central 30x30 arcmin), ingress only.
+  - name: hip67522_qhy600_240628
+    kind: auto
+    data_dir: /data/QHY600CMOS/240628
+    target_name: hip67522
+    target_coord: "207.526001 -40.835896"
+    bands: [rp]
+    args: [--avoid_nearby_star]
+
+  # MuSCAT4 broadband (the other MuSCAT4 dataset is narrowband).
+  - name: hip67522_muscat4_240421
+    kind: auto
+    data_dir: /data/MuSCAT4/240421
+    target_name: HIP 67522
+    target_coord: "207.526001 -40.835896"
+    bands: [gp, rp, ip, zs]
+    args: [--avoid_nearby_star]
+
+  # Sinistro central 2k, 2x2 binned (CONFMODE central_2k_2x2, 1024 px at
+  # 0.778"/px); TOI-942 above is full frame (4096 px). The headers' CAT-RA/DEC
+  # sit 1.7' from the star, so the coordinate is the TOI catalogue's; the
+  # committed cone, centred on the header position, still covers the field.
+  - name: toi1404_sinistro_260826
+    kind: auto
+    data_dir: /data/Sinistro/260826
+    target_name: TOI-1404
+    target_coord: "292.196087 58.614764"
+    bands: [gp]
+    args: [--avoid_nearby_star]

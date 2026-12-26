@@ -11,6 +11,7 @@ from twirl.geometry import sparsify
 
 from prose import Block
 from prose.core.source import Sources
+from prose.target_epoch import GAIA_DR2_EPOCH
 from prose.utils import NETWORK_TIMEOUT_S, _run_with_timeout, cross_match, gaia_query
 
 __all__ = ["GaiaCatalog", "TESSCatalog"]
@@ -53,13 +54,20 @@ def image_gaia_query(
     table = gaia_query(center, fov, "*", limit=limit, circular=circular)
 
     if correct_pm:
+        # each row's own reference epoch: DR4 J2017.5, or DR2 J2015.5 from the
+        # VizieR fallback (#131)
+        epochs = (
+            np.asarray(table["ref_epoch"], dtype=float)
+            if "ref_epoch" in table.colnames
+            else np.full(len(table), GAIA_DR2_EPOCH.jyear)
+        )
         skycoord = SkyCoord(
             ra=table["ra"].quantity,
             dec=table["dec"].quantity,
             pm_ra_cosdec=table["pmra"].quantity,
             pm_dec=table["pmdec"].quantity,
             distance=table["parallax"].quantity,
-            obstime=Time("2015-06-01 00:00:00.0"),
+            obstime=Time(epochs, format="jyear"),
         )
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")

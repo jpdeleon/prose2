@@ -365,3 +365,40 @@ def test_local_calibration_end_to_end(
     assert fits.getheader(result)["WCSMTHD"] == "astrometry-local"
     assert (output / ".wcs/gp_astrometry-local.wcs.fits").exists()
     assert probe.read_bytes() == before
+
+
+@pytest.mark.parametrize("module_name", ["calibrate_muscat", "calibrate_muscat2"])
+def test_calibration_reports_frames_whose_wcs_injection_failed(
+    module_name, tmp_path, monkeypatch, caplog
+):
+    """Review on #17: a failed write must not be reported as a complete batch."""
+    from importlib import import_module
+
+    module = import_module("prose.scripts." + module_name)
+    files = []
+    for name in ("MCT20_0001_calibrated.fits", "MCT20_0002_calibrated.fits"):
+        path = tmp_path / name
+        fits.PrimaryHDU(np.zeros((4, 4), dtype=np.float32)).writeto(path)
+        files.append(path)
+    w = WCS(naxis=2)
+    w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    w.wcs.cdelt = [-0.4 / 3600, 0.4 / 3600]
+    real_inject = swa.inject_wcs_into_file
+    monkeypatch.setattr(swa, "solve_local", lambda *a, **kw: w)
+    monkeypatch.setattr(swa, "_validate_local_wcs", lambda *a, **kw: True)
+    monkeypatch.setattr(
+        swa,
+        "inject_wcs_into_file",
+        lambda fp, wcs, method="astrometry.net": (
+            False if fp.name.startswith("MCT20_0002") else real_inject(fp, wcs, method)
+        ),
+    )
+
+    with caplog.at_level("WARNING"):
+        module._solve_astrometry_net("gp", tmp_path, files, method="astrometry-local")
+
+    assert "could not be written to 1 of 2 files" in caplog.text
+    assert "MCT20_0002_calibrated.fits" in caplog.text
+    assert "MCT20_0001_calibrated.fits" not in caplog.text
+    assert fits.getheader(files[0])["WCSMTHD"] == "astrometry-local"
+    assert "WCSMTHD" not in fits.getheader(files[1])
