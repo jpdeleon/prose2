@@ -146,9 +146,7 @@ def capture(
     ``clipped`` is the ``(star, frame)`` mask of samples per-star clipping
     flagged in ``full`` (all False when omitted).
     """
-    frames = np.isin(full.time, final.time)
-    if int(frames.sum()) != len(final.time):
-        raise ValueError("frame times are not unique; cannot align datacube frames")
+    frames = _final_frames(full, final)
     if clipped is None:
         clipped = np.zeros(full.fluxes.shape[1:], dtype=bool)
     return {
@@ -159,6 +157,22 @@ def capture(
         "selectable": np.asarray(selectable, dtype=bool),
         "clipped": np.asarray(clipped, dtype=bool)[..., frames],
     }
+
+
+def _final_frames(full, final) -> np.ndarray:
+    """Exposures of ``full`` that ``final`` kept, in order.
+
+    Matched by the exposure index differencing carries (``_frame_index``),
+    so two exposures with the same timestamp stay distinct. Without it, by
+    time, which needs unique timestamps.
+    """
+    index = getattr(final, "data", {}).get("_frame_index")
+    if index is not None:
+        return np.asarray(index, dtype=int)
+    frames = np.isin(full.time, final.time)
+    if int(frames.sum()) != len(final.time):
+        raise ValueError("frame times are not unique; cannot align datacube frames")
+    return frames
 
 
 def _display_ids(n_stars: int, ref_band_star_ids) -> np.ndarray:

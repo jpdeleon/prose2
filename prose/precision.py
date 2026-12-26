@@ -35,7 +35,13 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.ndimage import median_filter
 
-from prose.fluxes import MAD_TO_SIGMA, _sum_other, diff, weights as broeg_weights
+from prose.fluxes import (
+    MAD_TO_SIGMA,
+    _sum_other,
+    diff,
+    usable_comparisons,
+    weights as broeg_weights,
+)
 
 ENSEMBLES = ("greedy", "bright")
 CRITERIA = ("target", "check")
@@ -126,10 +132,12 @@ def robust_std(values: np.ndarray, axis: int = -1) -> np.ndarray:
 def eligible_comparisons(fluxes: np.ndarray, target: int) -> np.ndarray:
     """Stars usable as comparisons in a ``(star, time)`` matrix.
 
-    Masked stars (``Fluxes.mask_stars`` sets them to -1), non-finite stars
-    and the target are excluded, as in :func:`prose.fluxes.auto_diff_1d`.
+    Masked stars (``Fluxes.mask_stars`` sets them to -1), non-finite stars,
+    stars at or below zero on many frames
+    (:func:`prose.fluxes.usable_comparisons`) and the target are excluded, as
+    in :func:`prose.fluxes.auto_diff_1d`.
     """
-    eligible = np.all(np.isfinite(fluxes), axis=-1) & (np.mean(fluxes, axis=-1) > 0)
+    eligible = usable_comparisons(fluxes)
     eligible[target] = False
     return eligible
 
@@ -446,6 +454,8 @@ def ensemble_diff(
 
     Same as :func:`prose.fluxes.diff`, except that an ``excluded`` ``(star,
     time)`` sample has zero weight in that frame's comparison ensemble (#107).
+    ``excluded`` may also be ``(aperture, star, time)``, one mask per
+    aperture (cosmic-ray hits differ between apertures, #129).
     Each star is normalized by its mean over every frame, with its excluded
     samples filled by :func:`_interpolate_flagged`, so every star is
     normalized on the same frames and the spike does not bias its level;
@@ -465,6 +475,21 @@ def ensemble_diff(
     if excluded is None or not np.any(excluded):
         return diff(flux, w, err)
     excluded = np.asarray(excluded, dtype=bool)
+    if excluded.ndim == 3:
+        # one (star, time) mask per aperture
+        parts = [
+            ensemble_diff(
+                flux[k : k + 1],
+                w[k : k + 1],
+                None if err is None else err[k : k + 1],
+                excluded[k],
+            )
+            for k in range(flux.shape[0])
+        ]
+        fluxes_out = np.concatenate([p[0] for p in parts])
+        if err is None:
+            return fluxes_out, None
+        return fluxes_out, np.concatenate([p[1] for p in parts])
     mean = _filled_mean(flux, excluded, w)
     norm = flux / mean
     kept = w[..., None] * ~excluded

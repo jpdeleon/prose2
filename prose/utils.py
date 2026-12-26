@@ -21,6 +21,8 @@ from astropy.visualization import ZScaleInterval
 from scipy import ndimage
 from astroquery.simbad import Simbad
 
+from prose.target_epoch import GAIA_RELEASE_EPOCHS
+
 earth2sun = (c.R_earth / c.R_sun).value
 
 # Default wall-clock timeout (seconds) for external network queries (Gaia,
@@ -116,6 +118,60 @@ def save_cached_df(path, df):
 
 _simbad_cache: dict = {}
 
+# astroquery >= 0.4.8 returns lowercase columns with RA and Dec in degrees;
+# older versions, and cache files they wrote, use uppercase names with RA in
+# sexagesimal hours (#160).
+_SIMBAD_COLUMNS = {"main_id": "MAIN_ID", "ra": "RA", "dec": "DEC", "otype": "OTYPE"}
+
+
+def simbad_coords(df) -> SkyCoord:
+    """Sky positions of a SIMBAD table, whether RA/DEC are degrees or sexagesimal."""
+    ra, dec = df["RA"], df["DEC"]
+    if pd.api.types.is_numeric_dtype(ra) and pd.api.types.is_numeric_dtype(dec):
+        return SkyCoord(ra.to_numpy(float), dec.to_numpy(float), unit="deg")
+    return SkyCoord(
+        ra.astype(str).to_numpy(), dec.astype(str).to_numpy(), unit=(u.hourangle, u.deg)
+    )
+
+
+def normalize_simbad_table(df):
+    """SIMBAD table with ``MAIN_ID``, ``RA`` and ``DEC`` (degrees) and ``OTYPE``.
+
+    Accepts the lowercase format of astroquery >= 0.4.8 and the uppercase one
+    of older versions; normalising twice changes nothing. Raises
+    ``ValueError`` when the coordinates or object types are missing.
+    """
+    renamed = df.rename(
+        columns={c: _SIMBAD_COLUMNS[c.lower()] for c in df.columns if c.lower() in _SIMBAD_COLUMNS}
+    )
+    missing = {"RA", "DEC", "OTYPE"} - set(renamed.columns)
+    if missing:
+        raise ValueError(f"SIMBAD table lacks {sorted(missing)}; columns: {list(df.columns)}")
+    if renamed.empty:
+        return renamed
+    coords = simbad_coords(renamed)
+    return renamed.assign(RA=coords.ra.deg, DEC=coords.dec.deg)
+
+
+def _cached_simbad(cache_path):
+    """Normalised cached SIMBAD table, or ``None`` when absent or unreadable."""
+    df = load_cached_df(cache_path)
+    if df is None:
+        return None
+    try:
+        return normalize_simbad_table(df)
+    except ValueError:
+        return None
+
+
+def _simbad_fallback(cache_path, problem):
+    """Log why the live answer is unusable and return the cached table."""
+    result_df = _cached_simbad(cache_path)
+    outcome = f"using cached result {cache_path}" if result_df is not None else "no cache available"
+    logging.getLogger("prose").warning(f"{problem}; {outcome}")
+    return result_df
+
+
 def get_simbad_data(target_coord, inst, fov_arcmin=None):
     """
     Query SIMBAD sources around a sky coordinate.
@@ -136,7 +192,6 @@ def get_simbad_data(target_coord, inst, fov_arcmin=None):
         pandas.DataFrame : filtered SIMBAD table with objects in radius
     """
     url = "https://simbad.cds.unistra.fr/Pages/guide/otypes.htx"
-    Simbad.add_votable_fields("otype")
 
     if inst.lower() == 'sinistro':
         inst += '_2x2'
@@ -148,27 +203,36 @@ def get_simbad_data(target_coord, inst, fov_arcmin=None):
         return _simbad_cache[cache_key]
 
     cache_path = coord_cache_path("simbad", target_coord, inst, f"{fov:g}")
+
+    def query():
+        # Also contacts the server, so an outage must reach the fallback below.
+        Simbad.add_votable_fields("otype")
+        return Simbad.query_region(target_coord, radius=fov * u.arcmin)
+
     try:
         print(f"Querying SIMBAD sources within {fov:.2f} arcmin of ({target_coord.to_string('decimal')})")
-        result = _run_with_timeout(
-            lambda: Simbad.query_region(target_coord, radius=fov * u.arcmin),
-            NETWORK_TIMEOUT_S,
-        )
-        if result is None:
-            print("No sources found.")
-            result_df = None
-        else:
-            df = result.to_pandas()
-            coords = SkyCoord(ra=df.RA, dec=df.DEC, unit=(u.hourangle, u.deg))
-            result_df = df[coords.separation(target_coord) < fov * u.arcmin]
-            save_cached_df(cache_path, result_df)  # refresh cache whenever online
-            print(f"For description of Simbad object types, see\n{url}")
+        result = _run_with_timeout(query, NETWORK_TIMEOUT_S)
     except Exception as exc:  # noqa: BLE001 - degrade to cached result when offline
-        result_df = load_cached_df(cache_path)
-        if result_df is not None:
-            print(f"SIMBAD query unavailable ({exc}); using cached result {cache_path}")
+        reason = str(exc) or type(exc).__name__
+        result_df = _simbad_fallback(cache_path, f"SIMBAD query unavailable ({reason})")
+    else:
+        try:
+            result_df = None
+            if result is not None and len(result) > 0:
+                df = normalize_simbad_table(result.to_pandas())
+                inside = simbad_coords(df).separation(target_coord) < fov * u.arcmin
+                result_df = df[inside]
+        except Exception as exc:  # noqa: BLE001 - a format change is not an outage
+            reason = str(exc) or type(exc).__name__
+            result_df = _simbad_fallback(
+                cache_path, f"SIMBAD answer could not be read ({reason})"
+            )
         else:
-            print(f"SIMBAD query unavailable ({exc}); no cache available")
+            if result_df is None:
+                print("No sources found.")
+            else:
+                save_cached_df(cache_path, result_df)  # refresh cache whenever online
+                print(f"For description of Simbad object types, see\n{url}")
 
     _simbad_cache[cache_key] = result_df
     return result_df
@@ -920,8 +984,18 @@ def _run_with_timeout(func, timeout):
     return result.result(timeout=timeout)
 
 
+ESA_TAP_URL = "https://gea.esac.esa.int/tap-server/tap"
 ARI_TAP_URL = "https://gaia.ari.uni-heidelberg.de/tap"
 VIZIER_TAP_URL = "https://tapvizier.u-strasbg.fr/TAPVizieR/tap"
+#: Gaia release read from the official archive and the ARI mirror (#131); ARI
+#: no longer serves DR2 or DR3
+GAIA_RELEASE = "DR4"
+GAIA_TABLE = "gaiadr4.gaia_source"
+#: VizieR's Gaia catalogue, a DR2 last resort until a DR4 one is confirmed
+VIZIER_GAIA_RELEASE = "DR2"
+VIZIER_GAIA_TABLE = '"I/345/gaia2"'
+#: reference epoch of each release [Julian years], defined in prose.target_epoch
+GAIA_EPOCH_JYEAR = GAIA_RELEASE_EPOCHS
 # Gaia archive names and their counterparts in VizieR I/345/gaia2.
 _VIZIER_GAIA_COLUMNS = {
     "designation": "DR2Name",
@@ -936,15 +1010,32 @@ _VIZIER_GAIA_COLUMNS = {
 
 
 def _query_esa(query):
-    from astroquery.gaia import Gaia
-
-    return Gaia.launch_job(query).get_results()
+    # Importing astroquery.gaia prints ESA status messages, including entire
+    # maintenance pages (#117). The public TAP endpoint needs no Gaia client.
+    return _query_tap(ESA_TAP_URL, query)
 
 
 def _query_tap(url, query):
     from astroquery.utils.tap import TapPlus
 
     return TapPlus(url=url).launch_job(query).get_results()
+
+
+def _with_release(table, release):
+    """Record the Gaia release and give every row its reference epoch, so a
+    caller can propagate rows from any service to its own date."""
+    table.meta["gaia_release"] = release
+    for name in table.colnames:
+        if name.lower() == "ref_epoch" and name != "ref_epoch":
+            table.rename_column(name, "ref_epoch")
+    if "ref_epoch" not in table.colnames:
+        table["ref_epoch"] = np.full(len(table), GAIA_EPOCH_JYEAR[release])
+    else:
+        epochs = np.ma.asarray(table["ref_epoch"], dtype=float)
+        missing = ~np.isfinite(epochs.filled(np.nan))
+        if missing.any():
+            table["ref_epoch"][missing] = GAIA_EPOCH_JYEAR[release]
+    return table
 
 
 def _with_designation_column(table):
@@ -966,7 +1057,12 @@ def gaia_query(
     after_source_id=None,
     prefer=None,
 ):
-    """Query Gaia DR2 around *center*, brightest sources first.
+    """Query Gaia around *center*, brightest sources first.
+
+    The official archive and the ARI mirror serve Gaia DR4 (J2017.5); VizieR,
+    the last resort, serves DR2 (J2015.5). Every table has a ``ref_epoch``
+    column and ``table.meta["gaia_release"]``, so rows can be propagated
+    from their own epoch whichever service answered (#131).
 
     With *after_source_id* the rows are instead those with a larger
     ``source_id``, in ``source_id`` order, so a large cone can be read in
@@ -1024,25 +1120,40 @@ def gaia_query(
         )
 
     def _vizier():
-        projection = ",".join(
-            _VIZIER_GAIA_COLUMNS.get(field.strip().lower(), field)
+        # VizieR has no epoch column. For an epoch-only request, select
+        # the source ID to preserve the number of rows, then drop it.
+        requested = [
+            field.strip()
             for field in fields.split(",")
+            if field.strip().lower() != "ref_epoch"
+        ]
+        projection = (
+            ",".join(
+                _VIZIER_GAIA_COLUMNS.get(field.lower(), field) for field in requested
+            )
+            or "Source"
         )
         query = _adql(
-            '"I/345/gaia2"', projection, "RA_ICRS", "DE_ICRS", "Gmag", "Source"
+            VIZIER_GAIA_TABLE, projection, "RA_ICRS", "DE_ICRS", "Gmag", "Source"
         )
         table = _query_tap(VIZIER_TAP_URL, query)
         for canonical, native in _VIZIER_GAIA_COLUMNS.items():
             if native in table.colnames:
                 table.rename_column(native, canonical)
-        return table
+        table = _with_release(table, VIZIER_GAIA_RELEASE)
+        return table if requested else table[["ref_epoch"]]
 
     official_query = _adql(
-        "gaiadr2.gaia_source", fields, "ra", "dec", "phot_g_mean_mag", "source_id"
+        GAIA_TABLE, fields, "ra", "dec", "phot_g_mean_mag", "source_id"
     )
     services = (
-        ("ESA", lambda: _query_esa(official_query)),
-        ("ARI", lambda: _query_tap(ARI_TAP_URL, official_query)),
+        ("ESA", lambda: _with_release(_query_esa(official_query), GAIA_RELEASE)),
+        (
+            "ARI",
+            lambda: _with_release(
+                _query_tap(ARI_TAP_URL, official_query), GAIA_RELEASE
+            ),
+        ),
         ("VizieR", _vizier),
     )
     # stable sort: the preferred service first, the others in their usual order

@@ -120,7 +120,7 @@ def test_peaks_shape_argument_is_deprecated_and_maps_to_radius():
     assert block.radius == pytest.approx(10.0)
 
 
-def test_photometry_df_exports_peak_radius_column():
+def test_photometry_df_omits_legacy_peak_radius():
     import pandas as pd
 
     base = pd.DataFrame(
@@ -130,4 +130,6 @@ def test_photometry_df_exports_peak_radius_column():
 
     out = rp.photometry_df(diff, np.array([1.0005]))
 
-    assert out["PeakRadius(pix)"].iloc[0] == pytest.approx(12.5)
+    assert "PeakRadius(pix)" not in out
+    assert "peak_radius" not in out
+    assert out["Peak(ADU)"].iloc[0] == pytest.approx(500.0)

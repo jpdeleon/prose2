@@ -11,6 +11,7 @@ a camera without a ``SITE`` keyword is covered in ``test_bjd_without_site.py``.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -58,6 +59,7 @@ def cli_run(tmp_path_factory):
         "--bands", *BANDS,
         "--min_star_area", "5",
         "--plots", "none",
+        "--include_gjd_utc",
         "--workers", "1",
     ]  # fmt: skip
     with offline_pipeline():
@@ -91,6 +93,7 @@ def test_csv_layout_and_one_row_per_exposure(cli_run):
         for column in ("GJD_UTC", "Airmass", "Dx(pix)", "Dy(pix)", "FWHM(pix)"):
             assert column in curve.columns, column
         assert len(curve) == night.spec.n_frames
+        assert curve["Frame"].tolist() == [Path(path).name for path in night.science]
         assert (curve["Err"] > 0).all()
 
 

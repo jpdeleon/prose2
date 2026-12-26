@@ -57,6 +57,7 @@ TODO:
 from __future__ import annotations
 
 import argparse
+import copy
 
 import csv
 import json
@@ -97,6 +98,7 @@ from prose.core.image import banzai_wcs_solved
 from prose.core.source import PointSource, Sources
 from prose.core.sequence import SequenceParallel
 from prose.scripts import calibrate_muscat, calibrate_muscat2
+from prose.fluxes import drift_stable_aperture
 from prose.precision import CRITERIA as PRECISION_CRITERIA
 from prose.precision import DEFAULT_CLIP_WINDOW, DEFAULT_MIN_FLUX_FRACTION
 from prose.precision import ENSEMBLES as PRECISION_ENSEMBLES
@@ -124,13 +126,14 @@ from prose.reference_wcs import WcsVerdict, has_celestial_wcs, verify_reference_
 from prose.scripts.solve_wcs_astrometry import logger as _wcs_logger
 from prose.scripts.solve_wcs_astrometry import inject_wcs_into_file, load_wcs_fits
 from prose.target_epoch import (
-    GAIA_DR2_EPOCH,
+    gaia_epochs,
     TARGET_GAIA_MATCH_ARCSEC,
     gaia_target_row,
     normalize_gaia_columns,
     propagate_linear,
     select_gaia_target,
 )
+from prose.scripts.calibration_fallback import count_outdated_calibrated_frames
 from prose.utils import (
     LCO_SITES,
     PIXSCALES,
@@ -140,12 +143,14 @@ from prose.utils import (
     gaia_query,
     get_frame_saturation,
     get_simbad_data,
+    simbad_coords as simbad_sky_coords,
     header_jd,
     pixel_unit,
     read_filename_per_band,
     z_scale,
 )
-from prose.gaia_cache import cached_gaia_cone, gaia_cone
+from prose import cross_band
+from prose.gaia_cache import cached_gaia_cone, cached_legacy_gaia_cone, gaia_cone
 
 # --------------------------- constants / defaults ---------------------------
 # ignore if using BANZAI-reduced fits files
@@ -212,6 +217,10 @@ DETECT_NUM_STARS_FACTOR = 1.5  # detect more stars initially to capture faint ta
 # unless --cutout_size is given (see adapt_cutout_size)
 CUTOUT_SIZE = MIN_CUTOUT_SIZE
 MAX_CUTOUT_ITERATIONS = 4  # re-cut/re-fit rounds while the stamp grows
+# A width that fits the starting cutout is checked once in a cutout this large
+# before it is accepted: a defocused ring wider than the starting cutout can fit
+# as a narrow core that asks for the starting size again (KELT-9 z, #148).
+CUTOUT_PROBE_SIZE = 3 * CUTOUT_SIZE
 
 # Number of a non-reference band's own frames to align onto the shared
 # reference grid and median-combine into its display reference (the
@@ -294,6 +303,7 @@ CCD_TRIM_SIZE_YX = (0, 0)  # trim image edges [pix]
 MIN_STAR_AREA = 20  # min detected-source area [pix]
 MIN_STAR_SEPARATION = 10  # min separation between sources [pix]
 ALIGN_DISCARD_TOLERANCE = 0.4  # cross-filter alignments can share <50% top sources
+FRAME_LOSS_WARN_FRACTION = 0.1  # warn when more frames than this are discarded
 # Close-companion exclusion for the comparison-star pool. The auto threshold is
 # conservative: keep detection deblending at 10 px, then reject candidate comps
 # that still have a nearby detected/Gaia neighbour inside max(2 x FWHM, 3").
@@ -881,7 +891,7 @@ def _format_pix_value(value: float) -> str:
     value = float(value)
     if np.isclose(value, round(value), rtol=0.0, atol=1e-6):
         return str(int(round(value)))
-    return f"{value:.0f}".rstrip("0").rstrip(".")
+    return f"{value:.0f}"
 
 
 def aperture_geometry_title(radii_pix, rin_pix: float, rout_pix: float) -> str:
@@ -1072,13 +1082,15 @@ def _photometry_centroid_block(
     if method != "auto":
         return _centroid_block(method)
     classifier = blocks.AdaptiveCentroid()
-    chosen = classifier.choose_methods(ref)
+    chosen = classifier.choose_methods(ref, for_vote=True)
     if chosen is None:
         logger.warning(
             "centroid methods could not be chosen on the reference frame; "
             "deciding per frame"
         )
         return blocks.AdaptiveCentroid()
+    use_com = chosen == "com"
+    broad = chosen == "broad"
     if len(sample_files):
         align = Sequence(alignment_blocks())
         com_votes = np.zeros(len(chosen), dtype=int)
@@ -1089,18 +1101,19 @@ def _photometry_centroid_block(
                 image = align.last_image
                 if image.discard or len(image.sources) != len(chosen):
                     continue
-                methods = classifier.choose_methods(image)
+                methods = classifier.choose_methods(image, for_vote=True)
                 if methods is None:
                     continue
-                seen += methods != "unseen"
+                broad |= methods == "broad"
+                seen += (methods == "com") | (methods == "quadratic")
                 com_votes += methods == "com"
             except Exception as exc:  # noqa: BLE001 - a rejected sample cannot vote
                 logger.warning(f"centroid sample {sample} skipped ({exc})")
         # Preserve a ring seen on the reference. Else require corroboration
         # from two sampled frames when at least two observations are usable.
-        rings = (seen > 0) & (com_votes >= np.minimum(2, seen))
-        chosen = np.where(rings, "com", chosen)
-    chosen = np.where(chosen == "unseen", "quadratic", chosen)
+        use_com |= (seen > 0) & (com_votes >= np.minimum(2, seen))
+        broad &= (chosen != "quadratic") & (seen == 0)
+    chosen = np.where(use_com | broad, "com", "quadratic")
     n_com = int(np.sum(chosen == "com"))
     logger.info(
         f"centroid method fixed per source from the reference and sampled frames: "
@@ -2114,6 +2127,24 @@ def _auto_geometry_pix(
     return np.array([r_min]), rin, limit
 
 
+#: data column holding each exposure's index into the measured fluxes
+FRAME_INDEX = "_frame_index"
+
+
+def _record_frame_losses(band: str, phot, n_files: int, outcome: dict | None) -> None:
+    """Record how many frames the photometry discarded; warn when it is many."""
+    discards = getattr(phot, "discards", None) or {}
+    n_lost = sum(len(frames) for frames in discards.values())
+    if outcome is not None:
+        outcome.update(frames_total=n_files, frames_discarded=n_lost)
+    if n_lost > FRAME_LOSS_WARN_FRACTION * n_files:
+        summary = ", ".join(f"{block}={len(idx)}" for block, idx in discards.items())
+        logger.warning(
+            f"[{band}] {n_lost} of {n_files} frames ({n_lost / n_files:.0%}) "
+            f"discarded during photometry: {summary}"
+        )
+
+
 def _warn_if_edge_aperture(band: str, diff) -> bool:
     """Warn when the selected aperture is the largest of a multi-aperture grid.
 
@@ -2153,7 +2184,7 @@ def _frame_diagonal_arcmin(ref, pixel_scale: float) -> float:
 
 
 def _frame_gaia_rows(ref, center: SkyCoord, pixel_scale: float):
-    """Raw (J2015.5) Gaia rows of the cached cone covering the frame (#105)."""
+    """Raw (catalogue-epoch) Gaia rows of the cached cone covering the frame (#105)."""
     radius = GAIA_CONE_RADIUS_DIAGONALS * _frame_diagonal_arcmin(ref, pixel_scale)
     return gaia_cone(center, radius, gaia_query)
 
@@ -2488,6 +2519,75 @@ def _nearest_source_index(
     return nearest, distance
 
 
+def _donor_target_pixel(ref, target_donors, raw_pixel: np.ndarray) -> np.ndarray:
+    """Target pixel carried over from other bands (#126).
+
+    Each camera of a multi-camera instrument has its own detector, so another
+    band's target pixel can be tens of pixels off here (67 px for MuSCAT4
+    z_narrow). Register the other bands' detected fields onto this band's
+    detections and follow their target; only when no field registers is
+    their raw detector pixel (``raw_pixel``) used.
+    """
+    if target_donors:
+        coords = np.array([s.coords for s in ref.sources], dtype=float)
+        try:
+            found = cross_band.target_pixel_from_donors(
+                target_donors, coords, getattr(ref, "fwhm", np.nan)
+            )
+        except cross_band.ConflictingTargetsError as exc:
+            error = TargetNotFoundError(f"{exc}; set --tID to choose the target")
+            error.ref = ref
+            raise error from exc
+        if found is not None:
+            pixel, bands = found
+            logger.info(
+                f"target pixel ({pixel[0]:.1f}, {pixel[1]:.1f}) registered from "
+                f"the {','.join(bands)}-band field(s)"
+            )
+            return pixel
+        logger.warning(
+            "other bands' fields do not register onto this band; using their "
+            "detector pixel, which differs between cameras"
+        )
+    return raw_pixel
+
+
+def _add_target_donor(
+    donors: list[cross_band.TargetDonor], band: str, ref, target_pos: np.ndarray
+) -> bool:
+    """Offer a band's WCS-located target to bands that cannot locate theirs.
+
+    Registering the earlier donors onto this band must agree with its own
+    WCS match; a band that disagrees is kept but not offered, so one wrong
+    WCS match cannot steer other bands. Fields that do not register are
+    offered on their own WCS match alone.
+    """
+    field = np.array([s.coords for s in ref.sources], dtype=float)
+    fwhm = getattr(ref, "fwhm", np.nan)
+    try:
+        found = cross_band.target_pixel_from_donors(donors, field, fwhm)
+    except cross_band.ConflictingTargetsError as exc:
+        logger.warning(f"[{band}] {exc}; not offering its target")
+        return False
+    if found is not None:
+        expected, bands = found
+        distance = float(np.linalg.norm(target_pos - expected))
+        if distance > _TARGET_PIXEL_INFERENCE_TOLERANCE_PX:
+            logger.warning(
+                f"[{band}] WCS-located target ({target_pos[0]:.1f}, "
+                f"{target_pos[1]:.1f}) is {distance:.1f} px from the "
+                f"{','.join(bands)}-band target registered onto this band; "
+                "not offering it to other bands"
+            )
+            return False
+        logger.info(
+            f"[{band}] WCS-located target agrees with the {','.join(bands)}-band "
+            f"target registered onto this band ({distance:.1f} px)"
+        )
+    donors.append(cross_band.TargetDonor(band, target_pos, field))
+    return True
+
+
 def _target_pixel_override_for_band(
     manual_target_index: int | None,
     self_reference: bool,
@@ -2556,6 +2656,20 @@ def _refit_reference_psf(ref, cutout_size: int, centroid_method: str | None):
     return ref
 
 
+def _settle_cutout(
+    ref, size: int, centroid_method: str | None, min_size: int = CUTOUT_SIZE
+):
+    """Re-cut and refit until the cutout ``ref.fwhm`` asks for stops changing."""
+    for _ in range(MAX_CUTOUT_ITERATIONS):
+        needed = max(min_size, required_cutout_size(float(ref.fwhm)))
+        if needed == size:
+            break
+        # may also shrink: a clipped ring makes the Gaussian fit too broad
+        size = needed
+        ref = _refit_reference_psf(ref, size, centroid_method)
+    return ref, size
+
+
 def adapt_cutout_size(
     ref, cutout_size: int | None, centroid_method: str | None = None
 ) -> tuple[object, int]:
@@ -2565,8 +2679,11 @@ def adapt_cutout_size(
     mis-measures its FWHM. With ``cutout_size=None`` the reference stars are
     re-cut at ``required_cutout_size(ref.fwhm)`` and refit until the size stops
     changing (at most ``MAX_CUTOUT_ITERATIONS`` rounds, within
-    ``[MIN_CUTOUT_SIZE, MAX_CUTOUT_SIZE]``). An explicit size is kept, with a warning when it is
-    too small. Returns ``(ref, cutout_size)``.
+    ``[MIN_CUTOUT_SIZE, MAX_CUTOUT_SIZE]``). When the starting size is accepted
+    at once, the width is measured again in a ``CUTOUT_PROBE_SIZE`` cutout; if
+    that asks for more room, sizing continues with the probe size as the
+    minimum. Otherwise the original fit is kept. An explicit size is kept,
+    with a warning when it is too small. Returns ``(ref, cutout_size)``.
     """
     if cutout_size is not None:
         needed = required_cutout_size(float(ref.fwhm))
@@ -2576,14 +2693,18 @@ def adapt_cutout_size(
                 f"{float(ref.fwhm):.1f} px (automatic size would be {needed} px)"
             )
         return ref, int(cutout_size)
-    size = CUTOUT_SIZE
-    for _ in range(MAX_CUTOUT_ITERATIONS):
-        needed = required_cutout_size(float(ref.fwhm))
-        if needed == size:
-            break
-        # may also shrink: a clipped ring makes the Gaussian fit too broad
-        size = needed
-        ref = _refit_reference_psf(ref, size, centroid_method)
+    ref, size = _settle_cutout(ref, CUTOUT_SIZE, centroid_method)
+    if size == CUTOUT_SIZE:
+        probe = _refit_reference_psf(ref, CUTOUT_PROBE_SIZE, centroid_method)
+        if required_cutout_size(float(probe.fwhm)) > CUTOUT_SIZE:
+            logger.info(
+                f"FWHM {float(ref.fwhm):.1f} px in the {CUTOUT_SIZE} px cutout is "
+                f"{float(probe.fwhm):.1f} px in a {CUTOUT_PROBE_SIZE} px one; "
+                f"resizing from there"
+            )
+            ref, size = _settle_cutout(
+                probe, CUTOUT_PROBE_SIZE, centroid_method, min_size=CUTOUT_PROBE_SIZE
+            )
     if size != CUTOUT_SIZE:
         logger.info(
             f"star cutout resized to {size} px for FWHM {float(ref.fwhm):.1f} px"
@@ -2816,6 +2937,7 @@ def build_reference(
     centroid_method: str = CENTROID_METHOD,
     source_indices: list[int] | None = None,
     require_alignment: bool = False,
+    target_donors: list[cross_band.TargetDonor] | None = None,
 ):
     """Build the reference image, target index and aperture geometry.
 
@@ -2838,6 +2960,12 @@ def build_reference(
     particular frame. Rather than failing the band, the nearest detected
     source to ``target_pixel_fallback`` (typically the median target pixel
     already located by other bands) is used instead.
+
+    ``target_donors`` are the bands whose target was located. When given,
+    the override and fallback pixels are replaced by the donors' target
+    carried through a registration of their fields onto this band's
+    detections (:func:`_donor_target_pixel`), since cameras do not share
+    detector pixels.
 
     When neither the astrometric match nor a fallback locates the target,
     :class:`TargetNotFoundError` is raised; no source is guessed.
@@ -2930,6 +3058,9 @@ def build_reference(
             target_index = target_index_override
     elif target_pixel_override is not None:
         method = "other_band_pixel"
+        target_pixel_override = _donor_target_pixel(
+            ref, target_donors, target_pixel_override
+        )
         target_index, target_pixel_distance = _nearest_source_index(
             ref, target_pixel_override
         )
@@ -2951,6 +3082,9 @@ def build_reference(
     elif target_pixel_fallback is not None and (
         rejected_wcs or not _target_wcs_match_found(ref, target_coord)
     ):
+        target_pixel_fallback = _donor_target_pixel(
+            ref, target_donors, target_pixel_fallback
+        )
         try:
             target_index, fallback_distance = _nearest_source_index(
                 ref, target_pixel_fallback
@@ -3192,6 +3326,7 @@ def photometry_sequence(
             blocks.GetFluxes(
                 "fwhm",
                 time="midpoint_jd",
+                frame=lambda im: Path(im.metadata["path"]).name,
                 airmass=lambda im: _header_airmass(im.header, airmass_keyword),
                 dx=lambda im: (
                     im.transform.translation[0]
@@ -3208,9 +3343,6 @@ def photometry_sequence(
                     if "peaks" in im.computed
                     and len(im.computed["peaks"]) > target_index
                     else float("nan")
-                ),
-                peak_radius=lambda im: float(
-                    im.computed.get("peak_radius", float("nan"))
                 ),
                 # every source's peak, for per-frame saturation screening
                 # (#55 A10); "_" keeps it out of the CSV columns.
@@ -3604,6 +3736,7 @@ def run_band(
     keep_datacube: bool = False,
     precision: PrecisionOptions | None = None,
     outcome: dict | None = None,
+    target_donors: list[cross_band.TargetDonor] | None = None,
 ):
     """Full reduction for a single band. Returns a result dict or ``None``.
     PIXSCALE and saturation are read from the reference image header
@@ -3637,6 +3770,7 @@ def run_band(
         target_index_override=target_index_override,
         target_pixel_override=target_pixel_override,
         target_pixel_fallback=target_pixel_fallback,
+        target_donors=target_donors,
         min_area=min_area,
         plot_gaia_sources=plot_gaia_sources,
         edge_margin=edge_margin,
@@ -3868,15 +4002,10 @@ def run_band(
         )
 
     phot.run(files)
+    _record_frame_losses(band, phot, len(files), outcome)
 
     fluxes: Fluxes = phot.data[0].fluxes
     if fluxes is None:
-        discard_summary = getattr(phot, "discards", None) or {}
-        if discard_summary:
-            summary = ", ".join(
-                f"{block}={len(idxs)}" for block, idxs in discard_summary.items()
-            )
-            logger.warning(f"[{band}] all frames discarded by blocks: {summary}")
         logger.warning(
             f"[{band}] no valid frames (all discarded); skipping "
             f"(alignment/source matching likely failed)"
@@ -3932,6 +4061,8 @@ def run_band(
             else [int(c) for c in comparisons],
             aperture_index=int(diff.aperture),
             aperture_radius_px=radius if np.isfinite(radius) else None,
+            peak_search_radius=float(np.max(reference["aper_radii"])),
+            peak_search_radius_unit="fwhm" if reference["scale"] else "pix",
         )
         valid = np.isfinite(diff.flux) & np.isfinite(diff.error) & (diff.error > 0)
         if not np.any(valid):
@@ -4133,6 +4264,25 @@ def _too_sparse_comparisons(fluxes: Fluxes, target_index: int) -> np.ndarray:
     return too_sparse
 
 
+def _exclude_nonpositive_comparisons(
+    fluxes: Fluxes, target_index: int, excluded: np.ndarray
+) -> np.ndarray:
+    """Also exclude comparisons with too many nonpositive frames (#146)."""
+    from prose.fluxes import MAX_NONPOSITIVE_FRACTION
+
+    with np.errstate(invalid="ignore"):
+        nonpositive = (fluxes.fluxes <= 0).any(axis=0).mean(axis=-1)
+    dead = (nonpositive > MAX_NONPOSITIVE_FRACTION) & ~excluded
+    dead[target_index] = False
+    if dead.any():
+        detail = ", ".join(f"{i} ({nonpositive[i]:.0%})" for i in np.flatnonzero(dead))
+        logger.warning(
+            f"excluding comparison candidate(s) at or below zero flux in more "
+            f"than {MAX_NONPOSITIVE_FRACTION:.0%} of frames: {detail}"
+        )
+    return excluded | dead
+
+
 def _impute_comparisons(fluxes: Fluxes, method: str, too_sparse: np.ndarray) -> Fluxes:
     """Impute comparison-star gaps in fluxes and errors along the time axis,
     logging how many frames were imputed per star.
@@ -4160,17 +4310,18 @@ def _impute_comparisons(fluxes: Fluxes, method: str, too_sparse: np.ndarray) -> 
 def _validate_explicit_cids(
     fluxes: Fluxes, cids: list[int], too_sparse: np.ndarray
 ) -> list[int]:
-    """Drop explicit comparisons that are too sparse or still non-finite, so
-    they get the same checks as the automatic pool. An empty result makes the
-    caller fall back to automatic selection."""
+    """Apply the automatic pool's missing and nonpositive flux checks to cIDs.
+
+    An empty result makes the caller fall back to automatic selection.
+    """
     finite = np.all(np.isfinite(fluxes.fluxes), axis=(0, 2))
     rejected = [c for c in cids if too_sparse[c] or not finite[c]]
     if rejected:
         kept = [c for c in cids if c not in rejected]
         logger.warning(
-            f"rejecting explicit comparison ID(s) {rejected}: missing in more "
-            f"than {MAX_COMPARISON_MISSING_FRACTION:.0%} of frames or not finite "
-            f"after imputation; using {kept or 'auto-selection'}"
+            f"rejecting explicit comparison ID(s) {rejected}: missing or at or "
+            f"below zero flux in more than 10% of frames, or not finite after "
+            f"imputation; using {kept or 'auto-selection'}"
         )
         return kept
     return cids
@@ -4245,13 +4396,24 @@ def differential_photometry(
         fluxes = fluxes.mask(valid_target)
 
     too_sparse = _too_sparse_comparisons(fluxes, target_index)
+    too_sparse = _exclude_nonpositive_comparisons(fluxes, target_index, too_sparse)
     fluxes = _impute_comparisons(fluxes, nan_imputation_method, too_sparse)
+    too_sparse = _exclude_nonpositive_comparisons(fluxes, target_index, too_sparse)
 
     n_sources = fluxes.fluxes.shape[1]
     # the auto-selection pool, whichever mode runs: what a datacube may offer
     pool = np.all(np.isfinite(fluxes.fluxes), axis=(0, 2)) & ~too_sparse
     pool[[a for a in (avoid_cids or []) if 0 <= a < n_sources]] = False
     pool[target_index] = False
+    # Each exposure keeps its index into ``measured`` through every frame cut,
+    # so clipped, hit and saved samples are matched by exposure, not by a
+    # timestamp two exposures can share. It goes on a shallow copy, so the
+    # caller's fluxes are left as they were.
+    fluxes = copy.copy(fluxes)
+    fluxes.data = {
+        **(getattr(fluxes, "data", None) or {}),
+        FRAME_INDEX: np.arange(fluxes.fluxes.shape[-1]),
+    }
     measured = fluxes
     clip_mask = np.zeros(fluxes.fluxes.shape[1:], dtype=bool)
     if precision.clip_sigma is not None:
@@ -4353,8 +4515,9 @@ def differential_photometry(
     else:
         diff = _precision_autodiff(fluxes, target_index, precision)
         _log_auto_comparisons(diff, keep, target_index)
+    values, errors, excluded = fluxes.fluxes, fluxes.errors, None
     if hits is not None:
-        diff = _difference_without_hits(
+        result = _difference_without_hits(
             diff,
             fluxes,
             measured,
@@ -4363,16 +4526,20 @@ def differential_photometry(
             target_index,
             refit_aperture=precision.criterion != "check",
         )
-        if diff is None:
+        if result is None:
             return None
+        diff, values, errors, excluded = result
     elif clip_mask.any():
+        values, excluded = _restore_clipped(diff, fluxes, measured, clip_mask)
         diff = _difference_without_clipped(
             diff,
-            fluxes,
-            measured,
-            clip_mask,
+            values,
+            fluxes.errors,
+            excluded,
             refit_aperture=precision.criterion != "check",
         )
+    if precision.criterion != "check":
+        _avoid_drifting_aperture(diff, values, errors, excluded)
     if "_scintillation_sigma" in getattr(diff, "data", {}):
         diff.metadata["scintillation_sigma"] = float(
             np.median(diff.data.pop("_scintillation_sigma"))
@@ -4384,33 +4551,88 @@ def differential_photometry(
         diff.metadata["flux_datacube"] = datacube.capture(
             measured, diff, pool, clipped=clip_mask, hits=hits
         )
+    data = getattr(diff, "data", None)
+    if data and FRAME_INDEX in data:
+        # a new dict: the old one may be shared with the measured fluxes
+        diff.data = {k: v for k, v in data.items() if k != FRAME_INDEX}
     return diff
+
+
+def _selected_frames(measured: Fluxes, selected: Fluxes) -> np.ndarray:
+    """Indices into ``measured`` of the exposures ``selected`` kept."""
+    return np.asarray(selected.data[FRAME_INDEX], dtype=int)
+
+
+def _avoid_drifting_aperture(
+    diff: Fluxes,
+    fluxes: np.ndarray,
+    errors: np.ndarray | None,
+    excluded: np.ndarray | None = None,
+) -> None:
+    """Replace an aperture whose flux drifts as the focus changes (#153).
+
+    ``fluxes``, ``errors`` and ``excluded`` are what ``diff`` was made from.
+    Each aperture can have its own comparison ensemble, and a change of
+    ensemble looks like a drift. Every aperture is therefore compared with the
+    ensemble of the chosen one, and a replacement keeps that ensemble.
+    """
+    radii = getattr(diff, "apertures", None)
+    if getattr(diff, "weights", None) is None or radii is None:
+        return
+    radii = np.nanmedian(np.atleast_2d(radii), axis=0)
+    chosen = int(diff.aperture)
+    weights = np.repeat(diff.weights[[chosen]], len(diff.weights), axis=0)
+    common, common_errors = ensemble_diff(fluxes, weights, errors, excluded)
+    stable = drift_stable_aperture(common[:, diff.target], diff.time, chosen, radii)
+    if stable == chosen:
+        return
+    diff.fluxes[stable] = common[stable]
+    diff.weights[stable] = weights[stable]
+    if common_errors is not None:
+        diff.errors[stable] = common_errors[stable]
+    diff.aperture = stable
+    label = (
+        f"aperture index {stable} instead of {chosen} "
+        f"(radius {radii[stable]:.1f} instead of {radii[chosen]:.1f})"
+    )
+    logger.warning(
+        "the lowest-scatter aperture's flux drifts relative to larger apertures, "
+        f"as when a focus change moves light outside it; using {label}"
+    )
+
+
+def _restore_clipped(
+    diff: Fluxes, selected: Fluxes, measured: Fluxes, clipped: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fluxes with measured values back in clipped samples, and their mask.
+
+    ``selected`` holds the fluxes the ensemble and aperture were chosen on
+    (clipped samples filled in, frames cut, unused stars masked);
+    ``measured`` is the same night before clipping and frame cuts. Only
+    weighted comparisons are restored.
+    """
+    frames = _selected_frames(measured, selected)
+    weighted = np.any(np.asarray(diff.weights) > 0, axis=0)
+    excluded = clipped[:, frames] & weighted[:, None]
+    values = np.where(excluded[None], measured.fluxes[..., frames], selected.fluxes)
+    return values, excluded
 
 
 def _difference_without_clipped(
     diff: Fluxes,
-    selected: Fluxes,
-    measured: Fluxes,
-    clipped: np.ndarray,
+    values: np.ndarray,
+    errors: np.ndarray | None,
+    excluded: np.ndarray,
     refit_aperture: bool,
 ) -> Fluxes:
     """Re-difference with each clipped comparison sample left out of its frame.
 
-    ``selected`` holds the fluxes the ensemble and aperture were chosen on
-    (clipped samples filled in, frames cut, unused stars masked);
-    ``measured`` is the same night before clipping and frame cuts. Clipped
-    samples of weighted comparisons get their measured values back and zero
-    weight in their own frame (#107). Under the ``target`` criterion the
-    aperture is re-chosen on the final light curves.
+    ``values`` and ``excluded`` come from :func:`_restore_clipped`. Clipped
+    samples get zero weight in their own frame (#107). Under the ``target``
+    criterion the aperture is re-chosen on the final light curves.
     """
-    frames = np.isin(measured.time, selected.time)
-    weighted = np.any(np.asarray(diff.weights) > 0, axis=0)
-    excluded = clipped[:, frames] & weighted[:, None]
-    values = np.where(excluded[None], measured.fluxes[..., frames], selected.fluxes)
     out = diff.copy()
-    out.fluxes, out.errors = ensemble_diff(
-        values, diff.weights, selected.errors, excluded
-    )
+    out.fluxes, out.errors = ensemble_diff(values, diff.weights, errors, excluded)
     if refit_aperture:
         out.aperture = out.best_aperture_index()
     return out
@@ -4424,16 +4646,18 @@ def _difference_without_hits(
     hits: np.ndarray,
     target_index: int,
     refit_aperture: bool,
-) -> Fluxes | None:
+) -> tuple[Fluxes, np.ndarray, np.ndarray | None, np.ndarray] | None:
     """Re-difference without cosmic-ray hits (#129), then drop hit target frames.
 
     In each aperture, weighted comparisons leave their frame's ensemble where
     they are hit or clipped (as in :func:`_difference_without_clipped`).
     Under the ``target`` criterion the aperture is re-chosen; frames where
-    the target is hit at the final aperture are then dropped. Returns
+    the target is hit at the final aperture are then dropped. Returns the
+    light curve and the ``(aperture, star, frame)`` fluxes, errors and
+    exclusion mask it was differenced from, for the drift check (#153), or
     ``None`` when no frame is left.
     """
-    frames = np.isin(measured.time, selected.time)
+    frames = _selected_frames(measured, selected)
     hits = hits[..., frames]
     clip = clipped[:, frames]
     weights = np.asarray(diff.weights, dtype=float)
@@ -4479,12 +4703,9 @@ def _difference_without_hits(
         return None
     out = out.mask(keep)
     values[:, target_index] = raw[:, target_index]
-    redifference(
-        values[..., keep],
-        None if selected.errors is None else selected.errors[..., keep],
-        excluded[..., keep],
-        out,
-    )
+    values, excluded = values[..., keep], excluded[..., keep]
+    errors = None if selected.errors is None else selected.errors[..., keep]
+    redifference(values, errors, excluded, out)
     n_comparison = int((hits[a] & weighted[a, :, None]).sum())
     logger.info(
         f"cosmic rays: dropped {target_hit.sum()} target-hit exposures and "
@@ -4495,7 +4716,7 @@ def _difference_without_hits(
         "target_frames": int(target_hit.sum()),
         "comparison_samples": n_comparison,
     }
-    return out
+    return out, values, errors, excluded
 
 
 def _cosmic_stamp_half(reference: dict, ref, precision) -> int | None:
@@ -4715,19 +4936,23 @@ def compute_bjd_tdb(
 # --------------------------- CSV export ---------------------------
 
 CSV_RENAME = {
+    "frame": "Frame",
     "time": "GJD_UTC",
     "flux": "Flux",
     "airmass": "Airmass",
     "dx": "Dx(pix)",
     "dy": "Dy(pix)",
     "fwhm": "FWHM(pix)",
-    "peak_radius": "PeakRadius(pix)",  # search radius behind Peak (issue #53)
 }
 
 
-def photometry_df(diff: Fluxes, bjd: np.ndarray, unit: str = "ADU") -> pd.DataFrame:
+def photometry_df(
+    diff: Fluxes, bjd: np.ndarray, unit: str = "ADU", *, include_gjd_utc: bool = False
+) -> pd.DataFrame:
     """Export dimensionless differential flux and native-unit pixel diagnostics."""
-    df = diff.df.copy()
+    df = diff.df.drop(columns="peak_radius", errors="ignore")
+    if not include_gjd_utc:
+        df = df.drop(columns="time")
     df["BJD_TDB"] = bjd
     df["Err"] = diff.error
     df = df.rename(
@@ -5054,9 +5279,7 @@ def plot_ref_image(
         if simbad is not None and not simbad.empty:
             simbad = simbad[simbad.OTYPE != "Star"]
             if not simbad.empty:
-                simbad_coords = SkyCoord(
-                    ra=simbad.RA, dec=simbad.DEC, unit=(u.hourangle, u.deg)
-                )
+                simbad_coords = simbad_sky_coords(simbad)
                 x_pix, y_pix = ref.wcs.wcs_world2pix(
                     np.column_stack([simbad_coords.ra.deg, simbad_coords.dec.deg]), 0
                 ).T
@@ -5874,9 +6097,7 @@ def plot_cutouts(
             simbad = simbad[simbad.OTYPE != "Star"]
             if not simbad.empty:
                 try:
-                    simbad_coords = SkyCoord(
-                        ra=simbad.RA, dec=simbad.DEC, unit=(u.hourangle, u.deg)
-                    )
+                    simbad_coords = simbad_sky_coords(simbad)
                     x_pix_all, y_pix_all = ref.wcs.wcs_world2pix(
                         np.column_stack([simbad_coords.ra.deg, simbad_coords.dec.deg]),
                         0,
@@ -6560,18 +6781,24 @@ def _observation_time(source) -> Time | None:
 def _gaia_df_at_epoch(df: pd.DataFrame, obs_time: Time | None) -> pd.DataFrame:
     """Copy of a raw ``gaia_query`` frame with ``ra``/``dec`` moved to ``obs_time``."""
     if obs_time is None:
-        logger.warning("observation date unknown; Gaia positions left at J2015.5")
+        logger.warning(
+            "observation date unknown; Gaia positions left at the catalogue epoch"
+        )
         return df
     canon = normalize_gaia_columns(df)
     coords = SkyCoord(canon.ra.to_numpy(), canon.dec.to_numpy(), unit="deg")
-    moved = propagate_linear(coords, canon.pmra, canon.pmdec, GAIA_DR2_EPOCH, obs_time)
-    return df.assign(ra=moved.ra.deg, dec=moved.dec.deg)
+    moved = propagate_linear(
+        coords, canon.pmra, canon.pmdec, gaia_epochs(canon), obs_time
+    )
+    # the rows are now at obs_time: a later propagation from ``ref_epoch``
+    # must not move them again
+    return df.assign(ra=moved.ra.deg, dec=moved.dec.deg, ref_epoch=obs_time.jyear)
 
 
 def resolve_target_at_epoch(target_coord: SkyCoord, obs_time: Time | None) -> SkyCoord:
     """Target position on the observing night (#55 A1).
 
-    Identifies the target as the Gaia DR2 source whose proper-motion track
+    Identifies the target as the Gaia source whose proper-motion track
     passes within ``TARGET_GAIA_MATCH_ARCSEC`` of ``target_coord`` and returns
     its position at ``obs_time``. Every later match (detected sources, Gaia
     aperture sizing, nearby-star screening) compares against frames and Gaia
@@ -6596,13 +6823,22 @@ def resolve_target_at_epoch(target_coord: SkyCoord, obs_time: Time | None) -> Sk
         rows = cached_gaia_cone(target_coord, radius)
         live_query = rows is None
         if live_query:
-            rows = gaia_query(
-                target_coord,
-                2 * TARGET_GAIA_SEARCH_ARCSEC / 3600.0,
-                "*",
-                limit=TARGET_GAIA_QUERY_LIMIT,
-            ).to_pandas()
-        else:
+            try:
+                rows = gaia_query(
+                    target_coord,
+                    2 * TARGET_GAIA_SEARCH_ARCSEC / 3600.0,
+                    "*",
+                    limit=TARGET_GAIA_QUERY_LIMIT,
+                ).to_pandas()
+            except Exception as exc:
+                rows = cached_legacy_gaia_cone(target_coord, radius)
+                if rows is None:
+                    raise
+                live_query = False
+                logger.warning(
+                    f"Gaia query unavailable ({exc}); using a cached Gaia DR2 cone"
+                )
+        if not live_query:
             rows = _rows_within(rows, target_coord, radius)
         gaia = normalize_gaia_columns(rows)
     except Exception as exc:  # noqa: BLE001 - network/catalog errors degrade
@@ -6619,7 +6855,7 @@ def resolve_target_at_epoch(target_coord: SkyCoord, obs_time: Time | None) -> Sk
     match = select_gaia_target(target_coord, gaia, obs_time)
     if match is None:
         logger.warning(
-            f"no Gaia DR2 source passes within {TARGET_GAIA_MATCH_ARCSEC:g} arcsec "
+            f"no Gaia source passes within {TARGET_GAIA_MATCH_ARCSEC:g} arcsec "
             f"of the target coordinate ({len(gaia)} searched within "
             f"{TARGET_GAIA_SEARCH_ARCSEC:g} arcsec); using it without "
             "proper-motion propagation"
@@ -6628,7 +6864,7 @@ def resolve_target_at_epoch(target_coord: SkyCoord, obs_time: Time | None) -> Sk
     coord = match.at(obs_time)
     shift = float(target_coord.separation(coord).arcsec)
     logger.info(
-        f"target = Gaia DR2 {match.source_id} (G={match.g_mag:.2f}, "
+        f"target = Gaia {match.release} {match.source_id} (G={match.g_mag:.2f}, "
         f"pm={match.pm_total_masyr:.1f} mas/yr); position on "
         f"{obs_time.datetime.date()} is {shift:.2f} arcsec from the input coordinate"
     )
@@ -6636,7 +6872,8 @@ def resolve_target_at_epoch(target_coord: SkyCoord, obs_time: Time | None) -> Sk
         logger.warning(
             f"{match.n_candidates} Gaia sources pass within "
             f"{TARGET_GAIA_MATCH_ARCSEC:g} arcsec of the target coordinate; chose "
-            f"{match.source_id} (closest at J2000, J2015.5 or the observing date). "
+            f"{match.source_id} (closest at J2000, the Gaia epoch or the observing "
+            "date). "
             "Check the target on the _ref plot or set --tID"
         )
     return coord
@@ -7109,6 +7346,12 @@ def parse_args(argv=None) -> argparse.Namespace:
         "is the slowest stage for batch reductions).",
     )
     ap.add_argument(
+        "--include_gjd_utc",
+        "--include-gjd-utc",
+        action="store_true",
+        help="Include the UTC exposure midpoint (GJD_UTC) in each light-curve CSV.",
+    )
+    ap.add_argument(
         "--use_barycorrpy",
         "--use-barycorrpy",
         action="store_true",
@@ -7554,6 +7797,10 @@ def main(argv=None) -> int:
             comparison_stars=None,
             aperture_index=None,
             aperture_radius_px=None,
+            peak_search_radius=None,
+            peak_search_radius_unit=None,
+            frames_total=None,
+            frames_discarded=None,
             failure_reason=None,
         )
         for band in args.bands
@@ -7892,6 +8139,17 @@ def _reduce(args, records, t0, explicit_bands):
                 )
                 need_calib = True
 
+        if not need_calib:
+            outdated = count_outdated_calibrated_frames(
+                calib_dir, [f for b in active_bands for f in sciences[b]]
+            )
+            if outdated:
+                logger.warning(
+                    f"{calib_label}: {outdated} calibrated frames were made by an "
+                    "older calibration version; re-calibrating"
+                )
+                need_calib = True
+
         if calibrated_files and not need_calib:
             missing, unreadable, no_wcs, wrong_method = (
                 _calibrated_wcs_problems_by_band(
@@ -8112,6 +8370,9 @@ def _reduce(args, records, t0, explicit_bands):
     ref_source_positions: np.ndarray | None = None
     inferred_target_positions: list[np.ndarray] = []
     inferred_target_bands: list[str] = []
+    # bands whose own WCS located the target, with their detected fields, so
+    # other cameras can register onto them (#126)
+    target_donors: list[cross_band.TargetDonor] = []
 
     # Load bad pixel map if provided
     bad_pixel_map = None
@@ -8319,7 +8580,7 @@ def _reduce(args, records, t0, explicit_bands):
     alternate_references = {}
     while pending:
         band = pending.pop(0)
-        if band in deferred and not inferred_target_positions:
+        if band in deferred and not (inferred_target_positions or target_donors):
             logger.error(f"[{band}] reduction failed: {deferred[band]}")
             failures[band] = TARGET_NOT_LOCATED_REASON
             continue
@@ -8376,6 +8637,7 @@ def _reduce(args, records, t0, explicit_bands):
                 target_index_override=target_index_override,
                 target_pixel_override=target_pixel_override,
                 target_pixel_fallback=target_pixel_fallback,
+                target_donors=target_donors,
                 cids=args.cID,
                 avoid_cids=args.avoid_cids,
                 ref_source_positions=ref_source_positions,
@@ -8475,6 +8737,8 @@ def _reduce(args, records, t0, explicit_bands):
             target_pos = np.asarray(
                 res["ref"].sources[int(res["target_index"])].coords, dtype=float
             )
+            if not _add_target_donor(target_donors, band, res["ref"], target_pos):
+                continue
             if not inferred_target_positions:
                 inferred_target_positions.append(target_pos)
                 inferred_target_bands.append(band)
@@ -8551,9 +8815,9 @@ def _reduce(args, records, t0, explicit_bands):
         else:
             csv_path = args.results_dir / f"{stem}.csv"
             unit = pixel_unit(_read_quality_header(r["files"][0]))
-            photometry_df(r["diff"], bjds[band], unit=unit).to_csv(
-                csv_path, index=False
-            )
+            photometry_df(
+                r["diff"], bjds[band], unit=unit, include_gjd_utc=args.include_gjd_utc
+            ).to_csv(csv_path, index=False)
             logger.info(f"wrote {csv_path}")
         records[band].update(
             outcome="usable", target_index=int(r["target_index"]), failure_reason=None
@@ -8670,7 +8934,7 @@ def _reduce(args, records, t0, explicit_bands):
                     )
                     if table is not None and len(table) > 0:
                         table.rename_column("DESIGNATION", "id")
-                        # gaia_query returns J2015.5 positions; the target
+                        # gaia_query returns catalogue-epoch positions; the target
                         # coordinate is at the observation epoch (#55 A1).
                         gaia_df = _gaia_df_at_epoch(
                             table.to_pandas(), _observation_time(ref)

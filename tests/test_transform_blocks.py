@@ -141,6 +141,58 @@ def test_align_reference_sources_tolerance_boundary():
     assert relaxed.discard is False
 
 
+def _align(reference, detections, shift=(0.0, 0.0), tolerance=0.4):
+    frame = Image(_sources=Sources(np.asarray(detections, dtype=float)))
+    frame.transform = transform.AffineTransform(translation=shift)
+    blocks.AlignReferenceSources(
+        Image(_sources=Sources(np.asarray(reference, dtype=float))),
+        discard_tolerance=tolerance,
+    ).run(frame)
+    return frame
+
+
+SPARSE_REFERENCE = np.array(
+    [[200, 300], [600, 250], [450, 700], [10, 990], [900, 900]], dtype=float
+)
+SPURIOUS = np.array(
+    [[100 + 90 * i, 480 + 7 * (-1) ** i] for i in range(9)], dtype=float
+)
+
+
+@pytest.mark.parametrize("n_spurious", [4, 5, 6, 9])
+def test_spurious_detections_do_not_discard_an_aligned_sparse_frame(n_spurious):
+    """Three real stars of a five-source reference match (#149)."""
+    drift = np.array([4.0, -3.0])
+    detections = np.vstack([SPARSE_REFERENCE[:3] + drift, SPURIOUS[:n_spurious]])
+    frame = _align(SPARSE_REFERENCE, detections, shift=-drift)
+    assert not frame.discard
+    np.testing.assert_allclose(frame.sources.coords, SPARSE_REFERENCE + drift)
+
+
+def test_wrong_transform_is_discarded_in_a_sparse_field():
+    detections = np.vstack([SPARSE_REFERENCE[:3], SPURIOUS[:5]])
+    assert _align(SPARSE_REFERENCE, detections, shift=(60.0, 40.0)).discard
+
+
+def test_two_star_coincidence_is_discarded_in_a_sparse_field():
+    # Any translation fitted to two stars matches both of them by construction.
+    detections = np.vstack([SPARSE_REFERENCE[:2], SPURIOUS[:6]])
+    assert _align(SPARSE_REFERENCE, detections).discard
+
+
+def test_split_detections_of_one_star_count_once():
+    detections = np.vstack(
+        [SPARSE_REFERENCE[:2], SPARSE_REFERENCE[:1] + 2.0, SPURIOUS[:5]]
+    )
+    assert _align(SPARSE_REFERENCE, detections).discard
+
+
+def test_wrong_transform_is_discarded_in_a_crowded_field():
+    stars = np.random.default_rng(149).uniform(0, 1000, (60, 2))
+    assert not _align(stars[:40], stars).discard
+    assert _align(stars[:40], stars, shift=(150.0, 90.0)).discard
+
+
 def test_weak_twirl_candidate_defers_to_valid_wcs():
     from astropy.wcs import WCS
 

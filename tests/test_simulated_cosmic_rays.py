@@ -117,16 +117,37 @@ def test_rejection_recovers_the_clean_light_curve(
     assert curve["depth"] == pytest.approx(0.01, abs=3 * curve["depth_error"])
 
 
-def _target_hit_truth(night, result, radius_pad=1.0) -> set[int]:
-    """Frames with an injected hit inside the target's chosen aperture."""
-    diff = result["diff"]
-    radius = float(np.asarray(diff.apertures)[0, diff.aperture]) + radius_pad
-    target = np.asarray(night.target_xy)
+def _hit_frames(night, xy, radius) -> set[int]:
+    """Frames with an injected hit within ``radius`` of the star at ``xy``."""
     frames = set()
     for frame, x, y, _e in night.hits:
-        at = target + night.offsets[int(frame)]
+        at = np.asarray(xy) + night.offsets[int(frame)]
         if np.hypot(x - at[0], y - at[1]) <= radius:
             frames.add(int(frame))
+    return frames
+
+
+def _droppable_frames(night, result, radius_pad=1.0) -> set[int]:
+    """Frames the reduction may drop: an injected hit inside the target's
+    chosen aperture, or inside every weighted comparison's, which leaves the
+    exposure no clean denominator."""
+    diff = result["diff"]
+    radius = float(np.asarray(diff.apertures)[0, diff.aperture]) + radius_pad
+    frames = _hit_frames(night, night.target_xy, radius)
+    weights = np.asarray(diff.weights)
+    weights = weights[diff.aperture] if weights.ndim > 1 else weights
+    coords = result["ref"].sources.coords
+    star_xy = np.asarray(night.star_xy)
+    comparison_hits = [
+        _hit_frames(
+            night,
+            star_xy[np.argmin(np.linalg.norm(star_xy - coords[i], axis=1))],
+            radius,
+        )
+        for i in np.flatnonzero(weights > 0)
+    ]
+    if comparison_hits:
+        frames |= set.intersection(*comparison_hits)
     return frames
 
 
@@ -137,8 +158,9 @@ def test_the_planted_target_hit_drops_its_frame_only_if_hit(hit):
 
     assert TARGET_HIT_FRAME in dropped
     # no clean frame is lost: every dropped frame has a true hit in the
-    # target aperture (with a pixel of margin for the hit's own spread)
-    assert dropped <= _target_hit_truth(night, run["result"])
+    # target aperture, or in every comparison's, so no clean denominator
+    # (with a pixel of margin for the hit's own spread)
+    assert dropped <= _droppable_frames(night, run["result"])
 
 
 def test_planted_comparison_hits_leave_the_ensemble(hit):
@@ -148,14 +170,15 @@ def test_planted_comparison_hits_leave_the_ensemble(hit):
     weights = np.asarray(diff.weights)[diff.aperture]
     kept = np.flatnonzero(run["kept"]).tolist()
     level = np.median(run["flux"][~night.in_transit[run["kept"]]])
-    target_hits = _target_hit_truth(night, run["result"])
+    target_hits = _droppable_frames(night, run["result"])
     used = []
     for i, xy in enumerate(night.comparison_xy):
         frame = FIRST_COMPARISON_HIT_FRAME + i
         if weights[source_index(run["result"], xy)] > 0:
             used.append(frame)
         if frame not in kept:
-            # dropped only for a random hit of its own on the target
+            # dropped only for a random hit of its own on the target or
+            # on every comparison
             assert frame in target_hits, frame
             continue
         # a kept planted frame is on the clean light curve
