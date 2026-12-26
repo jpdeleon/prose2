@@ -107,11 +107,15 @@ ring-shaped defocused star, whose per-frame FWHM can be far below its size
 (#106). The center of mass is taken above the median of the box border, so the
 sky does not pull it toward the starting position. Under `auto`, each source's
 method is chosen from the reference and up to five aligned exposures spread
-over that band's run. A reference COM choice is retained, and two sampled
-COM votes promote a quadratic choice (one if only one sample is usable).
+over that band's run. A broad frame without per-source ring evidence abstains,
+so sharper frames can distinguish a compact pair even when the reference is
+defocused. Sources seen only in broad frames still use COM. A ring identified
+on the reference keeps COM. Two sampled COM votes also select COM (one when
+only one sample casts a vote).
 The resulting method is shared by all workers, so the
 aperture center does not alternate between the two estimators. A quadratic
-fit that is invalid or moves too far still falls back to center-of-mass in
+fit that lands on a distant peak is retried near the aligned position. An
+invalid or excessive quadratic correction falls back to center-of-mass in
 that frame. Its cutout and displacement limit
 scale with measured FWHM; invalid or excessive corrections fall back to the
 original connected-region centroid. Per-source method, shift, and validity
@@ -198,6 +202,13 @@ Everything is written to `--results_dir`:
 - with `--save_flux_datacube`, a `…_flux_datacube.npz` (see
   [Re-differencing from the flux datacube](#re-differencing-from-the-flux-datacube))
 
+Every light-curve CSV row identifies its science exposure in `Frame`, the
+input FITS basename including its extension. Use it to join retained
+measurements to per-exposure settings such as focus, gain, and exposure time.
+`BJD_TDB` is the default time column. Add `--include_gjd_utc` to write the
+UTC exposure midpoint as `GJD_UTC` too. The per-band `__time` and `__bjd_tdb`
+arrays in the summary NPZ retain both time axes.
+
 Raw aperture flux and pixel diagnostics keep the input FITS units: electrons
 for BANZAI-reduced Sinistro, QHY600, MuSCAT3 and MuSCAT4; ADU for MuSCAT
 and MuSCAT2. CSV background/peak columns are named `Bkg(e-)`/`Peak(e-)`
@@ -205,9 +216,12 @@ or `Bkg(ADU)`/`Peak(ADU)` accordingly. `Peak` is the brightest pixel within
 the largest photometric aperture radius around the source, so it captures the
 ring of a defocused star while excluding neighbours outside the aperture. It
 includes the sky; subtract `Bkg` for the peak above background.
-`PeakRadius(pix)` records that search radius per frame; products exported
-before this column existed used a fixed 11×11 box and under-report `Peak` for
-frames with a ring radius above ~7 px. Exported
+`band_outcomes.json` records the largest configured radius as `peak_search_radius`
+and its unit as `peak_search_radius_unit` (`pix` or `fwhm`). For `fwhm`, multiply
+by the row's `FWHM(pix)`. The search has a one-pixel minimum in either mode.
+Earlier CSVs may carry the effective radius as `PeakRadius(pix)`. Products
+predating aperture-based peak measurement used a fixed 11×11 box and
+under-report `Peak` for frames with a ring radius above ~7 px. Exported
 differential `Flux` and `Err` remain dimensionless.
 
 How to read `…_stacks.png` (one row per band):
@@ -268,6 +282,12 @@ the eclipsing-binary colour if any entry is flagged. Each label takes the
 first free spot on rings around its diamond, avoiding other labels, diamonds,
 existing text such as star IDs, and the panel edge
 (`prose/scripts/plot_labels.py`).
+SIMBAD answers are read in both astroquery formats: lowercase columns with
+RA/Dec in degrees (astroquery >= 0.4.8) and uppercase ones with RA in
+sexagesimal hours (older versions, and SIMBAD cache files they wrote). An
+answer that cannot be read is logged as such, not as an outage, and the
+cached table is used. A successful query with zero sources returns no markers
+for that run and preserves any existing disk cache for a later offline run.
 
 ### Options
 
@@ -305,6 +325,10 @@ first of these that succeeds:
    solve). A shift is rejected when only one star matches or when two
    different shifts fit equally well. It cannot correct rotation or scale.
 
+After registration, a frame is kept when at least 40% of the shorter source list
+(frame or reference) matches, and at least three distinct stars. Frames with
+five or fewer detections need only 40% of them, so two stars can be enough.
+Extra detections such as ghosts or noise do not raise the requirement.
 Frames that cannot be registered are discarded so each flux column keeps the
 same reference star.
 If an automatically selected reference contains fewer than three detections,
@@ -353,6 +377,22 @@ removing frames where any aperture is NaN or lies more than 4 MAD-based sigma
 from its median, on either side. If no aperture leaves a finite score, the
 selection raises instead of returning the first aperture.
 
+Scatter alone does not show steps or slow drifts. When the focus changes, a
+small aperture can lose light that larger ones keep, which leaves a false step
+in a quiet light curve. The chosen aperture is therefore compared with the
+largest one in 10-minute bins (or five exposures, if longer). Transits and
+stellar variability are the same in both and cancel. Every aperture is compared
+with the same comparison stars, those of the first choice, and a replacement
+keeps them. If the RMS drift exceeds half the point-to-point scatter, the
+drifts of the apertures in between are compared with aperture area. A sky-level
+error changes the flux in proportion to area, so the larger apertures drift
+too; light lost outside a small aperture falls off much faster with radius.
+Only a drift that falls off faster than area (below 75% of it, at the median)
+counts as light loss. Then each aperture is scored by its scatter and twice its
+drift, added in quadrature. The smallest aperture within 5% of the best score
+is used instead, with at most 25% more scatter. The log warns when this
+happens. `--comp_criterion check` skips this step.
+
 `--sig_flux` clips outliers on the **raw target flux time series**: a
 polynomial of degree `--flux_poly_deg` (default 2) is fitted to flux versus
 time and frames whose residual deviates by more than `--sig_flux` standard
@@ -377,9 +417,16 @@ light actually lies, not from its Gaussian FWHM alone. A defocused star is a
 ring, and a Gaussian fit to a ring overstates its size: 99% of a ring's light
 falls within about 0.6–0.9 FWHM, against 1.29 FWHM for a Gaussian. The pipeline
 therefore measures **r90** and **r99**, the radii enclosing 90% and 99% of the
-light, from the azimuthal-median profile of the stacked reference star (the
-ePSF). It falls back to the Gaussian values (0.91 and 1.29 FWHM) when the stamp
-cannot be measured, and logs which one it used (`PSF light: r90=…, r99=…`).
+light, by summing sky-subtracted pixels in circular rings around the stacked
+reference star (the ePSF). This includes light along the major axis of elongated
+stars. Ring medians locate the target peak even when a brighter neighbour
+lies beyond its profile. A renewed rise in ring brightness
+beyond the target outskirts cuts the sum off at the intervening valley, even
+when the neighbour raises the ring mean before the median reaches the outskirts. If the
+ring mean stays elevated through the measurement boundary, the remaining
+positive ring flux beyond the median edge must fit within the 1% light
+budget for r99. Otherwise the pipeline uses the Gaussian estimate
+(0.91 and 1.29 FWHM) and logs the fallback (`PSF light: r90=…, r99=…`).
 
 | Quantity | Default |
 |---|---|
@@ -403,17 +450,31 @@ sky annulus, assuming r99 grows in proportion to FWHM. The check only warns.
 stars. A fixed 35 px cutout clips any star wider than about 17 px in radius,
 and the PSF fit is then wrong. By default (`--cutout_size` not given) the
 cutout starts at 35 px and is resized to span ±2.5 FWHM (odd, 35–201 px). The
-reference stars are re-cut and refit until the size settles (at most 4 rounds),
-and the final size is used for all frames, the plots and the default
+reference stars are re-cut and refit until the size settles (at most 4 rounds).
+A width that fits the starting 35 px cutout is measured once more in a 105 px
+one, because a defocused ring wider than the cutout can fit as a narrow core
+that asks for 35 px again (#148). If the probe measures a width that requires
+more than 35 px, later fits use a minimum cutout of 105 px to keep the full
+region measured by the probe. If the probed width fits within 35 px, the
+pipeline keeps the original fit. The final size is used for all frames, the plots and the default
 `--edge_margin`. An explicit `--cutout_size` is kept as given, with a warning
 when it is likely to clip the stars. Each image's fitted ePSF model keeps its
 original pixel grid, so its profile can be plotted after the fitter is reused
 on a different cutout size.
 
+`run_photometry` fits a `Gaussian2D` ePSF. When a pipeline uses `Moffat2D` or
+`JAXMoffat2D` instead, the reported FWHM is the Moffat half-maximum width,
+`2 α √(2^(1/β) − 1)`, averaged over the two axes using the magnitude of
+each fitted core width. Before this fix, upstream
+prose and earlier prose2 versions applied the Gaussian σ→FWHM factor to α,
+which overstated the FWHM about 2.7× at β ≈ 4 and scaled FWHM-based apertures
+by the same factor.
+
 The whole ring must stay 2 px inside the nearest Gaia source contributing ≥10%
 of the target flux (Δmag < 2.5). When a neighbour is in the way, the pipeline
 first drops the largest apertures, then shrinks the ring to its 10 px minimum
-width, and finally falls back to a single r90 aperture with a reduced gap.
+width, and finally falls back to a single r90 aperture with a reduced gap
+while keeping the ring 10 px wide.
 Each step that lowers the requested gap or sky area logs a warning; if even the
 last step would enclose the neighbour, the run stops and asks for a custom grid.
 With `--annulus_pix RIN,ROUT`, the supplied radii set the nominal ring (still
@@ -424,9 +485,10 @@ If the selected aperture is the largest in the grid, the log warns that the
 optimum probably lies outside the grid; inspect the field or pass a wider
 `--aper_radii`/`--annulus` grid.
 
-Gaia rows are cached as raw J2015.5 cones under
-`~/.cache/prose_photometry/gaia_cone/v2/`, named by center and radius (e.g.
-`ra243.94088_dec+17.02390_gaiadr2_r23.9am.csv`; the radius is rounded down, so
+Gaia rows are cached as raw Gaia DR4 cones (J2017.5, each row's `ref_epoch`)
+under `~/.cache/prose_photometry/gaia_cone/v3/`, named by center, release and
+radius (e.g. `ra243.94088_dec+17.02390_gaiadr4_r23.9am.csv`; the radius is
+rounded down, so
 a name never claims more sky than was queried). A frame needs a cone of one
 frame diagonal around the target, and any cached cone containing it is reused,
 whatever the instrument or observing date. The rows are then propagated to the
@@ -471,11 +533,19 @@ only when both the aperture radii and sky annulus radii are automatic.
   BJD service) is bounded by a wall-clock timeout
   (`prose.utils.NETWORK_TIMEOUT_S`, 30 s) so an unreachable service degrades to
   a cached result or skips astrometry rather than hanging the run.
-- **Gaia mirrors.** Gaia DR2 lookups try the ESA archive, then the
-  [ARI Heidelberg mirror](https://gaia.ari.uni-heidelberg.de/), then VizieR,
-  each with its own timeout. VizieR queries use the catalog's native field
-  names and return the Gaia column names used by the photometry pipeline.
-  Every failed service is logged as a warning.
+- **Gaia mirrors.** Gaia lookups read DR4 (J2017.5) from the ESA archive,
+  then the [ARI Heidelberg mirror](https://gaia.ari.uni-heidelberg.de/), which
+  no longer serves DR2 or DR3 (#131). VizieR is the last resort and still
+  serves DR2 (J2015.5), with the catalog's native field names mapped to the
+  Gaia ones. Each service has its own timeout, and every failed one is logged
+  as a warning. The ESA lookup uses its TAP endpoint directly so archive
+  maintenance pages stay out of the photometry log. Every row carries its `ref_epoch`, so rows from either release
+  are propagated from their own epoch. A cone is never assembled from pages of
+  two releases: if a later page comes from another release, the whole cone is
+  re-read once from that service. A DR2 answer is used for the run but not
+  cached, and DR2 cones
+  cached by earlier versions (`gaia_cone/v2`) are read only when every service
+  fails.
 - **astrometry.net solves.** The solve log now includes the nova submission id
   and status URL, and says whether the solver failed or timed out. If the first
   calibrated frame of a band does not solve, the middle and last frames are
@@ -512,7 +582,11 @@ only when both the aperture radii and sky annulus radii are automatic.
   catches a WCS copied from another frame of a drifting night (MuSCAT2 writes
   one astrometry.net solution into every frame), BANZAI's approximate
   `WCSERR != 0` solutions, and frames with no WCS at all. When the check
-  fails, the frame is solved against Gaia from the detections alone: every
+  fails but at least six stars match, prose first fits an affine TAN solution
+  to mutual nearest neighbours. This corrects unequal axis scales and shear.
+  At least four additional stars must independently match within 3 px, and
+  the solution must pass the original whole-frame check. Otherwise the
+  frame is solved against Gaia from the detections alone: every
   pair of bright detections is matched with every Gaia pair of the same
   length (the pixel scale is known), in both parities, and the solution must
   match at least four stars and pass the same check. Equally supported
@@ -530,7 +604,14 @@ only when both the aperture radii and sky annulus radii are automatic.
   Without a trusted on-chip position, a self-referenced band is retried after the other
   bands, using a target pixel they independently matched with their header
   WCS or a Gaia refit. A successful refit can supply that pixel even on a
-  night where all reference headers lack WCS. If that also fails, or
+  night where all reference headers lack WCS. Cameras do not share detector
+  pixels (on TOI-5012 MuSCAT4 the z_narrow camera puts the target 67 px from
+  the others), so the other bands' detected fields are registered onto this
+  band's detections (twirl quad matching, at least 6 agreeing stars) and their
+  target is carried through that transform (#126); their raw pixel is used
+  only when no field registers. A band whose WCS match disagrees with the
+  registered target is excluded from both forms of inference. If registered donors
+  disagree on this camera, the band requires an independent target identification. If that also fails, or
   no band located the target, the band fails with an error naming the nearest
   source and its separation. The pipeline no longer reduces the brightest
   source in its place. Pass `--tID` to choose the target.
@@ -540,16 +621,19 @@ only when both the aperture radii and sky annulus radii are automatic.
 - **Proper motion.** Name resolvers (MAST, SIMBAD) return J2000 positions, so a
   star moving faster than ~0.2 arcsec/yr is more than 5 arcsec from that
   position by now. Before any matching, the target is identified as the Gaia
-  DR2 source whose proper-motion track passes within 2 arcsec of the input
-  coordinate (J2000, Gaia J2015.5, or the observing night all match), and its
+  source whose proper-motion track passes within 2 arcsec of the input
+  coordinate (J2000, the Gaia epoch, or the observing night all match), and its
   position on the night of the first frame is used everywhere: source
   matching, Gaia aperture sizing, nearby-star screening, plots and BJD. The log
   names the Gaia source, its proper motion, and how far it moved. When several
-  sources pass, the one closest to the coordinate at J2000, J2015.5 or the
-  observing date wins, and a warning asks you to check the target. Cached
-  Gaia cones hold J2015.5 rows and are propagated to each frame's date at run
-  time, so one cone serves every epoch. If Gaia is
-  unreachable, the frame has no date, or no source matches, the input
+  sources pass, the one closest to the coordinate at J2000, the Gaia epoch or
+  the observing date wins, and a warning asks you to check the target. The log
+  names the release and the full source ID (`target = Gaia DR4
+  5967316205475394432`); DR4 IDs differ from the DR2 IDs used by TIC v8 and
+  ExoFOP. Cached Gaia cones hold catalogue-epoch rows and are propagated to
+  each frame's date at run time. If the target lookup fails online, a covering
+  legacy DR2 cone also supplies the target proper motion. If no Gaia data are
+  available, the frame has no date, or no source matches, the input
   coordinate is used unchanged with a warning. Where a step needs the target's
   Gaia row (annulus contamination, the nearby-stars table, the cutout
   overlay), it accepts only a row within 2 arcsec of the target, never just
@@ -798,8 +882,14 @@ after a `postprocess_lightcurves --apply` clip), so undo that first.
 ### Precision options for faint targets
 
 By default the comparison ensemble grows in Broeg-weight order until the
-target's binned scatter stops improving, and the aperture is the one with the
-lowest target point-to-point scatter. On faint, defocused targets this can
+target's binned scatter stops improving. The Broeg weights are estimated on a
+copy of the fluxes in which each star's outliers relative to the per-frame
+median of all stars are capped at 4 robust σ where that ratio is defined.
+Frequent cosmic-ray hits on faint stars then lower their weight, while one hit
+does not demote a good star. The
+aperture is the one with the
+lowest target point-to-point scatter, unless its flux drifts relative to larger
+apertures. On faint, defocused targets this can
 keep only a few stars, and it tunes both choices on the target itself, which
 biases the reported scatter low and can absorb part of a shallow transit
 (muscat-team/muscatdb#445). The options below change this. All are off by
@@ -858,6 +948,12 @@ Automatic annulus selection raises a descriptive error when the minimum PSF clea
 
 `Fluxes.bin()` combines independent measurement errors in quadrature along the time axis, retaining each aperture and star. Time-dependent covariates and aperture radii are binned with the measurements.
 
+### Darks that do not match the science exposure
+
+MuSCAT and MuSCAT2 darks are mostly a fixed bias level that does not grow with exposure time. Exposure-matched darks are used when available, including from nearby nights. Otherwise the master dark is subtracted unscaled, with a warning. `blocks.Calibration` scales darks by exposure only when a master bias is supplied. The log also warns when the sky is clearly negative after calibration.
+
+Saved calibrated frames record the calibration version in the `CALVER` keyword. Frames in `--calib_dir` from an older version, including all frames saved before this keyword existed, are calibrated again automatically and overwritten.
+
 ### Signed calibration pixels
 
 Calibration preserves finite negative pixel values, including valid bias/dark-subtracted noise. Invalid calibration results, such as division by a zero flat, remain NaN rather than becoming finite sentinel measurements.
@@ -904,7 +1000,7 @@ Frames with a nonfinite target measurement in any requested aperture are removed
 
 ### Comparison-star gaps
 
-A comparison candidate missing in more than 10% of frames (in any aperture) is excluded rather than imputed, and the log names it with its missing fraction. Gaps in the remaining comparisons are filled in both fluxes and uncertainties, interpolating against observation time. Before the first or after the last observed sample the nearest observed value is held; values are never extrapolated. The log reports how many frames were imputed per star. Explicit `--cID` comparisons get the same checks: one that is too sparse or still non-finite is rejected with a warning, and if none remain, comparisons are selected automatically.
+The pipeline excludes comparison candidates missing in more than 10% of frames and logs their missing fractions. It also excludes candidates at or below zero flux in more than 10% of frames, checking each candidate across apertures before and after filling gaps. Gaps in the remaining comparisons are filled in both fluxes and uncertainties by interpolating against observation time. Samples outside the observed time range take the nearest observed value. The log reports the number of frames filled per star and the nonpositive fraction of each star excluded by that check. Explicit `--cID` comparisons get the same checks. The pipeline warns when it rejects an explicit comparison and falls back to automatic selection if none remain.
 
 ### Bad-pixel aperture validity
 
@@ -930,6 +1026,112 @@ flag, and one entry per requested band in request order. With automatic band
 discovery, the denominator uses filters found for the target. Each entry gives
 the outcome (`usable` or `failed`), zero-based target and comparison IDs in
 that band's reference catalog, identification method, zero-based aperture
-index, median aperture radius in pixels, and failure reason. Unknown values
-are JSON null. An explicitly requested band with no matching frames counts as
-failed. A partial reduction exits with code 3 and keeps its usable products.
+index, median aperture radius in pixels, and failure reason. `frames_total` and
+`frames_discarded` count the frames given to the photometry and those it
+dropped, for example because they could not be aligned; the log warns when more
+than 10% are dropped. Unknown values are JSON null. An explicitly requested band
+with no matching frames counts as failed. A partial reduction exits with code 3 and keeps its usable products.
+
+## Testing
+
+`uv run pytest` runs the unit tests and the end-to-end tests on simulated
+nights. Two suites exercise the whole pipeline:
+
+- **Simulated nights** (`tests/test_simulated_night.py`, marker
+  `simulation`, about a minute, runs in CI). Seeded nights written by
+  `tests/simulated_night.py`, after the prose photometry tutorial: Moffat PSF,
+  photon, sky and read noise, a target with a known box transit, comparison
+  and field stars, transparency changes, field drift with pointing jitter,
+  rising airmass, exposure-start timestamps (`TIMEPIXR = 0`) and a TAN WCS.
+  Each scenario goes through `run_band` offline (no Gaia) and checks the kept
+  frames, the midpoint timestamps, the target identification, the airmass and
+  drift covariates against the injected values, the aperture geometry, the
+  recovered transit depth and the error model. Other scenarios cover a passing
+  cloud, a variable comparison star (it must get no weight), and the
+  tutorial's block sequence with bias, dark and vignetted flat frames. The
+  calibration test also checks that the corrected sky is uniform in the corners.
+  Paired nights with elongated stars check that the pipeline recovers a 1% transit
+  and limits leakage from a resolved neighbour varying by 20% to 0.1% in flux.
+- **Simulated hazards** (`tests/test_simulated_hazards.py`, marker
+  `simulation`). Nights with the trouble real data brings, each checked
+  against the injected truth:
+  - **Bad frames:** an opaque-cloud frame is dropped. A wind-shake defocus
+    shows up in the FWHM covariate and is clipped by `--sig_fwhm`. A
+    satellite trail across a comparison star is removed by
+    `--clip_star_sigma`; without that option it would leave a false dip
+    deeper than 10σ.
+  - **Seeing and scintillation:** the seeing degrades from 3 to 6 px while
+    scintillation from the Osborn et al. (2015) model dominates the
+    scatter. The FWHM covariate must follow the seeing and the transit must
+    survive. The detector-only errors underestimate the scatter; with
+    `--scintillation` the error model matches it again.
+  - **Saturation:** comparison stars cross an LCO-style `SATURATE` limit
+    only after the seeing sharpens, which the reference-frame screen cannot
+    see. They must be excluded from the ensemble. A target that saturates
+    must be reported with the right fraction of frames.
+- **Command line** (`tests/test_simulated_cli.py`, marker `simulation`).
+  Runs `run_photometry.main()` on a directory of mixed `gp`/`rp` frames and
+  checks `band_outcomes.json` and each band's CSV: column layout, one row per
+  exposure, `GJD_UTC` at the exposure midpoints, `BJD_TDB` equal to an astropy
+  computation, airmass and transit depth. A rerun without `--overwrite` must
+  not overwrite anything. `tests/test_bjd_without_site.py` covers a camera
+  with no `SITE` keyword and no known instrument site. Its BJD_TDB is
+  corrected at the geocentre, which is at most ~21 ms from the
+  observatory's correction, and the run logs a warning; with
+  `--use_barycorrpy`, which needs the site, it stops with a clear error.
+- **Real nights** (`tests/test_realdata_muscat_db.py`, markers `realdata`
+  and `slow`, host only). Runs `run_photometry` on the BANZAI-reduced `auto`
+  datasets of `benchmarks/datasets.yaml` and checks each band's CSV against
+  the per-frame records in muscat.db: at least 90% of science exposures must
+  survive, each CSV timestamp must match a distinct exposure, the airmass
+  agrees with that exposure's logged value, covariates are finite and the
+  point-to-point scatter agrees with the error column. BJD_TDB must match an
+  independent astropy computation of `DATE-OBS + EXPTIME / 2` to 50 ms; the
+  database is not used for timestamps because LCO's `MJD-OBS`, which it
+  stores, can differ from `DATE-OBS` by ~0.4 s (MuSCAT) to ~11 s (Sinistro).
+  Multi-band nights are also checked across bands. Each camera's detected
+  field is registered onto the first band's field, with no sky solution and
+  the target left out of the fit. Every band's target must then land on the
+  first band's target, at less than a quarter of the distance to any other
+  star, and no worse than three times the field stars' median residual (with
+  a one-pixel floor). Defocused nights such as V1298 Tau (FWHM 20–26 px)
+  register to about 1.5 px; focused ones to about 0.2 px. The bands' time axes must also agree: each
+  band's airmass, interpolated onto another band's BJD_TDB, must agree to
+  0.02, which would catch a camera on a wrong clock.
+  For TOI-5012, independent registrations from the g and i cameras must predict
+  the selected z target within one pixel with the target excluded from each fit.
+  A second reduction of the same MuSCAT4 exposures disables only the z-camera
+  Gaia refit. The raw donor pixel misses every z detection by over 60 pixels.
+  The cross-camera fallback must recover the control target, agree within one
+  pixel with each donor's independent prediction, and retain the same exposures.
+  Runs use the Gaia cones committed in `benchmarks/gaia_cones/` and never
+  query Gaia, so a Gaia outage cannot change the results; a run that queries
+  Gaia or falls back to the no-Gaia path fails
+  (`test_runs_use_the_committed_gaia_cones`).
+  Skipped unless `PROSE_REALDATA=1`:
+
+  ```bash
+  PROSE_REALDATA=1 TMPDIR=~/temp uv run pytest -m realdata tests/test_realdata_muscat_db.py
+  ```
+
+  To run just the TOI-5012 fallback regression on the first 40 science exposures per camera:
+
+  ```bash
+  PROSE_REALDATA=1 PROSE_REALDATA_ONLY=toi5012_muscat4_260802 PROSE_REALDATA_FRAMES=40 \
+    uv run pytest -q tests/test_realdata_muscat_db.py::test_toi5012_recovers_z_target_when_gaia_refit_fails
+  ```
+
+  Set `PROSE_REALDATA_FRAMES=100` to reduce the first 100 science exposures
+  per band in start-time order. Shorter bands use all available science
+  exposures. Leave it unset to reduce the full night.
+  `PROSE_REALDATA_ONLY` selects datasets by name,
+  `PROSE_REALDATA_WORKERS` sets `--workers` (default 4) and `PROSE_MUSCAT_DB`
+  points to another copy of the database.
+
+The release benchmark (`benchmarks/README.md`) compares two installs on real
+data and is separate from these tests.
+
+The [upstream comparison](benchmarks/upstream_comparison/README.md) runs
+upstream prose and prose2 through the same block pipeline on synthetic nights
+with a known transit, and crosses flux extraction with differential photometry
+to show which stage each difference comes from.

@@ -91,7 +91,7 @@ def plot_fov_simbad(
     obj_colors = color_map(np.linspace(0, 1, len(otypes)))
     color_mapping = {t: obj_colors[i] for i, t in enumerate(otypes)}
 
-    coords = SkyCoord(ra=simbad_data.RA, dec=simbad_data.DEC, unit=(u.hourangle, u.deg))
+    coords = utils.simbad_coords(simbad_data)
     for i, coord in enumerate(coords):
         obj_type = simbad_data.iloc[i]["OTYPE"]
         ax.add_patch(

@@ -40,3 +40,13 @@ def pytest_configure(config):
         "benchmark: real-data release benchmark; skipped unless "
         "PROSE_BENCH_BASELINE and PROSE_BENCH_CANDIDATE are set",
     )
+    config.addinivalue_line(
+        "markers",
+        "simulation: end-to-end photometry on seeded simulated nights (fast, CI)",
+    )
+    config.addinivalue_line(
+        "markers",
+        "realdata: end-to-end photometry on real nights checked against "
+        "muscat.db; skipped unless PROSE_REALDATA=1",
+    )
+    config.addinivalue_line("markers", "slow: takes minutes to hours")

@@ -136,9 +136,17 @@ def test_very_tight_neighbour_reduces_gap_to_single_aperture():
     assert rin - radii.max() >= rp.APER_STEP_PIX
 
 
-def test_impossible_ring_raises():
+def test_broad_psf_keeps_minimum_width_when_gap_is_reduced():
+    radii, rin, rout = rp._auto_geometry_pix(_extent(20.0, 24.0), np.array([38.0]))
+
+    np.testing.assert_array_equal(radii, [20.0])
+    assert (rin, rout) == (26.0, 36.0)
+
+
+@pytest.mark.parametrize("r90, sep", [(20.0, 25.0), (5.0, 16.0)])
+def test_impossible_ring_raises(r90, sep):
     with pytest.raises(ValueError, match="uncontaminated sky annulus"):
-        rp._auto_geometry_pix(_extent(20.0, 25.0), np.array([25.0]))
+        rp._auto_geometry_pix(_extent(r90, 25.0), np.array([sep]))
 
 
 # ------------------------------------------------- gaia_aperture_radii
@@ -260,7 +268,65 @@ def test_focused_star_keeps_default_cutout(monkeypatch):
 
     out, size = rp.adapt_cutout_size(ref, None)
 
-    assert (out, size, calls) == (ref, rp.CUTOUT_SIZE, [])
+    # One check in a larger cutout agrees, so the original fit is kept as is.
+    assert (out, size) == (ref, rp.CUTOUT_SIZE)
+    assert calls == [rp.CUTOUT_PROBE_SIZE]
+
+
+def _collapsing_refit(true_fwhm, calls):
+    """Fake refit of a defocused ring (#148): a stamp narrower than twice the
+    ring fits a narrow core, 4.4 px, as KELT-9 z did at 35 px."""
+
+    def refit(ref, size, centroid_method):
+        calls.append(size)
+        return SimpleNamespace(fwhm=4.4 if size < 2 * true_fwhm else true_fwhm)
+
+    return refit
+
+
+def test_ring_wider_than_the_first_cutout_is_measured_again_larger(monkeypatch):
+    # The 35 px fit asks for 35 px, which used to end the search at once.
+    calls = []
+    monkeypatch.setattr(rp, "_refit_reference_psf", _collapsing_refit(35.0, calls))
+
+    ref, size = rp.adapt_cutout_size(SimpleNamespace(fwhm=4.4), None)
+
+    assert ref.fwhm == 35.0
+    assert size == pe.required_cutout_size(35.0)
+    assert calls[0] == rp.CUTOUT_PROBE_SIZE
+
+
+def test_small_and_large_starting_cutouts_give_the_same_width(monkeypatch):
+    monkeypatch.setattr(rp, "_refit_reference_psf", _collapsing_refit(35.0, []))
+
+    small = rp.adapt_cutout_size(SimpleNamespace(fwhm=4.4), None)  # fit at 35 px
+    large = rp.adapt_cutout_size(SimpleNamespace(fwhm=35.0), None)  # fit at 165 px
+
+    assert small[0].fwhm == large[0].fwhm
+    assert small[1] == large[1]
+
+
+def test_real_ring_fit_can_keep_the_larger_probe():
+    from prose import Image
+    from prose.core.source import PointSource, Sources
+
+    y, x = np.indices((241, 241))
+    radius = np.hypot(x - 120, y - 120)
+    ring = ((radius >= 32) & (radius <= 40)).astype(float)
+    ring = gaussian_filter(ring, 4.0 / 2.3548)
+    core = 0.04 * np.exp(-(radius**2) / 8)
+    image = Image(100 + 2000 * (ring + core))
+    image.sources = Sources([PointSource(coords=(120, 120))])
+    small = rp._refit_reference_psf(image, rp.CUTOUT_SIZE, None)
+    probe = rp._refit_reference_psf(image, rp.CUTOUT_PROBE_SIZE, None)
+    assert pe.required_cutout_size(small.fwhm) == rp.CUTOUT_SIZE
+    assert rp.CUTOUT_SIZE < pe.required_cutout_size(probe.fwhm) < rp.CUTOUT_PROBE_SIZE
+
+    ref, size = rp.adapt_cutout_size(small, None)
+
+    assert size == rp.CUTOUT_PROBE_SIZE
+    assert ref.epsf.data.shape == (size, size)
+    assert ref.fwhm == pytest.approx(probe.fwhm)
 
 
 @pytest.mark.parametrize("fwhm, warns", [(4.0, False), (20.0, True)])
@@ -330,6 +396,22 @@ def test_single_aperture_grid_does_not_warn():
 )
 def test_missing_aperture_grid_does_not_warn(diff):
     assert rp._warn_if_edge_aperture("rp", diff) is False
+
+
+def test_resizing_cutouts_replaces_legacy_attribute_without_copying_old_stamps():
+    from prose import Image, blocks
+
+    class OldStamp:
+        def __deepcopy__(self, memo):
+            raise AssertionError("old cutouts were copied into a new stamp")
+
+    ref = Image(np.ones((64, 64)))
+    ref.sources = np.array([[24.0, 32.0], [40.0, 32.0]])
+    ref.set("cutouts", [OldStamp()])
+    ref.cutouts = []  # Earlier versions wrote an attribute over the computed map.
+    blocks.Cutouts(shape=13).run(ref)
+    assert ref.cutouts is ref.computed["cutouts"]
+    assert [stamp.data.shape for stamp in ref.cutouts] == [(13, 13), (13, 13)]
 
 
 @pytest.mark.parametrize(

@@ -44,6 +44,7 @@ def test_fixed_photometry_matches_previous_release(tmp_path, dataset):
             tmp_path / label,
             2,
             rb.telescope_files(_ROOT / "data"),
+            rb.gaia_cone_files(rb.GAIA_CONES_DIR),
         )
         for label, python in interpreters.items()
     }

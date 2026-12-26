@@ -34,7 +34,7 @@ def moments(data):
             "theta": 0.0,
             "beta": 3.0,
         }
-    
+
     if np.any(np.isnan(data)):
         data = np.nan_to_num(data, nan=0.0)
 
@@ -71,7 +71,7 @@ def moments(data):
         width_x = 1.0
     else:
         width_x = np.sqrt(abs((np.arange(col.size) - y) ** 2 * col).sum() / col_sum)
-        
+
     row = data[int(x), :]
     row_sum = row.sum()
     if row_sum == 0:
@@ -91,6 +91,20 @@ def moments(data):
         "theta": 0.0,
         "beta": 3.0,
     }
+
+
+def moffat_fwhm(alpha, beta):
+    """FWHM of a Moffat profile ``(1 + (r / alpha) ** 2) ** -beta``.
+
+    The profile falls to half its peak at ``r = alpha * sqrt(2 ** (1 / beta) - 1)``.
+    """
+    return 2 * alpha * np.sqrt(np.power(2.0, 1.0 / beta) - 1)
+
+
+def _background_bounds(data):
+    """Fit bounds of the PSF background; negative only for a negative sky."""
+    lower = np.min(data) if np.median(data) < 0 else 0
+    return lower, np.mean(data)
 
 
 class MedianEPSF(Block):
@@ -189,11 +203,17 @@ class _PSFModelBase(Block):
         params = self.optimize(image.epsf.data)
         image.epsf.params = params
         image.epsf.model = self.model
-        image.epsf.fwhm = gaussian_sigma_to_fwhm * np.mean(
-            [params["sigma_x"], params["sigma_y"]]
-        )
+        image.epsf.fwhm = self.fwhm(params)
         image.fwhm = image.epsf.fwhm
         self._last_init = params
+
+    def fwhm(self, params: dict) -> float:
+        """FWHM of the fitted profile, averaged over its two axes.
+
+        ``sigma_x`` and ``sigma_y`` are Gaussian standard deviations here;
+        Moffat models override this because there they are the core width.
+        """
+        return gaussian_sigma_to_fwhm * np.mean([params["sigma_x"], params["sigma_y"]])
 
     @property
     def model(self):
@@ -202,6 +222,14 @@ class _PSFModelBase(Block):
     @property
     def citations(self) -> list:
         return super().citations + ["astropy", "scipy"]
+
+
+class _MoffatFWHM:
+    """FWHM for models whose ``sigma_x``/``sigma_y`` are the Moffat core width."""
+
+    def fwhm(self, params: dict) -> float:
+        alpha = np.mean(np.abs([params["sigma_x"], params["sigma_y"]]))
+        return float(moffat_fwhm(alpha, params["beta"]))
 
 
 class _JAXPSFModel(_PSFModelBase):
@@ -269,7 +297,7 @@ class JAXGaussian2D(_JAXPSFModel):
         return model
 
 
-class JAXMoffat2D(_JAXPSFModel):
+class JAXMoffat2D(_MoffatFWHM, _JAXPSFModel):
     def __init__(self, reference_image: Image = None, name=None, verbose=False):
         """Model :code:`Image.epsf` as a 2D Moffat profile (powered by `JAX`_)
 
@@ -370,7 +398,7 @@ class Gaussian2D(_PSFModelBase):
             (0.5, w),
             (0.5, w),
             (-np.pi, np.pi),
-            (0, np.mean(data)),
+            _background_bounds(data),
         ]
 
         opt = minimize(nll, p0, bounds=bounds).x
@@ -404,15 +432,9 @@ class Gaussian2D(_PSFModelBase):
         def model(height, xo, yo, sx, sy, theta, m):
             dx = x - xo
             dy = y - yo
-            a = (np.cos(theta) ** 2) / (2 * sx**2) + (np.sin(theta) ** 2) / (
-                2 * sy**2
-            )
-            b = -(np.sin(2 * theta)) / (4 * sx**2) + (np.sin(2 * theta)) / (
-                4 * sy**2
-            )
-            c = (np.sin(theta) ** 2) / (2 * sx**2) + (np.cos(theta) ** 2) / (
-                2 * sy**2
-            )
+            a = (np.cos(theta) ** 2) / (2 * sx**2) + (np.sin(theta) ** 2) / (2 * sy**2)
+            b = -(np.sin(2 * theta)) / (4 * sx**2) + (np.sin(2 * theta)) / (4 * sy**2)
+            c = (np.sin(theta) ** 2) / (2 * sx**2) + (np.cos(theta) ** 2) / (2 * sy**2)
             psf = height * np.exp(-(a * dx**2 + 2 * b * dx * dy + c * dy**2))
             return psf + m
 
@@ -435,7 +457,7 @@ class Gaussian2D(_PSFModelBase):
         return _model
 
 
-class Moffat2D(_PSFModelBase):
+class Moffat2D(_MoffatFWHM, _PSFModelBase):
     def __init__(self, reference_image: Image = None, name=None, verbose=False):
         """Model :code:`Image.epsf` as a 2D Moffat profile
 
@@ -497,7 +519,7 @@ class Moffat2D(_PSFModelBase):
             (0.5, w),
             (0.5, w),
             (-np.pi, np.pi),
-            (0, np.mean(data)),
+            _background_bounds(data),
             (1, 8),
         ]
 

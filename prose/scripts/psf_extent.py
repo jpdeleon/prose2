@@ -33,8 +33,8 @@ SKY_BORDER_FRACTION = 0.8
 MIN_SKY_WIDTH_PIX = 2.0
 # Border brighter than this fraction of the peak means the star fills the stamp.
 TRUNCATION_LEVEL = 0.05
-# The star ends where its azimuthal-median profile first drops to this fraction
-# of the profile peak; light is integrated only out to there.
+# A drop below this fraction of peak surface brightness identifies the outskirts.
+# A later rise above it marks a separate source outside the stellar profile.
 PROFILE_EDGE_LEVEL = 0.002
 
 
@@ -111,7 +111,7 @@ def enclosed_energy_radii(stamp: np.ndarray | None, fwhm: float) -> PsfExtent:
     measured = _background_subtracted(stamp, r_light, r_sky)
     if measured is None:
         return fallback
-    growth = _median_growth_curve(*measured)
+    growth = _growth_curve(*measured)
     if growth is None:
         return fallback
     radii, cum = growth
@@ -121,34 +121,66 @@ def enclosed_energy_radii(stamp: np.ndarray | None, fwhm: float) -> PsfExtent:
     return PsfExtent(max(r90, 1.0), max(r99, r90, 1.0), "epsf")
 
 
-def _median_growth_curve(
+def _growth_curve(
     r: np.ndarray, values: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray] | None:
-    """Enclosed light vs outer radius from the azimuthal-median profile.
+    """Enclosed light vs outer radius from the azimuthal-mean profile.
 
-    Uses 1 px rings; each ring's light is its pixel count times its median, so
-    neighbours that survive the ePSF stack barely count. Integration stops
-    where the profile first falls to ``PROFILE_EDGE_LEVEL`` of its peak.
-    Returns ``(outer_radii, cumulative_light)`` or ``None`` when the star has
-    no positive light or never reaches that level (truncated).
+    Sum sky-subtracted pixels, preserving the major-axis wings. Use the
+    radial median to locate the outskirts and the mean to detect a resolved
+    neighbour rising beyond a valley. Return None for an unmeasurable tail.
     """
+    if not r.size:
+        return None
     ring = np.floor(r).astype(int)
-    n_rings = int(ring.max()) + 1
-    counts = np.bincount(ring, minlength=n_rings)
-    profile = np.array(
-        [np.median(values[ring == k]) if counts[k] else 0.0 for k in range(n_rings)]
+    counts = np.bincount(ring)
+    flux = np.bincount(ring, weights=values)
+    # Mean, not median: a ring's summed flux must include the major-axis wings
+    # of elongated stars. The cost is that residual neighbours inside the
+    # stellar profile count in full; the ePSF stack already suppresses them,
+    # and sources beyond the profile edge are cut off below.
+    profile = np.divide(flux, counts, out=np.zeros_like(flux), where=counts > 0)
+    # Locate the target peak with the ring medians. A bright resolved
+    # neighbour can dominate the mean of a distant ring. Keep using the
+    # summed flux for the energy so elongated target wings still count.
+    median_profile = np.array(
+        [np.median(values[ring == k]) if counts[k] else 0.0 for k in range(len(counts))]
     )
-    k_peak = int(np.argmax(profile))
+    occupied = np.flatnonzero(counts)
+    k_peak = int(occupied[np.argmax(median_profile[occupied])])
     if not profile[k_peak] > 0:
         return None
-    below = np.nonzero(profile[k_peak:] <= PROFILE_EDGE_LEVEL * profile[k_peak])[0]
-    if below.size == 0:
+    threshold = PROFILE_EDGE_LEVEL * profile[k_peak]
+    at_edge = (median_profile <= threshold) | (profile <= threshold)
+    outskirts = occupied[(occupied >= k_peak) & at_edge[occupied]]
+    if not outskirts.size:
         return None
-    k_edge = k_peak + int(below[0])
-    cum = np.cumsum(counts[: k_edge + 1] * profile[: k_edge + 1])
+    edge = outskirts[0]
+    stop = len(flux)
+    # A bright companion can start lifting the mean before the median
+    # reaches the outskirts. Keep the lowest occupied ring since the peak.
+    inner = occupied[(occupied >= k_peak) & (occupied <= edge)]
+    valley = inner[np.argmin(profile[inner])]
+    for k in occupied[occupied > edge]:
+        if profile[k] <= profile[valley]:
+            valley = k
+        # Overlapping wings can put the valley above the sky threshold.
+        # Require a doubling there to distinguish a second peak from small
+        # fluctuations in the declining target profile.
+        elif profile[k] > max(threshold, 2 * profile[valley]):
+            stop = valley + 1
+            break
+    if stop == len(flux) and profile[valley] > threshold:
+        # A dark ring median alone is insufficient for a long, narrow PSF.
+        # Accept a faint residual tail only within the 1% r99 flux budget,
+        # and include that tail in the sum. Otherwise report the fallback.
+        tail_flux = np.maximum(flux[edge + 1 :], 0).sum()
+        if tail_flux > 0.01 * flux.sum():
+            return None
+    cum = np.cumsum(flux[:stop])
     if not np.isfinite(cum[-1]) or cum[-1] <= 0:
         return None
-    return np.arange(1, k_edge + 2, dtype=float), cum
+    return np.arange(1, stop + 1, dtype=float), cum
 
 
 def required_cutout_size(fwhm: float) -> int:

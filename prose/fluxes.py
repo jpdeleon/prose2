@@ -112,11 +112,59 @@ def _interpolate_gaps(x, values, mask, method):
     return filled
 
 
+# Before estimating Broeg weights, each star's flux relative to the per-frame
+# median of all stars is capped at this many robust (MAD) sigmas.
+OUTLIER_CAP_SIGMA = 4.0
+# The per-frame median needs this many stars to be robust to one hit star.
+MIN_STARS_FOR_CAP = 3
+
+
+def _cap_ensemble_outliers(dfluxes):
+    """Normalized fluxes with each star's outliers capped, for weight estimation.
+
+    Every star is divided by the per-frame median of all stars, a reference a
+    minority of outlier-hit stars cannot move. Each ratio is capped at
+    ``OUTLIER_CAP_SIGMA`` robust sigmas around its median, then multiplied back.
+
+    The Broeg iteration builds its artificial light curve as a weighted mean,
+    so uncapped outliers of any weighted star leak into every other star's
+    light curve. With a robust scale (MAD) that shared noise makes all stars
+    look alike, and faint stars hit by frequent cosmic rays keep as much weight
+    as bright ones. With a plain std a single hit demotes a good star. Capping
+    bounds each outlier but keeps it, so a star hit in many frames still gets
+    a larger scatter. Only the weights see capped values; the differential
+    light curves use the measured fluxes.
+    """
+    if dfluxes.shape[-2] < MIN_STARS_FOR_CAP:
+        return dfluxes
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN frames
+        ensemble = np.nanmedian(dfluxes, axis=-2, keepdims=True)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ratio = dfluxes / ensemble
+        valid_ratio = np.isfinite(ensemble) & np.isfinite(ratio)
+        ratio[~valid_ratio] = np.nan
+        center, scatter = _robust_center_scatter(ratio)
+        capped = np.clip(
+            ratio,
+            center - OUTLIER_CAP_SIGMA * scatter,
+            center + OUTLIER_CAP_SIGMA * scatter,
+        )
+    # Keep the measured value wherever the cap is undefined.
+    return np.multiply(capped, ensemble, out=dfluxes.copy(), where=np.isfinite(capped))
+
+
 def weights(
     fluxes: np.ndarray, tolerance: float = 1e-3, max_iteration: int = 200, bins: int = 5
 ):
     """Returns the weights computed using Broeg 2005:
     https://ui.adsabs.harvard.edu/abs/2005AN....326..134B/abstract
+
+    The weights are estimated on a copy of the fluxes in which each star's
+    outliers against the per-frame median of all stars are capped at
+    ``OUTLIER_CAP_SIGMA`` robust sigma (skipped below ``MIN_STARS_FOR_CAP``
+    stars); see ``_cap_ensemble_outliers``. Stars that are constant or masked in
+    the uncapped fluxes get zero weight.
 
     Parameters
     ----------
@@ -135,23 +183,20 @@ def weights(
         Broeg weights
     """
 
-    # normalize
-    dfluxes = fluxes / np.expand_dims(np.nanmean(fluxes, -1), -1)
-
-    from astropy.stats import median_absolute_deviation
+    # normalize, then cap outliers for the weight estimate only
+    normalized = fluxes / np.expand_dims(np.nanmean(fluxes, -1), -1)
+    dfluxes = _cap_ensemble_outliers(normalized)
 
     def weight_function(fluxes):
-        # Use median absolute deviation for robust weight calculation against outliers
-        mad = median_absolute_deviation(fluxes, axis=-1)
-        # fallback to standard deviation if MAD is 0 (e.g. constant/noiseless flux)
-        std = np.nanstd(fluxes, axis=-1)
-        # if both std and mad are 0, it is a constant/masked star, weight should be 0 (via inf)
-        # otherwise if only mad is 0, fallback to std
-        mad = np.where((mad == 0.0) & (std != 0.0), std, mad)
-        # mad == 0 (constant/masked star) yields inf here, which is converted to a
-        # zero weight downstream; errstate only silences the divide-by-zero warning.
+        # The larger of a robust (MAD) sigma and the std of the capped fluxes:
+        # the MAD penalizes smooth variability (~1.05 x a sinusoid's amplitude,
+        # against ~0.71 x for the std), the std penalizes frequent outliers.
+        _, robust = _robust_center_scatter(fluxes)
+        scale = np.fmax(robust[..., 0], np.nanstd(fluxes, axis=-1))
+        # A zero scale (constant/masked star) yields inf here, which is converted
+        # to a zero weight below; errstate only silences the divide-by-zero warning.
         with np.errstate(divide="ignore", invalid="ignore"):
-            return 1 / mad
+            return 1 / scale
 
     i = 0
     evolution = 1e25
@@ -165,7 +210,9 @@ def weights(
     while evolution > tolerance and i < max_iteration:
         if i == 0:
             weights = weight_function(dfluxes)
-            mask = np.where(~np.isfinite(weights))
+            # Stars without scatter in the measured fluxes (constant or
+            # masked) keep a zero weight; capping must not revive them.
+            mask = np.where(~np.isfinite(weight_function(normalized)))
         else:
             # This metric is preferred from std to optimize over white noise and not red noise
             weights = weight_function(lcs)
@@ -268,6 +315,27 @@ def diff(fluxes: np.ndarray, weights: np.ndarray = None, errors: np.ndarray = No
     return diff_fluxes, diff_errors
 
 
+# A comparison at or below zero flux in more than this fraction of frames
+# (off the detector, masked, or lost in the sky) cannot normalise the target:
+# one such star made a whole light curve unusable (#146).
+MAX_NONPOSITIVE_FRACTION = 0.10
+
+
+def usable_comparisons(fluxes):
+    """Stars of a ``(star, time)`` matrix that can serve as comparisons.
+
+    A star must be finite on every frame, positive on average, and at or
+    below zero on at most :data:`MAX_NONPOSITIVE_FRACTION` of the frames.
+    Stars masked by ``Fluxes.mask_stars`` (set to -1) fail the last two.
+    """
+    fluxes = np.asarray(fluxes, dtype=float)
+    finite = np.all(np.isfinite(fluxes), axis=-1)
+    with np.errstate(invalid="ignore"):
+        nonpositive = np.mean(fluxes <= 0, axis=-1)
+        positive_mean = np.mean(fluxes, axis=-1) > 0
+    return finite & positive_mean & (nonpositive <= MAX_NONPOSITIVE_FRACTION)
+
+
 def auto_diff_1d(fluxes, i=None, errors=None):
     """
     Automatic differential photometry on a single light curve.
@@ -295,7 +363,7 @@ def auto_diff_1d(fluxes, i=None, errors=None):
     # to retain minimal set of comparison stars
     if i is not None:
         # Rank comparisons only; the target must not consume a search slot.
-        eligible = np.all(np.isfinite(fluxes), axis=-1) & (np.mean(fluxes, axis=-1) > 0)
+        eligible = usable_comparisons(fluxes)
         eligible[i] = False
         if not np.any(eligible):
             raise ValueError("no valid comparison stars")
@@ -390,6 +458,158 @@ def _robust_center_scatter(values, axis=-1):
     return center, scatter
 
 
+def _inlier_frames(fluxes: np.ndarray, sigma: float) -> np.ndarray:
+    """Frames where every aperture with data is finite and within ``sigma``
+    robust standard deviations of its median, on either side.
+
+    Apertures with no finite value at all are left out of the frame cut.
+    """
+    has_data = np.any(np.isfinite(fluxes), axis=-1)
+    center, scatter = _robust_center_scatter(fluxes)
+    with np.errstate(invalid="ignore"):
+        within = np.abs(fluxes - center) <= sigma * scatter
+    return np.all(within[has_data], axis=0)
+
+
+# Aperture drift check (#153). An aperture's slow drift relative to the largest
+# one is measured in bins of this length, or of DRIFT_MIN_FRAMES exposures when
+# they take longer, and needs at least DRIFT_MIN_BINS bins.
+DRIFT_BIN_DAYS = 10 / 60 / 24
+DRIFT_MIN_FRAMES = 5
+DRIFT_MIN_BINS = 4
+# Reconsider the aperture when its drift exceeds this fraction of its
+# point-to-point scatter. Smaller drifts are common and harmless.
+DRIFT_TRIGGER = 0.5
+# Weight of the drift against the scatter when reconsidering: unlike the
+# scatter, the drift does not average down over a transit.
+DRIFT_WEIGHT = 2.0
+# Never accept more than this factor of extra scatter to reduce a drift.
+DRIFT_MAX_SCATTER = 1.25
+# Use the smallest aperture whose cost is within this fraction of the lowest:
+# the cost is nearly flat once the light is enclosed, and larger apertures only
+# add sky noise.
+DRIFT_COST_TOLERANCE = 0.05
+# A sky-level error changes the flux in an aperture of radius r by an amount
+# proportional to its area, so the drift of r relative to the largest aperture R
+# scales with R^2 - r^2. Light lost outside a small aperture falls off much
+# faster with radius. A drift is attributed to light loss only when the drifts of
+# the intermediate apertures are, at the median, below this fraction of the
+# area scaling (light loss measured 0.29 to 0.65, sky-like drifts 0.87 to 1.07).
+DRIFT_AREA_MAX = 0.75
+
+
+def _drift_bins(time: np.ndarray) -> list[np.ndarray]:
+    """Frame indices of each time bin used to measure drifts."""
+    cadence = np.median(np.diff(time)) if len(time) > 1 else 0.0
+    width = max(DRIFT_BIN_DAYS, DRIFT_MIN_FRAMES * cadence)
+    index = ((time - time.min()) / width).astype(int)
+    bins = [np.flatnonzero(index == i) for i in np.unique(index)]
+    return [b for b in bins if len(b) >= DRIFT_MIN_FRAMES - 1]
+
+
+def _relative_drifts(fluxes: np.ndarray, bins: list[np.ndarray]) -> np.ndarray:
+    """RMS drift of each aperture relative to the last (largest) one.
+
+    A transit, stellar variability and flares are the same in every aperture
+    and cancel in the ratio. The white noise expected in the binned medians is
+    subtracted.
+    """
+    ratio = fluxes / fluxes[-1]
+    binned = np.array([np.median(ratio[:, b], axis=1) for b in bins]).T
+    white = np.median(np.abs(np.diff(ratio, axis=1)), axis=1)
+    white = MAD_TO_SIGMA * white / np.sqrt(2)
+    # variance of a median of n Gaussian values: (pi / 2) sigma^2 / n
+    expected = np.pi / 2 * white**2 * np.mean([1 / len(b) for b in bins])
+    return np.sqrt(np.clip(binned.var(axis=1, ddof=1) - expected, 0, None))
+
+
+def _drift_scales_with_area(drift: np.ndarray, radii: np.ndarray, index: int) -> bool:
+    """Whether the drifts look like a sky-level error rather than light loss.
+
+    True also when no aperture lies between ``index`` and the largest one, as
+    the two cannot then be told apart.
+    """
+    between = np.arange(index + 1, len(radii) - 1)
+    if len(between) == 0:
+        return True
+    largest = radii[-1] ** 2
+    area = (
+        drift[index] * (largest - radii[between] ** 2) / (largest - radii[index] ** 2)
+    )
+    return bool(np.median(drift[between] / area) > DRIFT_AREA_MAX)
+
+
+def drift_stable_aperture(
+    diff_fluxes, time, index: int, radii, sigma: float = 4
+) -> int:
+    """Aperture to use instead of ``index`` when its flux drifts with focus.
+
+    The lowest point-to-point scatter says nothing about steps and slow drifts.
+    When the focus changes, a small aperture can lose light the larger ones
+    keep, which leaves a false step in an otherwise quiet light curve (#153).
+    If the drift of aperture ``index`` relative to the largest one exceeds
+    ``DRIFT_TRIGGER`` times its scatter, and the drift falls off with radius
+    faster than a sky-level error would (``DRIFT_AREA_MAX``), the cost of each
+    aperture is
+    ``sqrt(scatter^2 + (DRIFT_WEIGHT * drift)^2)`` and the smallest aperture
+    within ``DRIFT_COST_TOLERANCE`` of the lowest cost is returned instead,
+    among those with at most ``DRIFT_MAX_SCATTER`` times the scatter of
+    ``index``.
+
+    Parameters
+    ----------
+    diff_fluxes : np.array
+        differential fluxes of the target, shape (apertures, frames), with the
+        apertures in increasing order
+    time : np.array
+        frame times in days
+    index : int
+        index of the aperture chosen on scatter
+    radii : array-like
+        radius of each aperture, in increasing order
+    sigma : float, optional
+        robust standard deviations beyond which a frame is ignored
+
+    Returns
+    -------
+    int
+        ``index`` when it does not drift, when the drift scales with aperture
+        area, or when the series is too short to tell
+
+    Raises
+    ------
+    ValueError
+        if ``radii`` does not give one radius per aperture
+    """
+    fluxes = np.asarray(diff_fluxes, dtype=float)
+    radii = np.asarray(radii, dtype=float)
+    if radii.shape != fluxes.shape[:1]:
+        raise ValueError(
+            f"radii has shape {radii.shape}, expected one radius per aperture "
+            f"({fluxes.shape[0]})"
+        )
+    if time is None or len(fluxes) < 2 or not np.all(np.any(np.isfinite(fluxes), 1)):
+        return index
+    time = np.asarray(time, dtype=float)
+    keep = _inlier_frames(fluxes, sigma) & np.isfinite(time) & np.all(fluxes > 0, 0)
+    if not np.any(keep):
+        return index
+    fluxes = fluxes[:, keep]
+    fluxes = fluxes / np.median(fluxes, axis=1, keepdims=True)
+    bins = _drift_bins(time[keep])
+    if len(bins) < DRIFT_MIN_BINS:
+        return index
+    scatter = utils.std_diff_metric(fluxes) / np.sqrt(2)
+    drift = _relative_drifts(fluxes, bins)
+    if drift[index] <= DRIFT_TRIGGER * scatter[index]:
+        return index
+    if _drift_scales_with_area(drift, radii, index):
+        return index
+    cost = np.hypot(scatter, DRIFT_WEIGHT * drift)
+    cost[scatter > DRIFT_MAX_SCATTER * scatter[index]] = np.inf
+    return int(np.flatnonzero(cost <= (1 + DRIFT_COST_TOLERANCE) * cost.min())[0])
+
+
 def optimal_flux(diff_fluxes, method="stddiff", sigma=4):
     """
     Compute the optimal flux for a given array of differential fluxes.
@@ -415,16 +635,8 @@ def optimal_flux(diff_fluxes, method="stddiff", sigma=4):
         criterion (instead of silently returning index 0)
     """
     fluxes = np.asarray(diff_fluxes, dtype=float)
-    # Frames are kept when every aperture with data is finite and within
-    # sigma robust standard deviations of its median, on either side.
-    # Apertures with no finite value at all are left out of the frame cut
-    # (their criterion is NaN and they cannot be selected).
-    has_data = np.any(np.isfinite(fluxes), axis=-1)
-    center, scatter = _robust_center_scatter(fluxes)
-    with np.errstate(invalid="ignore"):
-        within = np.abs(fluxes - center) <= sigma * scatter
-    keep = np.all(within[has_data], axis=0)
-    fluxes = fluxes[..., keep]
+    # An aperture with no finite value has a NaN criterion and cannot be chosen.
+    fluxes = fluxes[..., _inlier_frames(fluxes, sigma)]
     if method == "binned":
         white_noise = utils.binned_nanstd(fluxes)
         criterion = white_noise(fluxes)
@@ -786,9 +998,9 @@ class Fluxes:
             _description_
         """
         if isinstance(size, float):
-            assert (
-                self.time is not None
-            ), "using a float bin size requires time to be set"
+            assert self.time is not None, (
+                "using a float bin size requires time to be set"
+            )
 
         time = self.time if self.time is not None else np.arange(self.fluxes.shape[-1])
         idxs = utils.index_binning(time, size)
@@ -813,6 +1025,7 @@ class Fluxes:
         _new.data = {
             key: np.array([np.mean(value[i], axis=0) for i in idxs])
             for key, value in self.data.items()
+            if key != "frame"  # a bin can contain several science exposures
         }
         if self.apertures is not None and self.apertures.ndim > 1:
             _new.apertures = np.array(

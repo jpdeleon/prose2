@@ -443,6 +443,20 @@ class _FakeDiff:
         return self._df.copy()
 
 
+def test_photometry_df_identifies_frames_after_rejection_and_masking():
+    # The sequence discarded exposure 1, then cleaning removed exposure 2.
+    fluxes = rp.Fluxes(
+        np.ones(3),
+        time=np.arange(3),
+        errors=np.ones(3),
+        data={"frame": np.array(["frame-0.fits", "frame-2.fits", "frame-3.fits"])},
+    )
+    diff = fluxes.mask(np.array([True, False, True]))
+    df = rp.photometry_df(diff, diff.time)
+    assert df["Frame"].tolist() == ["frame-0.fits", "frame-3.fits"]
+    assert "frame" not in fluxes.bin(2).data
+
+
 def test_photometry_df_renames_columns_and_adds_bjd():
     n = 4
     base = pd.DataFrame(
@@ -458,7 +472,10 @@ def test_photometry_df_renames_columns_and_adds_bjd():
         }
     )
     bjd = base["time"].to_numpy() + 0.0005
-    out = rp.photometry_df(_FakeDiff(base, error=np.full(n, 0.001)), bjd)
+    diff = _FakeDiff(base, error=np.full(n, 0.001))
+    assert "GJD_UTC" not in rp.photometry_df(diff, bjd)
+    out = rp.photometry_df(diff, bjd, include_gjd_utc=True)
+    np.testing.assert_array_equal(out["GJD_UTC"], base["time"])
 
     for col in (
         "GJD_UTC",
@@ -538,6 +555,43 @@ def test_aper_radii_pix_fwhm_unit_scales_by_reference_fwhm():
     radii, rin, rout = rp.aper_radii_pix(r)
     np.testing.assert_allclose(radii, [4.0, 8.0])
     assert (rin, rout) == (12.0, 20.0)
+
+
+@pytest.mark.parametrize("n_lost, warns", [(0, False), (5, False), (30, True)])
+def test_frame_losses_are_recorded_and_large_ones_warned(caplog, n_lost, warns):
+    phot = rp.SimpleNamespace(
+        discards={"AlignReferenceSources": [str(i) for i in range(n_lost)]}
+    )
+    outcome = {}
+    with caplog.at_level("WARNING"):
+        rp._record_frame_losses("rp", phot, 100, outcome)
+    assert outcome == dict(frames_total=100, frames_discarded=n_lost)
+    assert ("30 of 100 frames (30%)" in caplog.text) is warns
+    assert ("AlignReferenceSources=30" in caplog.text) is warns
+
+
+@pytest.mark.parametrize(
+    "value, shown",
+    [
+        (9.6, "10"),
+        (19.8, "20"),
+        (40.24, "40"),
+        (50.2, "50"),
+        (100.3, "100"),
+        (40.0, "40"),
+        (38.6, "39"),
+        (0.0, "0"),
+        (0.2, "0"),
+    ],
+)
+def test_format_pix_value_keeps_trailing_zeros(value, shown):
+    assert rp._format_pix_value(value) == shown
+
+
+def test_aperture_geometry_title_with_fractional_radii():
+    radii = np.array([14.24, 27.24, 40.24])
+    title = rp.aperture_geometry_title(radii, 50.2, 103.4)
+    assert title == "apertures: r=(14, 40) dr=13; annuli=(50, 103) pix"
 
 
 def test_aperture_geometry_title_formats_pixel_grid():
@@ -1892,7 +1946,8 @@ def test_run_band_relaxes_edge_exclusion_when_empty_comparisons(tmp_path, monkey
     assert result["avoid_cids"] is None or 0 not in result["avoid_cids"]
 
 
-def test_run_band_remaps_target_index_from_reference_band(tmp_path, monkeypatch):
+@pytest.mark.parametrize("scale", [False, True])
+def test_run_band_remaps_target_index_from_reference_band(tmp_path, monkeypatch, scale):
     from prose import Fluxes
     from prose.core.source import Sources
     from astropy.coordinates import SkyCoord
@@ -1913,10 +1968,10 @@ def test_run_band_remaps_target_index_from_reference_band(tmp_path, monkeypatch)
         "ref": FakeImage(),
         "target_index": 0,
         "identification_method": "wcs_match",
-        "aper_radii": np.array([3.0]),
+        "aper_radii": np.array([3.0, 5.0]),
         "rin": 8.0,
         "rout": 12.0,
-        "scale": False,
+        "scale": scale,
         "edge_cids": [],
         "gaia_df": None,
     }
@@ -1985,6 +2040,10 @@ def test_run_band_remaps_target_index_from_reference_band(tmp_path, monkeypatch)
         comparison_stars=[0],
         aperture_index=0,
         aperture_radius_px=3.0,
+        peak_search_radius=5.0,
+        peak_search_radius_unit="fwhm" if scale else "pix",
+        frames_total=1,
+        frames_discarded=0,
     )
     assert result is not None
     assert captured["sequence_target_index"] == 1
@@ -3633,6 +3692,10 @@ def test_build_display_reference_single_frame_real_construction(monkeypatch):
     from astropy.io.fits import Header
 
     shared = _example_shared_reference()
+    rp.blocks.Cutouts(shape=35).run(shared)
+    shared = rp._refit_reference_psf(shared, 71, None)
+    assert shared.computed["cutouts"] is shared.cutouts
+    assert shared.cutouts[0].data.shape == (71, 71)
     own_header = Header()
     own_header["OBJECT"] = "TOI-1"
     warped = np.full(shared.data.shape, 7.0)
@@ -3667,6 +3730,8 @@ def test_build_display_reference_single_frame_real_construction(monkeypatch):
     # Per-source cutouts were recomputed on the display data.
     assert "cutouts" in disp.computed
     assert len(disp.computed["cutouts"]) == len(shared.sources.coords)
+    assert disp.cutouts[0].data.shape == (21, 21)
+    np.testing.assert_allclose(disp.cutouts[0].data, 7.0)
 
 
 def test_build_display_reference_median_stacks_aligned_frames(monkeypatch):

@@ -85,6 +85,28 @@ def test_missing_celestial_wcs_fails_the_check():
     assert not check_wcs(WCS(naxis=2), detected, gaia, SHAPE).passed
 
 
+def test_header_seeded_refit_recovers_a_sheared_camera_plate():
+    header = _true_wcs()
+    true = header.deepcopy()
+    true.wcs.cd = header.wcs.cd @ np.array([[1.024, 0.006], [0.0, 0.997]])
+    rng = np.random.default_rng(126)
+    # Central stars agree with the approximate header. Most outer stars miss
+    # the 3 px threshold because the pixel scale differs along the two axes.
+    inner = rng.uniform(-70, 70, (8, 2))
+    outer = rng.uniform(280, 470, (16, 2)) * rng.choice([-1, 1], (16, 2))
+    pixels = np.vstack([inner, outer]) + 511
+    gaia = true.pixel_to_world(*pixels.T)
+    verdict = _verify(header, pixels, gaia)
+    assert verdict.header_check.n_matched == len(inner)
+    assert verdict.trusted and verdict.source == "gaia_refit"
+    assert verdict.refit_check.n_matched == len(pixels)
+    np.testing.assert_allclose(verdict.wcs.world_to_pixel(gaia), pixels.T, atol=0.01)
+
+    # The seed stars alone cannot establish a solution for the rest of the chip.
+    pixels[len(inner) :] += [37, -79]
+    assert not _verify(header, pixels, gaia).trusted
+
+
 @pytest.mark.parametrize(
     ("n_matched", "n_detections", "passed"),
     [(8, 15, True), (7, 15, False), (2, 2, True), (1, 1, False), (2, 3, True)],

@@ -13,17 +13,30 @@ Two kinds of dataset:
   suspicious bands are flagged for review (:func:`review_flags`), not failed,
   because releases change selection on purpose.
 
+A dataset may also declare a published ``transit`` (ephemeris, duration and
+depth). Each release's light curve is then fitted at the predicted time
+(:func:`transit_fit`) and flagged when the depth or mid-time is far from the
+published values (:func:`transit_flags`). This is the only check against a
+known answer; everything else compares one release with the other.
+
 Each run gets its own HOME. Its ``~/.prose`` holds the ``*.telescope`` files
 from ``--telescopes`` (default: this checkout's ``data/``), the same files for
 both installs, so differences come from the engine, not from whatever telescope
 files a shared ``~/.prose`` happens to hold. Telescope changes between releases
 are reviewed as a diff of ``data/``.
+
+The same HOME's Gaia cone cache is seeded from ``--gaia_cones`` (default:
+``benchmarks/gaia_cones``), one gzipped cone per target, so runs never query
+Gaia: an outage would otherwise send a run down the no-Gaia path (unverified
+WCS, FWHM-only geometry, no proper motion) and change its light curves.
 """
 
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -36,6 +49,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
+from prose import gaia_cache
 from prose.precision import ptp_scatter
 from prose.utils import index_binning
 
@@ -50,9 +64,48 @@ MIN_FRAME_FRACTION = 0.99
 # Auto review: flag a band whose scatter grows by more than this fraction.
 SCATTER_REVIEW_FRACTION = 0.2
 TARGET_MARKERS = ("Target not found", "defaulting to source")
+# Known transits: flag a depth this far from the published (Rp/Rs)^2, or a
+# mid-time further than this from the ephemeris. The depth is measured in the
+# central half of the transit, where limb darkening makes it deeper than
+# (Rp/Rs)^2 by up to ~20% in blue bands, so the tolerance is wide: it is meant
+# to catch dilution, a wrong target or a broken ensemble, not to fit a planet.
+TRANSIT_DEPTH_FRACTION = 0.3
+TRANSIT_MIDTIME_MIN = 10.0
+TRANSIT_SEARCH_MIN = 30.0
+TRANSIT_SEARCH_STEP_MIN = 0.5
+# Mid-time template: a trapezoid whose ingress and egress each last this
+# fraction of the duration; symmetric, so a different true ingress biases
+# the depth template, not the mid-time.
+TRANSIT_INGRESS_FRACTION = 0.15
+TRANSIT_MIN_OUT_FRAMES = 10
+TRANSIT_MIN_CENTRE_FRAMES = 5
+# Frames inside the fitted ingress or egress needed to pin the mid-time; with
+# fewer, the template slides freely across the gap and the mid-time is
+# reported as unconstrained.
+TRANSIT_MIN_CONTACT_FRAMES = 3
+TRANSIT_FIELDS = ("t0_bjd", "period_days", "duration_hours", "depth", "source")
 RUN_TIMEOUT_S = 3 * 3600
 # ~/.prose files copied into each private HOME so runs never download them.
 HOME_SEED_FILES = ("centroid.h5",)
+# Gaia cones committed for the benchmark targets, gzipped cache files.
+GAIA_CONES_DIR = Path(__file__).resolve().parents[2] / "benchmarks" / "gaia_cones"
+GAIA_CONE_SUFFIX = ".gz"
+
+
+@dataclass(frozen=True)
+class Transit:
+    """A published transit: BJD_TDB mid-time, period, duration and depth."""
+
+    t0_bjd: float
+    period_days: float
+    duration_hours: float
+    depth: float
+    source: str
+
+    def mid_time_near(self, bjd: float) -> float:
+        """The predicted mid-time of the transit closest to ``bjd``."""
+        epoch = round((bjd - self.t0_bjd) / self.period_days)
+        return self.t0_bjd + epoch * self.period_days
 
 
 @dataclass(frozen=True)
@@ -65,6 +118,7 @@ class Dataset:
     bands: tuple[str, ...]
     args: tuple[str, ...] = ()
     calib_cache: Path | None = None
+    transit: Transit | None = None
 
 
 @dataclass(frozen=True)
@@ -85,6 +139,34 @@ class BandResult:
     failures: tuple[str, ...] = ()
     flags: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
+    transit: Transit | None = None
+
+
+def _load_transit(name: str, entry) -> Transit | None:
+    if entry is None:
+        return None
+    if not isinstance(entry, dict):
+        raise ValueError(f"{name}: transit must be a mapping")
+    missing = set(TRANSIT_FIELDS) - entry.keys()
+    if missing:
+        raise ValueError(f"{name}: transit missing {sorted(missing)}")
+    values = {}
+    for key in TRANSIT_FIELDS[:-1]:
+        value = entry[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{name}: transit {key} must be a number")
+        if not math.isfinite(value):
+            raise ValueError(f"{name}: transit {key} must be finite")
+        values[key] = float(value)
+    for key in ("period_days", "duration_hours"):
+        if values[key] <= 0:
+            raise ValueError(f"{name}: transit {key} must be positive")
+    if not 0 < values["depth"] < 1:
+        raise ValueError(f"{name}: transit depth must be between 0 and 1")
+    source = entry["source"]
+    if not isinstance(source, str) or not source.strip():
+        raise ValueError(f"{name}: transit source must name the reference")
+    return Transit(**values, source=source.strip())
 
 
 def load_datasets(path: Path) -> list[Dataset]:
@@ -122,6 +204,7 @@ def load_datasets(path: Path) -> list[Dataset]:
                 bands=tuple(str(b) for b in entry["bands"]),
                 args=tuple(str(a) for a in entry.get("args", ())),
                 calib_cache=Path(calib).expanduser() if calib else None,
+                transit=_load_transit(entry["name"], entry.get("transit")),
             )
         )
     return datasets
@@ -162,7 +245,35 @@ def telescope_files(directory: Path) -> list[Path]:
     return files
 
 
-def _private_home(directory: Path, seed: Path, telescopes: list[Path]) -> Path:
+def gaia_cone_files(directory: Path) -> list[Path]:
+    """The gzipped Gaia cones to seed every private HOME's cache with.
+
+    A missing directory gives none (runs then query Gaia); a file whose name
+    the cache would not recognise is an error rather than a silent miss.
+    """
+    directory = Path(directory)
+    if not directory.is_dir():
+        return []
+    files = sorted(directory.glob(f"*{GAIA_CONE_SUFFIX}"))
+    release = gaia_cache.CACHED_RELEASE.lower()
+    for path in files:
+        match = gaia_cache._NAME.match(path.name.removesuffix(GAIA_CONE_SUFFIX))
+        if match is None:
+            raise ValueError(f"{path.name} is not named like a Gaia cone cache file")
+        if match["release"] != release:
+            raise ValueError(
+                f"{path.name} is a Gaia {match['release'].upper()} cone; the cache "
+                f"reads only {gaia_cache.CACHED_RELEASE} cones"
+            )
+    return files
+
+
+def _private_home(
+    directory: Path,
+    seed: Path,
+    telescopes: list[Path],
+    gaia_cones: list[Path] = (),
+) -> Path:
     home = directory / "home"
     (home / ".prose").mkdir(parents=True, exist_ok=True)
     for name in HOME_SEED_FILES:
@@ -170,6 +281,12 @@ def _private_home(directory: Path, seed: Path, telescopes: list[Path]) -> Path:
             shutil.copy2(seed / name, home / ".prose" / name)
     for path in telescopes:
         shutil.copy2(path, home / ".prose" / path.name)
+    cones = home / ".cache" / "prose_photometry" / gaia_cache.GAIA_CONE_SUBDIR
+    for path in gaia_cones:
+        cones.mkdir(parents=True, exist_ok=True)
+        target = cones / path.name.removesuffix(GAIA_CONE_SUFFIX)
+        with gzip.open(path, "rb") as packed, target.open("wb") as plain:
+            shutil.copyfileobj(packed, plain)
     return home
 
 
@@ -179,6 +296,7 @@ def run_photometry(
     directory: Path,
     workers: int,
     telescopes: list[Path],
+    gaia_cones: list[Path] = (),
 ) -> RunResult:
     """Run one install on one dataset in ``directory`` with a private HOME."""
     directory.mkdir(parents=True, exist_ok=True)
@@ -187,7 +305,7 @@ def run_photometry(
         shutil.copytree(
             dataset.calib_cache, directory / "calibrated", dirs_exist_ok=True
         )
-    home = _private_home(directory, Path.home() / ".prose", telescopes)
+    home = _private_home(directory, Path.home() / ".prose", telescopes, gaia_cones)
     env = {
         key: value
         for key, value in os.environ.items()
@@ -195,6 +313,18 @@ def run_photometry(
     }
     env.update(HOME=str(home), PYTHONNOUSERSITE="1", TMPDIR=str(directory))
     command = build_command(python, dataset, directory, workers)
+    if dataset.kind == "fixed":
+        # Older releases always write UTC and reject the new option.
+        help_text = subprocess.run(
+            [python, "-I", "-m", "prose.scripts.run_photometry", "--help"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=120,
+        ).stdout
+        if "--include_gjd_utc" in help_text:
+            command.append("--include_gjd_utc")
     log_path = directory / "run.log"
     start = time.monotonic()
     with log_path.open("w") as log:
@@ -262,10 +392,88 @@ def band_summary(curve: pd.DataFrame, meta: dict, seconds: float) -> dict:
     }
 
 
+def _linear_fit(design: np.ndarray, flux: np.ndarray) -> tuple[np.ndarray, float]:
+    coefficients, *_ = np.linalg.lstsq(design, flux, rcond=None)
+    residual = flux - design @ coefficients
+    return coefficients, float(residual @ residual)
+
+
+def transit_fit(curve: pd.DataFrame, transit: Transit) -> dict | None:
+    """Depth and mid-time offset of the predicted transit, if the night covers it.
+
+    The mid-time comes from a trapezoid of the published duration, slid by up
+    to ``TRANSIT_SEARCH_MIN`` minutes, with a linear baseline. The depth is the
+    drop of the central half of the transit (ingress and egress excluded)
+    below the linear baseline, divided by the baseline. ``None`` when the
+    light curve lacks frames near the predicted mid-transit, or before or
+    after the fitted transit. ``offset_min`` is ``None`` when no frames fall
+    in the fitted ingress or egress: the mid-time is then unconstrained and
+    the depth is measured at the predicted mid-time.
+    """
+    time_days = curve["BJD_TDB"].to_numpy(dtype=float)
+    flux = curve["Flux"].to_numpy(dtype=float)
+    good = np.isfinite(time_days) & np.isfinite(flux)
+    time_days, flux = time_days[good], flux[good]
+    if len(time_days) == 0:
+        return None
+    predicted = transit.mid_time_near(float(np.median(time_days)))
+    half = transit.duration_hours / 48
+    dt = time_days - predicted
+    if (np.abs(dt) < half / 2).sum() < TRANSIT_MIN_CENTRE_FRAMES:
+        return None
+    steps = np.arange(-TRANSIT_SEARCH_MIN, TRANSIT_SEARCH_MIN + 1e-9,
+                      TRANSIT_SEARCH_STEP_MIN)  # fmt: skip
+    ramp = TRANSIT_INGRESS_FRACTION * 2 * half
+
+    def shape(shift_min: float) -> np.ndarray:
+        return np.clip((half - np.abs(dt - shift_min / 1440)) / ramp, 0, 1)
+
+    def chi2(shift_min: float) -> float:
+        design = np.column_stack([np.ones_like(dt), dt, -shape(shift_min)])
+        return _linear_fit(design, flux)[1]
+
+    shift = float(steps[np.argmin([chi2(s) for s in steps])])
+    fitted = shape(shift)
+    constrained = ((fitted > 0) & (fitted < 1)).sum() >= TRANSIT_MIN_CONTACT_FRAMES
+    if not constrained:
+        shift = 0.0
+    offset = dt - shift / 1440
+    outside = np.abs(offset) > half
+    before, after = (offset < -half).sum(), (offset > half).sum()
+    if min(before, after) < TRANSIT_MIN_OUT_FRAMES:
+        return None
+    inner = (np.abs(offset) < half / 2).astype(float)
+    use = outside | (inner > 0)
+    design = np.column_stack([np.ones(use.sum()), offset[use], -inner[use]])
+    (level, slope, drop), _ = _linear_fit(design, flux[use])
+    baseline = level + slope * offset[inner > 0]
+    return {
+        "depth": float(np.mean(drop / baseline)),
+        "offset_min": shift if constrained else None,
+        "frames_in_transit": int((np.abs(offset) < half).sum()),
+    }
+
+
+def transit_flags(fit: dict | None, transit: Transit) -> list[str]:
+    """Reasons a known transit was not recovered."""
+    if fit is None:
+        return ["transit not covered by the light curve"]
+    flags = []
+    if abs(fit["depth"] - transit.depth) > TRANSIT_DEPTH_FRACTION * transit.depth:
+        flags.append(f"transit depth {fit['depth']:.3%}, published {transit.depth:.3%}")
+    if fit["offset_min"] is None:
+        flags.append("transit mid-time not constrained: no frames in ingress or egress")
+    elif abs(fit["offset_min"]) > TRANSIT_MIDTIME_MIN:
+        flags.append(f"transit mid-time {fit['offset_min']:+.1f} min from ephemeris")
+    return flags
+
+
 def compare_fixed(baseline: pd.DataFrame, candidate: pd.DataFrame) -> list[str]:
     """Failures when a fixed-aperture, fixed-comparison light curve changed."""
     failures = []
     removed = set(baseline.columns) - set(candidate.columns)
+    # The peak-search setting moved to band_outcomes.json in #121.
+    removed.discard("PeakRadius(pix)")
     if removed:
         failures.append(f"columns removed: {sorted(removed)}")
     columns = ["BJD_TDB", "GJD_UTC", "Flux", "Err"]
@@ -295,9 +503,19 @@ def compare_fixed(baseline: pd.DataFrame, candidate: pd.DataFrame) -> list[str]:
     dbjd = np.abs(matched["BJD_TDB_new"] - matched["BJD_TDB_old"]).max() * 86400
     if dbjd > BJD_ATOL_S:
         failures.append(f"BJD_TDB differs by up to {dbjd * 1e3:.1f} ms")
-    dflux = np.abs(matched["Flux_new"] - matched["Flux_old"]).max()
+    delta = matched["Flux_new"] - matched["Flux_old"]
+    dflux = delta.abs().max()
     if dflux > FLUX_ATOL:
-        failures.append(f"flux differs by up to {dflux:.6f}")
+        message = f"flux differs by up to {dflux:.6f}"
+        if "Frame" in candidate:
+            frame = "Frame_new" if "Frame" in baseline else "Frame"
+            changed = delta.abs() > FLUX_ATOL
+            details = ", ".join(
+                f"{name} {value:+.6f}"
+                for name, value in zip(matched.loc[changed, frame], delta[changed])
+            )
+            message += f" ({details})"
+        failures.append(message)
     return failures
 
 
@@ -343,6 +561,14 @@ def evaluate(dataset: Dataset, runs: dict[str, RunResult]) -> list[BandResult]:
         if added:
             notes.append(f"new columns: {sorted(added)}")
         failures, flags = [], []
+        if dataset.transit is not None:
+            for label, curve in curves.items():
+                fit = None if curve is None else transit_fit(curve, dataset.transit)
+                if summaries[label] is not None:
+                    summaries[label]["transit_depth"] = fit and fit["depth"]
+                    summaries[label]["transit_offset_min"] = fit and fit["offset_min"]
+                if label == "candidate" and curve is not None:
+                    flags += transit_flags(fit, dataset.transit)
         target = [f"{label} {p}" for label, ps in problems.items() for p in ps]
         if dataset.kind == "fixed":
             missing = [label for label, curve in curves.items() if curve is None]
@@ -357,9 +583,21 @@ def evaluate(dataset: Dataset, runs: dict[str, RunResult]) -> list[BandResult]:
             )
         results.append(
             BandResult(dataset.name, dataset.kind, band, summaries["baseline"],
-                       summaries["candidate"], tuple(failures), tuple(flags), tuple(notes))
+                       summaries["candidate"], tuple(failures), tuple(flags),
+                       tuple(notes), dataset.transit)
         )  # fmt: skip
     return results
+
+
+def _transit_cell(summary: dict | None, key: str) -> str:
+    if summary is None:
+        return "—"
+    if summary.get("transit_depth") is None:
+        return "not covered"
+    value = summary.get(key)
+    if value is None:
+        return "unconstrained"
+    return f"{value:.3%}" if key == "transit_depth" else f"{value:+.1f}"
 
 
 def _cell(summary: dict | None, key: str) -> str:
@@ -410,6 +648,24 @@ def render_report(
             + " | ".join(pairs)
             + f" | {verdict} |"
         )
+    transits = [r for r in results if r.transit is not None]
+    if transits:
+        lines += [
+            "", "## Known transits", "",
+            "Depth of the central half of the transit and mid-time offset from "
+            "the published ephemeris, baseline → candidate.", "",
+            "| Dataset | Band | Published depth | Depth | Mid-time offset (min) |",
+            "|---|---|---|---|---|",
+        ]  # fmt: skip
+        for r in transits:
+            depth = " → ".join(_transit_cell(s, "transit_depth") for s in
+                               (r.baseline, r.candidate))  # fmt: skip
+            offset = " → ".join(_transit_cell(s, "transit_offset_min") for s in
+                                (r.baseline, r.candidate))  # fmt: skip
+            lines.append(
+                f"| {r.dataset} | {r.band} | {r.transit.depth:.3%} "
+                f"({r.transit.source}) | {depth} | {offset} |"
+            )
     failed = sum(bool(r.failures) for r in results)
     flagged = sum(bool(r.flags) for r in results)
     lines += [
@@ -444,6 +700,12 @@ def _parse_args(argv):
         default=Path("data"),
         help="directory of *.telescope files installed for both runs",
     )
+    ap.add_argument(
+        "--gaia_cones",
+        type=Path,
+        default=GAIA_CONES_DIR,
+        help="directory of gzipped Gaia cone cache files seeded into both runs",
+    )
     return ap.parse_args(argv)
 
 
@@ -463,6 +725,7 @@ def main(argv=None) -> int:
         if not Path(python).is_file():
             raise SystemExit(f"interpreter not found: {python}")
     telescopes = telescope_files(args.telescopes)
+    gaia_cones = gaia_cone_files(args.gaia_cones)
     args.out.mkdir(parents=True, exist_ok=False)
     results, skipped = [], []
     for dataset in datasets:
@@ -482,6 +745,7 @@ def main(argv=None) -> int:
                 args.out / dataset.name / label,
                 args.workers,
                 telescopes,
+                gaia_cones,
             )
         results += evaluate(dataset, runs)
     report = render_report(results, args.baseline, args.candidate, tuple(skipped))

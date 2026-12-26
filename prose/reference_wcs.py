@@ -7,10 +7,11 @@ drifted reference frame carries a WCS that is off by the drift (#94), and
 BANZAI writes approximate solutions with ``WCSERR != 0`` (#77).
 
 :func:`verify_reference_wcs` projects Gaia stars through the header WCS and
-counts the detected sources that land on one. When too few do, it solves the
-frame against Gaia with :func:`solve_wcs`, a pair-matching search that needs
-only the pixel scale and works on fields with a handful of stars, and uses
-that solution when it passes the same check (#95).
+counts the detected sources that land on one. If the header only matches
+part of the field, those pairs can seed a linear plate fit that corrects
+shear and unequal axis scales. Otherwise :func:`solve_wcs` searches for
+matching star pairs using the nominal pixel scale (#95). Both paths must
+pass the same whole-frame check.
 """
 
 from __future__ import annotations
@@ -34,6 +35,8 @@ MIN_MATCH_FRACTION = 0.5
 GAIA_PER_DETECTION = 3
 #: A refit needs at least this many matched stars to be accepted.
 MIN_SOLVE_MATCHES = 4
+#: Twice the minimum number of pairs needed to fit a six-parameter plate.
+MIN_AFFINE_SEEDS = 6
 #: Brightest detections and Gaia stars paired when generating hypotheses.
 MAX_SOLVE_DETECTIONS = 12
 MAX_SOLVE_GAIA = 60
@@ -120,6 +123,13 @@ def _in_frame(xy: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
     )
 
 
+def _bright_frame_stars(wcs, gaia, shape, n_detections):
+    projected = np.column_stack(wcs.world_to_pixel(gaia))
+    limit = max(GAIA_PER_DETECTION * n_detections, 10)
+    indices = np.flatnonzero(_in_frame(projected, shape))[:limit]
+    return projected[indices], indices
+
+
 def check_wcs(
     wcs,
     pixel_coords: np.ndarray,
@@ -138,12 +148,9 @@ def check_wcs(
     if not has_celestial_wcs(wcs) or len(gaia) == 0:
         return WcsCheck(0, n_detections)
     try:
-        x, y = wcs.world_to_pixel(gaia)
+        projected, _ = _bright_frame_stars(wcs, gaia, shape, n_detections)
     except Exception:  # noqa: BLE001 - an unusable WCS simply fails the check
         return WcsCheck(0, n_detections)
-    projected = np.column_stack([np.asarray(x, float), np.asarray(y, float)])
-    projected = projected[_in_frame(projected, shape)]
-    projected = projected[: max(GAIA_PER_DETECTION * n_detections, 10)]
     return WcsCheck(_matched_count(pixel_coords, projected, tolerance), n_detections)
 
 
@@ -287,6 +294,37 @@ def _refine(pixel_coords, plane, matrix, translation, flip, tolerance):
     )
 
 
+def _refit_from_header_matches(header, pixels, gaia, center, scale, shape):
+    """Fit a linear TAN plate from mutual Gaia matches in an approximate header.
+
+    A similarity cannot correct differential scale or shear. Fit both axes,
+    but require additional stars outside the seed matches to verify the fit.
+    """
+    projected, inside = _bright_frame_stars(header, gaia, shape, len(pixels))
+    distance, idx = cKDTree(projected).query(pixels)
+    _, reverse = cKDTree(pixels).query(projected)
+    seed = (distance <= MATCH_TOLERANCE_PIX) & (reverse[idx] == np.arange(len(pixels)))
+    if seed.sum() < MIN_AFFINE_SEEDS:
+        return None
+    sky = _tangent_plane_deg(gaia[inside[idx[seed]]], center)
+    design = np.column_stack([pixels[seed], np.ones(seed.sum())])
+    coefficients, _, rank, _ = np.linalg.lstsq(design, sky, rcond=None)
+    cd = coefficients[:2].T
+    if rank < 3 or np.any(
+        abs(np.linalg.svd(cd, compute_uv=False) / scale - 1) > MAX_SCALE_DEVIATION
+    ):
+        return None
+    candidate = _tan_wcs(center, 1 - np.linalg.solve(cd, coefficients[2]), cd)
+    # Use the same bright-star list for the held-out check, excluding the
+    # Gaia IDs used to fit the plate so a blended seed cannot validate itself.
+    held_out = np.setdiff1d(np.arange(len(inside)), idx[seed])
+    xy = np.column_stack(candidate.world_to_pixel(gaia[inside[held_out]]))
+    xy = xy[np.isfinite(xy).all(axis=1)]
+    if _matched_count(pixels[~seed], xy, MATCH_TOLERANCE_PIX) < MIN_SOLVE_MATCHES:
+        return None
+    return candidate
+
+
 def verify_reference_wcs(
     header_wcs,
     pixel_coords: np.ndarray,
@@ -312,6 +350,24 @@ def verify_reference_wcs(
             header_check,
             notes=("too few detections to check",),
         )
+    if header_check.n_matched >= MIN_AFFINE_SEEDS:
+        try:
+            candidate = _refit_from_header_matches(
+                header_wcs, pixel_coords, gaia, center, pixel_scale_deg, shape
+            )
+        except (ValueError, np.linalg.LinAlgError):
+            candidate = None
+        if candidate is not None:
+            check = check_wcs(candidate, pixel_coords, gaia, shape)
+            if check.passed:
+                return WcsVerdict(
+                    candidate,
+                    "gaia_refit",
+                    True,
+                    header_check,
+                    check,
+                    notes=("header-seeded affine fit",),
+                )
     try:
         solved = solve_wcs(pixel_coords, gaia, center, pixel_scale_deg, shape)
     except Exception as exc:  # noqa: BLE001 - preserve the completed header check

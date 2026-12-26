@@ -122,6 +122,7 @@ def test_normalize_accepts_vizier_column_names():
         "pmra": 3.0,
         "pmdec": 4.0,
         "phot_g_mean_mag": 5.0,
+        "ref_epoch": 2015.5,  # VizieR DR2 rows carry no epoch column
     }
 
 
@@ -220,6 +221,8 @@ def test_muscatdb_warning_only_on_aperture_fallback(
 ):
     ref = _gaia_ref(tmp_path)
     gaia, _ = _field()
+    # An isolated target leaves room for the sky ring in the catalog-success case.
+    gaia = gaia.loc[gaia.source_id == "target"]
     monkeypatch.setattr(
         rp, "_frame_gaia_rows", lambda *args: gaia if available else None
     )

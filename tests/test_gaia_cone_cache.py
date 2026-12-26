@@ -2,8 +2,6 @@
 propagated and trimmed to each frame at run time."""
 
 import logging
-import sys
-from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -24,7 +22,8 @@ SCALE_ARCSEC = 1.0
 
 
 def _catalog(n=400, radius_deg=0.5, seed=0):
-    """Fake J2015.5 Gaia rows around TARGET, brightest first."""
+    """Fake Gaia rows around TARGET, brightest first, each carrying its
+    reference epoch (J2015.5 here, so the propagation tests read naturally)."""
     rng = np.random.default_rng(seed)
     sep = radius_deg * np.sqrt(rng.uniform(0, 1, n))
     pa = rng.uniform(0, 360, n)
@@ -39,6 +38,7 @@ def _catalog(n=400, radius_deg=0.5, seed=0):
             "pmdec": rng.normal(0, 5, n),
             "parallax": rng.uniform(0.1, 5, n),
             "phot_g_mean_mag": np.sort(rng.uniform(8, 20, n)),
+            "ref_epoch": np.full(n, 2015.5),
         }
     )
     df.loc[0, ["ra", "dec"]] = TARGET.ra.deg, TARGET.dec.deg  # the target
@@ -177,6 +177,25 @@ def test_later_pages_skip_a_stalled_service(monkeypatch):
     assert len(esa_calls) == 1
 
 
+def test_esa_uppercase_source_id_can_page(monkeypatch):
+    monkeypatch.setattr(gc, "CONE_PAGE_ROWS", 4)
+    query = FakeGaia(_paged_catalog(10))
+
+    def esa(*args, **kwargs):
+        table = query(*args, **kwargs)
+        table.rename_column("source_id", "SOURCE_ID")
+        return table
+
+    rows = gc.gaia_cone(TARGET, 4.0, esa)
+    assert len(query.radii_arcmin) == 3
+    assert (
+        rows.source_id.tolist()
+        == query.catalog.sort_values(
+            ["phot_g_mean_mag", "source_id"]
+        ).source_id.tolist()
+    )
+
+
 def test_unrelated_files_in_the_cache_dir_are_ignored(_isolated_cache):
     folder = _isolated_cache / gc.GAIA_CONE_SUBDIR
     folder.mkdir(parents=True)
@@ -220,13 +239,13 @@ def test_catalog_is_trimmed_to_the_frame_with_pixel_positions(pipeline):
 def test_dense_cone_survives_tap_sync_limit(monkeypatch):
     catalog = Table.from_pandas(_catalog(n=2200, radius_deg=0.01))
 
-    def sync_page(query):
+    def sync_page(url, query):
+        assert url == pu.ESA_TAP_URL
         cursor = int(query.split("source_id > ")[1].split()[0])
         rows = catalog[catalog["source_id"] > cursor][:2000]
-        return SimpleNamespace(get_results=lambda: rows)
+        return rows
 
-    gaia = SimpleNamespace(launch_job=sync_page)
-    monkeypatch.setitem(sys.modules, "astroquery.gaia", SimpleNamespace(Gaia=gaia))
+    monkeypatch.setattr(pu, "_query_tap", sync_page)
     gc.gaia_cone(TARGET, 4.0, pu.gaia_query)
     cached = gc.cached_gaia_cone(TARGET, 1.0)
     assert set(cached.source_id) == set(catalog["source_id"])
