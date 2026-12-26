@@ -639,6 +639,15 @@ only when both the aperture radii and sky annulus radii are automatic.
   overlay), it accepts only a row within 2 arcsec of the target, never just
   the nearest one; with no such row, aperture sizing falls back to FWHM-only
   geometry and the nearby-stars table is left empty, each with a warning.
+- **Gaia neighbours in a band without a WCS.** With `--avoid_nearby_star`,
+  comparison stars with a bright Gaia neighbour are rejected. A band whose
+  reference has no usable WCS (e.g. BANZAI `WCSERR=4`) still gets this check.
+  Its detected field is registered onto a band whose WCS located the target,
+  and that band's WCS gives its stars their sky positions. The positions are
+  used only if at least half of the 30 brightest stars, and at least 6, have a
+  Gaia source within 1.5 arcsec. The log names the band they came from. When no
+  band can supply them, or Gaia is unavailable, the log says the Gaia check was
+  skipped and why, and only detected neighbours are excluded.
 - **Exit status.** `0` when every band was reduced, `1` when none was (or the
   input was invalid), and `3` when only some bands were reduced. The final
   `photometry PARTIAL FAILURE` / `photometry FAILED` line names each failed
