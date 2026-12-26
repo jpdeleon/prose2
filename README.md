@@ -363,6 +363,23 @@ combined with `--refid` or `--ref_band`, and the exposure-time check above does
 not apply. With `--test_run` each band's window is centred on its time-matched
 frame.
 
+Frames broken by a telescope move or trail during the exposure are dropped
+by default (#156). The stars of such a frame are recorded twice or smeared,
+yet the frame still aligns, so its flux is wrong (WASP-104, MuSCAT2 g,
+2020-02-27, frame 0428: FWHM 25.2 px on an 8.6 px night, flux 1.12). A frame
+is dropped only when both signs agree:
+
+- Its FWHM is more than 1.5 times the median of the 5 frames before it and of
+  the 5 frames after it. A real focus change is a step or a drift, so it
+  never qualifies.
+- Its differential flux is more than 5 robust sigma from the median of the 10
+  frames on each side.
+
+A failed per-frame FWHM fit with a normal flux is kept; on V1298 Tau 2023-10-21
+that is 22 frames, none beyond 3.3 sigma. The band is then reduced again
+without the dropped frames. The log names them, and `band_outcomes.json` lists
+them under `frames_rejected` with the reason `fwhm_spike_and_flux_outlier`.
+
 The `--sig_*` flags sigma-clip the differential light curve on the sky
 background (`--sig_bkg`), FWHM (`--sig_fwhm`), and drift in X/Y (`--sig_dx`,
 `--sig_dy`). All four are **disabled by default**; pass a sigma threshold to
@@ -1019,7 +1036,9 @@ that band's reference catalog, identification method, zero-based aperture
 index, median aperture radius in pixels, and failure reason. `frames_total` and
 `frames_discarded` count the frames given to the photometry and those it
 dropped, for example because they could not be aligned; the log warns when more
-than 10% are dropped. Unknown values are JSON null. An explicitly requested band
+than 10% are dropped. `frames_rejected` lists frames dropped later as broken by a
+telescope move, each with its `frame` and `reason` (empty when none).
+Unknown values are JSON null. An explicitly requested band
 with no matching frames counts as failed. A partial reduction exits with code 3 and keeps its usable products.
 
 ## Testing
