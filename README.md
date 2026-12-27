@@ -1025,7 +1025,10 @@ with no matching frames counts as failed. A partial reduction exits with code 3 
 ## Testing
 
 `uv run pytest` runs the unit tests and the end-to-end tests on simulated
-nights. Two suites exercise the whole pipeline:
+nights. It never uploads to nova.astrometry.net, even with an API key
+configured: a test that reaches the real client fails at once. The live solve
+test is marked `astrometry_net` and runs only with
+`RUN_ASTROMETRY_NET_TESTS=1` and a key. Two suites exercise the whole pipeline:
 
 - **Simulated nights** (`tests/test_simulated_night.py`, marker
   `simulation`, about a minute, runs in CI). Seeded nights written by
