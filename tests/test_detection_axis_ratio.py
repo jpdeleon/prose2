@@ -97,3 +97,18 @@ def test_warns_when_cut_removes_large_share_of_detections(caplog):
     caplog.set_level("WARNING", logger="prose")
     PointSourceDetection(min_axis_ratio=0.5).run(_trails_and_star(3))
     assert "min_axis_ratio=0.5 rejected 3 of 4 detections" in caplog.text
+
+
+def test_detector_edge_strips_do_not_warn_about_lost_stars(caplog):
+    # One-pixel-wide strips along a detector edge (b/a 0) are never stars, so
+    # removing them says nothing about trailed stars, even in a sparse field.
+    image = _trails_and_star(0)
+    for k in range(4):
+        image.data[20 + 45 * k : 45 + 45 * k, 0] = 400
+    caplog.set_level("WARNING", logger="prose")
+
+    PointSourceDetection(min_axis_ratio=0.1).run(image)
+
+    assert len(image.sources) == 1
+    assert len(image.computed["axis_ratio_rejected"]) == 4
+    assert "min_axis_ratio" not in caplog.text
