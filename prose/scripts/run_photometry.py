@@ -3034,8 +3034,8 @@ def build_reference(
     centroid_method: str = CENTROID_METHOD,
     source_indices: list[int] | None = None,
     require_alignment: bool = False,
-    min_axis_ratio: float = MIN_AXIS_RATIO,
     target_donors: list[cross_band.TargetDonor] | None = None,
+    min_axis_ratio: float = MIN_AXIS_RATIO,
 ):
     """Build the reference image, target index and aperture geometry.
 
@@ -3859,8 +3859,8 @@ def run_band(
     keep_datacube: bool = False,
     precision: PrecisionOptions | None = None,
     outcome: dict | None = None,
-    min_axis_ratio: float = MIN_AXIS_RATIO,
     target_donors: list[cross_band.TargetDonor] | None = None,
+    min_axis_ratio: float = MIN_AXIS_RATIO,
 ):
     """Full reduction for a single band. Returns a result dict or ``None``.
     PIXSCALE and saturation are read from the reference image header

@@ -39,8 +39,10 @@ def test_rejects_value_outside_unit_interval(value):
     [
         (rp.reference_sequence, 9, "require_alignment"),
         (rp.build_reference, 23, "require_alignment"),
+        (rp.build_reference, 24, "target_donors"),
         (rp.photometry_sequence, 17, "centroid_sample_files"),
         (rp.run_band, 36, "outcome"),
+        (rp.run_band, 37, "target_donors"),
         (rp.plot_alignment, 13, "cmap"),
     ],
 )
