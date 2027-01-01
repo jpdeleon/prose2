@@ -84,10 +84,9 @@ def gaia_rows(monkeypatch, night):
 
 
 def test_donor_wcs_gives_the_unsolved_band_sky_positions(night):
-    found = cross_band.sky_coords_from_donors([night.donor], night.unsolved, fwhm=5.0)
-
-    assert found is not None
-    sky, band, matched = found
+    [(sky, band, matched)] = cross_band.sky_coords_from_donors(
+        [night.donor], night.unsolved, fwhm=5.0
+    )
     truth = night.wcs.pixel_to_world(night.field[:, 0], night.field[:, 1])
     assert band == "gp"
     assert matched >= 30
@@ -97,7 +96,7 @@ def test_donor_wcs_gives_the_unsolved_band_sky_positions(night):
 def test_a_donor_without_wcs_gives_no_sky_positions(night):
     donor = cross_band.TargetDonor("gp", night.field[0], night.field)
 
-    assert cross_band.sky_coords_from_donors([donor], night.unsolved, 5.0) is None
+    assert list(cross_band.sky_coords_from_donors([donor], night.unsolved, 5.0)) == []
 
 
 def test_unsolved_band_rejects_the_same_blended_star_as_the_solved_band(
@@ -167,6 +166,29 @@ def test_positions_that_miss_gaia_are_not_used(night, monkeypatch):
 
     assert result[:2] == (None, None)
     assert "match Gaia for only" in result[2]
+
+
+def test_next_donor_is_tried_when_the_first_fails_gaia_validation(night, gaia_rows):
+    target = night.wcs.pixel_to_world(*night.field[0])
+    wrong_wcs = _wcs()
+    wrong_wcs.wcs.crpix = night.field[0] + 1
+    wrong_wcs.wcs.crval = [target.ra.deg, target.dec.deg]
+    angle = np.deg2rad(5)
+    wrong_wcs.wcs.pc = [
+        [np.cos(angle), -np.sin(angle)],
+        [np.sin(angle), np.cos(angle)],
+    ]
+    wrong_donor = cross_band.TargetDonor("rp", night.field[0], night.field, wrong_wcs)
+    ref = _ref(night.unsolved)
+
+    gaia_df, coords, skipped = rp._transferred_gaia_neighbour_inputs(
+        ref, [wrong_donor, night.donor], target, PIXEL_SCALE
+    )
+
+    assert skipped is None
+    assert rp._nearby_gaia_source_indices(
+        ref, gaia_df, SEPARATION_ARCSEC, target_index=0, source_coords=coords
+    ) == [BLENDED]
 
 
 def test_no_gaia_catalog_gives_a_skip_reason(night, monkeypatch):

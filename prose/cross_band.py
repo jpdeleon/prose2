@@ -20,6 +20,7 @@ still run there (#152).
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -110,15 +111,13 @@ def register_target(
 
 def sky_coords_from_donors(
     donors: list[TargetDonor], coords: np.ndarray, fwhm: float
-) -> tuple[object, str, int] | None:
-    """Sky positions of ``coords`` (this band's detections) through the first
-    donor that has a WCS and registers onto this band (#152).
+) -> Iterator[tuple[object, str, int]]:
+    """Yield sky positions of this band's detections through each donor WCS.
 
     Each detection is carried back into the donor's pixels with the inverse
-    of the registration and projected with the donor's WCS. Returns the
-    positions (a ``SkyCoord``), the donor band and the field stars that
-    agreed, or ``None`` when no donor with a WCS registers or its WCS gives
-    non-finite positions.
+    of the registration and projected with the donor's WCS. Each result
+    contains the finite positions (a ``SkyCoord``), the donor band and the
+    number of matching field stars.
     """
     coords = np.asarray(coords, dtype=float).reshape(-1, 2)
     for donor in donors:
@@ -137,8 +136,7 @@ def sky_coords_from_donors(
         except (ValueError, np.linalg.LinAlgError, AttributeError):
             continue
         if finite:
-            return sky, donor.band, matched
-    return None
+            yield sky, donor.band, matched
 
 
 def target_pixel_from_donors(

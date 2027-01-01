@@ -2916,47 +2916,60 @@ def _transferred_gaia_neighbour_inputs(ref, target_donors, target_coord, pixel_s
     if not target_donors or not any(d.wcs is not None for d in target_donors):
         return None, None, "no band with a trusted WCS to transfer from"
     coords = np.array([s.coords for s in ref.sources], dtype=float)
-    found = cross_band.sky_coords_from_donors(
+    transfers = cross_band.sky_coords_from_donors(
         target_donors, coords, getattr(ref, "fwhm", np.nan)
     )
-    if found is None:
-        bands = ",".join(d.band for d in target_donors if d.wcs is not None)
-        return None, None, f"the {bands}-band field(s) do not register onto this band"
-    source_coords, band, registered = found
-    center = target_coord
-    if center is None:
-        center = SkyCoord(
-            float(np.median(source_coords.ra.deg)),
-            float(np.median(source_coords.dec.deg)),
-            unit="deg",
+    bands = ",".join(d.band for d in target_donors if d.wcs is not None)
+    skip_reason = f"the {bands}-band field(s) do not register onto this band"
+    best_match = -1
+    gaia_df = gaia_coords = None
+    for source_coords, band, registered in transfers:
+        if target_coord is None or gaia_coords is None:
+            center = target_coord
+            if center is None:
+                center = SkyCoord(
+                    float(np.median(source_coords.ra.deg)),
+                    float(np.median(source_coords.dec.deg)),
+                    unit="deg",
+                )
+            rows = _frame_gaia_rows(ref, center, pixel_scale)
+            gaia_df = (
+                _gaia_df_at_epoch(rows, _observation_time(ref))
+                if rows is not None
+                else None
+            )
+            if gaia_df is None or gaia_df.empty:
+                if target_coord is not None:
+                    return None, None, "no Gaia catalog"
+                if best_match < 0:
+                    skip_reason = "no Gaia catalog"
+                continue
+            gaia_coords = SkyCoord(
+                gaia_df.ra.to_numpy(), gaia_df.dec.to_numpy(), unit="deg"
+            )
+
+        n_check = min(len(source_coords), TRANSFERRED_WCS_CHECK_STARS)
+        _, sep, _ = source_coords[:n_check].match_to_catalog_sky(gaia_coords)
+        matched = int(np.sum(sep.arcsec <= AVOID_NEARBY_STAR_MATCH_ARCSEC))
+        needed = max(
+            cross_band.MIN_REGISTERED_STARS,
+            int(np.ceil(TRANSFERRED_WCS_MIN_MATCH_FRACTION * n_check)),
         )
-    rows = _frame_gaia_rows(ref, center, pixel_scale)
-    if rows is None:
-        return None, None, "no Gaia catalog"
-    gaia_df = _gaia_df_at_epoch(rows, _observation_time(ref))
-    if not len(gaia_df):
-        return None, None, "no Gaia catalog"
-    n_check = min(len(source_coords), TRANSFERRED_WCS_CHECK_STARS)
-    gaia_coords = SkyCoord(gaia_df.ra.to_numpy(), gaia_df.dec.to_numpy(), unit="deg")
-    _, sep, _ = source_coords[:n_check].match_to_catalog_sky(gaia_coords)
-    matched = int(np.sum(np.asarray(sep.arcsec) <= AVOID_NEARBY_STAR_MATCH_ARCSEC))
-    needed = max(
-        cross_band.MIN_REGISTERED_STARS,
-        int(np.ceil(TRANSFERRED_WCS_MIN_MATCH_FRACTION * n_check)),
-    )
-    if matched < needed:
-        return (
-            None,
-            None,
-            f"positions transferred from the {band}-band WCS match Gaia for only "
-            f"{matched}/{n_check} of the brightest stars",
-        )
-    logger.info(
-        f"Gaia neighbour check uses sky positions transferred from the {band}-band "
-        f"WCS ({registered} registered stars; {matched}/{n_check} of the brightest "
-        f"match Gaia within {AVOID_NEARBY_STAR_MATCH_ARCSEC:g} arcsec)"
-    )
-    return gaia_df, source_coords, None
+        if matched >= needed:
+            logger.info(
+                f"Gaia neighbour check uses sky positions transferred from the "
+                f"{band}-band WCS ({registered} registered stars; {matched}/{n_check} "
+                f"of the brightest match Gaia within "
+                f"{AVOID_NEARBY_STAR_MATCH_ARCSEC:g} arcsec)"
+            )
+            return gaia_df, source_coords, None
+        if matched > best_match:
+            best_match = matched
+            skip_reason = (
+                f"positions transferred from the {band}-band WCS match Gaia for "
+                f"only {matched}/{n_check} of the brightest stars"
+            )
+    return None, None, skip_reason
 
 
 def build_reference(
