@@ -367,7 +367,8 @@ Frames broken by a telescope move or trail during the exposure are dropped
 by default (#156). The stars of such a frame are recorded twice or smeared,
 yet the frame still aligns, so its flux is wrong (WASP-104, MuSCAT2 g,
 2020-02-27, frame 0428: FWHM 25.2 px on an 8.6 px night, flux 1.12). A frame
-is dropped only when both signs agree:
+is dropped only when both signs agree. The surrounding frames are ordered by
+exposure midpoint:
 
 - Its FWHM is more than 1.5 times the median of the 5 frames before it and of
   the 5 frames after it. A real focus change is a step or a drift, so it
@@ -377,8 +378,11 @@ is dropped only when both signs agree:
 
 A failed per-frame FWHM fit with a normal flux is kept; on V1298 Tau 2023-10-21
 that is 22 frames, none beyond 3.3 sigma. The band is then reduced again
-without the dropped frames. The log names them, and `band_outcomes.json` lists
-them under `frames_rejected` with the reason `fwhm_spike_and_flux_outlier`.
+without the dropped exposures, identified by their input sequence indices.
+Two exposures may share a FITS basename or midpoint, and each is removed
+only if it is flagged. The log names the dropped frames, and
+`band_outcomes.json` lists them under `frames_rejected` with the reason
+`fwhm_spike_and_flux_outlier`.
 
 The `--sig_*` flags sigma-clip the differential light curve on the sky
 background (`--sig_bkg`), FWHM (`--sig_fwhm`), and drift in X/Y (`--sig_dx`,

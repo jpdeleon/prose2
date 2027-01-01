@@ -2113,7 +2113,11 @@ def _broken_frames_of(band: str, diff) -> np.ndarray:
     fwhm = getattr(diff, "data", {}).get("fwhm")
     if fwhm is None or diff.time is None or len(diff.time) == 0:
         return np.zeros(0 if diff.time is None else len(diff.time), dtype=bool)
-    broken = broken_frames.broken_frames(fwhm, diff.flux)
+    order = np.argsort(diff.time, kind="stable")
+    broken = np.zeros(len(order), dtype=bool)
+    broken[order] = broken_frames.broken_frames(
+        np.asarray(fwhm)[order], np.asarray(diff.flux)[order]
+    )
     if not broken.any():
         return broken
     names = _frame_names(diff, broken)
@@ -2137,12 +2141,13 @@ def _frame_names(diff, mask: np.ndarray) -> list[str]:
 def _frames_kept(fluxes, diff, broken: np.ndarray) -> np.ndarray:
     """Mask of ``fluxes``' frames other than ``diff``'s ``broken`` ones.
 
-    Matched by file name. Without names (data not from the pipeline), by
-    time, with every exposure at a broken frame's time dropped.
+    Match by sequence index so duplicate basenames and midpoints are safe.
+    Data without sequence indices fall back to matching by time.
     """
-    frames = getattr(fluxes, "data", {}).get("frame")
-    if frames is not None and "frame" in getattr(diff, "data", {}):
-        return ~np.isin(np.asarray(frames), np.asarray(diff.data["frame"])[broken])
+    original_indices = getattr(fluxes, "data", {}).get("frame_index")
+    retained_indices = getattr(diff, "data", {}).get("frame_index")
+    if original_indices is not None and retained_indices is not None:
+        return ~np.isin(original_indices, np.asarray(retained_indices)[broken])
     return ~np.isin(fluxes.time, np.asarray(diff.time)[broken])
 
 
@@ -3328,6 +3333,7 @@ def photometry_sequence(
                 "fwhm",
                 time="midpoint_jd",
                 frame=lambda im: Path(im.metadata["path"]).name,
+                frame_index=lambda im: im.i,
                 airmass=lambda im: _header_airmass(im.header, airmass_keyword),
                 dx=lambda im: (
                     im.transform.translation[0]
@@ -4053,14 +4059,13 @@ def run_band(
                 ]
             # Reduce again without them: comparison weights, the aperture
             # choice and any datacube must not see the broken frames (#156).
-            # Matched by file name, which two exposures never share; a
-            # timestamp can repeat.
             diff = reduce(fluxes.mask(_frames_kept(fluxes, diff, broken)))
     if diff is None:
         logger.warning(f"[{band}] no valid frames after cleaning; skipping")
         if outcome is not None:
             outcome["failure_reason"] = "no valid frames after cleaning"
         return None
+    getattr(diff, "data", {}).pop("frame_index", None)
     _warn_if_edge_aperture(band, diff)
     if outcome is not None:
         comparisons = diff.comparisons

@@ -82,7 +82,7 @@ def _diff(fwhm, flux):
     return SimpleNamespace(
         time=2458907.48 + np.arange(N) / 720,
         flux=flux,
-        data={"fwhm": fwhm, "frame": names},
+        data={"fwhm": fwhm, "frame": names, "frame_index": np.arange(N)},
     )
 
 
@@ -104,8 +104,7 @@ def test_a_clean_night_drops_nothing():
 
 
 def test_only_the_broken_exposure_is_dropped_when_a_timestamp_repeats():
-    """Two exposures can share a midpoint; the dropped one is matched by its
-    file name, so its twin stays."""
+    """Two exposures can share a midpoint. Only the broken one is dropped."""
     fwhm, flux = _night()
     fwhm[DOUBLED], flux[DOUBLED] = 25.2, 1.115
     diff = _diff(fwhm, flux)
@@ -113,5 +112,31 @@ def test_only_the_broken_exposure_is_dropped_when_a_timestamp_repeats():
     fluxes = SimpleNamespace(time=diff.time.copy(), data=dict(diff.data))
 
     kept = rp._frames_kept(fluxes, diff, rp._broken_frames_of("g", diff))
+
+    assert np.flatnonzero(~kept).tolist() == [DOUBLED]
+
+
+def test_rejection_uses_exposure_time_order():
+    fwhm, flux = _night()
+    fwhm[DOUBLED], flux[DOUBLED] = 25.2, 1.115
+    diff = _diff(fwhm, flux)
+    order = np.r_[DOUBLED, np.delete(np.arange(N), DOUBLED)]
+    shuffled = SimpleNamespace(
+        time=diff.time[order],
+        flux=diff.flux[order],
+        data={key: value[order] for key, value in diff.data.items()},
+    )
+
+    assert np.flatnonzero(rp._broken_frames_of("g", shuffled)).tolist() == [0]
+
+
+def test_a_good_exposure_with_the_same_basename_is_kept():
+    fwhm, flux = _night()
+    fwhm[DOUBLED], flux[DOUBLED] = 25.2, 1.115
+    diff = _diff(fwhm, flux)
+    diff.data["frame"][0] = diff.data["frame"][DOUBLED]
+    raw = SimpleNamespace(time=diff.time.copy(), data=dict(diff.data))
+
+    kept = rp._frames_kept(raw, diff, rp._broken_frames_of("g", diff))
 
     assert np.flatnonzero(~kept).tolist() == [DOUBLED]
