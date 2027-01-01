@@ -70,6 +70,16 @@ def test_saturated_stars_do_not_pull_the_fit():
     assert too_compact(areas, peaks, 10).tolist() == [i == 20 for i in range(40)]
 
 
+def test_hit_brighter_than_every_star_does_not_pull_the_fit():
+    peaks = np.geomspace(300, 2000, 20)
+    scatter = np.random.default_rng(0).normal(0, 0.03, len(peaks))
+    areas = np.rint(20 * (peaks / 300) ** 0.65 * 10**scatter)
+
+    rejected = too_compact(np.r_[areas, 23], np.r_[peaks, 40000], 10)
+
+    assert np.flatnonzero(rejected).tolist() == [20]
+
+
 def test_too_few_regions_skips_the_cut():
     areas, peaks = _relation(n=MIN_FIT_REGIONS - 1)
     areas[3] = 1.0

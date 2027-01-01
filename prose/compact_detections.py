@@ -8,15 +8,17 @@ falls far below that line. On the Sinistro reference in #86 the hit sits
 two neighbours is lower than 3.1 sigma, nor on a TOI-942 Sinistro frame
 (4.8 sigma).
 
-The relation is fitted per frame with sigma clipping, so saturated stars
-(flat peaks, wide areas) and the hits themselves do not pull the line. It
-assumes a compact PSF: in defocused data a donut's peak no longer tracks its
-area, so leave the cut off there.
+The relation starts with a median-slope fit per frame, followed by sigma
+clipping and refitting. The initial fit limits the influence of unusually
+bright hits and saturated stars. It assumes a compact PSF: in defocused data
+a donut's peak no longer tracks its area, so leave the cut off there.
 """
 
 import numpy as np
+from scipy.stats import theilslopes
 
 MIN_FIT_REGIONS = 10  # below this many usable regions the fit is skipped
+MAX_SEED_REGIONS = 256  # bound the number of pairwise slopes in the initial fit
 CLIP_SIGMA = 3.0  # residuals beyond this many sigma are left out of the next fit
 CLIP_ITERATIONS = 3
 
@@ -46,18 +48,32 @@ def area_deficit_sigma(areas, peaks) -> np.ndarray | None:
         return None
     log_peak = np.log10(peaks[usable])
     log_area = np.log10(areas[usable])
+    if np.ptp(log_peak) == 0:
+        return None
+    seed = np.arange(log_peak.size)
+    if seed.size > MAX_SEED_REGIONS:
+        seed = np.argsort(log_peak, kind="stable")[
+            np.linspace(0, seed.size - 1, MAX_SEED_REGIONS, dtype=int)
+        ]
+    fit = theilslopes(log_area[seed], log_peak[seed])
+    coef = (fit.slope, fit.intercept)
     kept = np.ones(log_area.size, dtype=bool)
-    sigma = 0.0
-    for _ in range(CLIP_ITERATIONS):
-        if kept.sum() < MIN_FIT_REGIONS:
-            return None
-        coef = np.polyfit(log_peak[kept], log_area[kept], 1)
+    roundoff = np.finfo(float).eps * np.max(np.abs(log_area))
+    for iteration in range(CLIP_ITERATIONS + 1):
         residual = log_area - np.polyval(coef, log_peak)
         centre = np.median(residual[kept])
         sigma = 1.4826 * np.median(np.abs(residual[kept] - centre))
-        if not sigma > 0:
+        if not sigma > roundoff:
             return None
-        kept = np.abs(residual - centre) < CLIP_SIGMA * sigma
+        inliers = kept & (np.abs(residual - centre) < CLIP_SIGMA * sigma)
+        if (
+            iteration == CLIP_ITERATIONS
+            or inliers.sum() < MIN_FIT_REGIONS
+            or np.ptp(log_peak[inliers]) == 0
+        ):
+            break
+        kept = inliers
+        coef = np.polyfit(log_peak[kept], log_area[kept], 1)
     out = np.full(areas.shape, np.nan)
     out[usable] = (residual - centre) / sigma
     return out
