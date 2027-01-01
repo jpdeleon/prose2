@@ -403,13 +403,20 @@ class TestCLI:
         wcs_out = tmp_path / "wcs.fits"
         args = swa.parse_args(
             [
-                "--fits", str(fp),
-                "--out_dir", str(out),
-                "--instrument", "muscat2",
-                "--wcs_output", str(wcs_out),
-                "--timeout", "120",
-                "--publicly_visible", "n",
-                "--allow_commercial_use", "n",
+                "--fits",
+                str(fp),
+                "--out_dir",
+                str(out),
+                "--instrument",
+                "muscat2",
+                "--wcs_output",
+                str(wcs_out),
+                "--timeout",
+                "120",
+                "--publicly_visible",
+                "n",
+                "--allow_commercial_use",
+                "n",
                 "--dry_run",
                 "--verbose",
             ]
@@ -480,6 +487,7 @@ def _has_api_key() -> bool:
         "ASTROMETRY_NET_API_KEY to enable it."
     ),
 )
+@pytest.mark.astrometry_net
 class TestIntegrationMuscat2TOI07475:
     """Live integration test: upload, solve, validate, and apply WCS.
 
@@ -520,3 +528,15 @@ class TestIntegrationMuscat2TOI07475:
         assert wcs_path.is_file()
         for science_file in tmp_path.glob("MCT20*.fits"):
             assert WCS(fits.getheader(science_file)).has_celestial
+
+
+# ---------------------------------------------------------------------------
+# Offline guard (#176)
+# ---------------------------------------------------------------------------
+
+
+def test_unfaked_solve_fails_the_test_instead_of_uploading(tmp_path):
+    """An unmarked test that reaches the real client fails at once, with or
+    without an API key, instead of uploading to nova.astrometry.net."""
+    with pytest.raises(pytest.fail.Exception, match="nova.astrometry.net"):
+        swa.upload_and_solve(tmp_path / "frame.fits", "key", hints={})

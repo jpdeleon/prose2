@@ -639,6 +639,16 @@ only when both the aperture radii and sky annulus radii are automatic.
   overlay), it accepts only a row within 2 arcsec of the target, never just
   the nearest one; with no such row, aperture sizing falls back to FWHM-only
   geometry and the nearby-stars table is left empty, each with a warning.
+- **Gaia neighbours in a band without a WCS.** With `--avoid_nearby_star`,
+  comparison stars with a bright Gaia neighbour are rejected. A band whose
+  reference has no usable WCS (e.g. BANZAI `WCSERR=4`) still gets this check.
+  Its detected field is registered onto a band whose WCS located the target,
+  and that band's WCS gives its stars their sky positions. The positions are
+  used only if at least half of the 30 brightest stars, and at least 6, have a
+  Gaia source within 1.5 arcsec. If a donor fails this check, the next donor
+  that registers is tried. The log names the band used for the transfer. When no
+  band can supply them, or Gaia is unavailable, the log says the Gaia check was
+  skipped and why, and only detected neighbours are excluded.
 - **Exit status.** `0` when every band was reduced, `1` when none was (or the
   input was invalid), and `3` when only some bands were reduced. The final
   `photometry PARTIAL FAILURE` / `photometry FAILED` line names each failed
@@ -1035,7 +1045,10 @@ with no matching frames counts as failed. A partial reduction exits with code 3 
 ## Testing
 
 `uv run pytest` runs the unit tests and the end-to-end tests on simulated
-nights. Two suites exercise the whole pipeline:
+nights. It never uploads to nova.astrometry.net, even with an API key
+configured: a test that reaches the real client fails at once. The live solve
+test is marked `astrometry_net` and runs only with
+`RUN_ASTROMETRY_NET_TESTS=1` and a key. Two suites exercise the whole pipeline:
 
 - **Simulated nights** (`tests/test_simulated_night.py`, marker
   `simulation`, about a minute, runs in CI). Seeded nights written by
