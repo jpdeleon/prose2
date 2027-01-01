@@ -2565,6 +2565,23 @@ def _add_target_donor(
     return True
 
 
+def _add_wcs_donor(
+    donors: list[cross_band.TargetDonor], band: str, ref, target_coord: SkyCoord | None
+) -> bool:
+    """Offer only the WCS of a band whose target was set with ``--tID``.
+
+    Its target was not measured by a WCS match, so it must not locate the
+    target elsewhere. Its WCS can still give another band's stars sky
+    positions for the Gaia neighbour check, which validates them (#152).
+    """
+    wcs = getattr(ref, "wcs", None)
+    if not _wcs_can_project(wcs, target_coord):
+        return False
+    field = np.array([s.coords for s in ref.sources], dtype=float)
+    donors.append(cross_band.TargetDonor(band, None, field, wcs))
+    return True
+
+
 def _target_pixel_override_for_band(
     manual_target_index: int | None,
     self_reference: bool,
@@ -2835,8 +2852,9 @@ def _nearby_gaia_source_indices(
     max_sep_arcsec: float,
     target_index: int,
     source_coords: SkyCoord | None = None,
-) -> list[int]:
-    """Detected-source indices with a close Gaia neighbour.
+) -> list[int] | None:
+    """Detected-source indices with a close Gaia neighbour, or ``None`` when
+    the screening failed (so it is not mistaken for "no neighbours").
 
     The detected sources are placed on the sky with ``ref.wcs``, or with
     ``source_coords`` when given (positions transferred from another band's
@@ -2860,7 +2878,7 @@ def _nearby_gaia_source_indices(
             coords = np.array([s.coords for s in ref.sources], dtype=float)
             source_coords = ref.wcs.pixel_to_world(*coords.T)
         if not _skycoord_has_finite_data(source_coords):
-            return []
+            return None
         gaia_coords = SkyCoord(gaia_df.ra.values, gaia_df.dec.values, unit="deg")
         match_idx, match_sep, _ = source_coords.match_to_catalog_sky(gaia_coords)
         match_sep_arcsec = np.asarray(np.atleast_1d(match_sep.arcsec), dtype=float)
@@ -2890,10 +2908,8 @@ def _nearby_gaia_source_indices(
                     nearby.append(int(src_idx))
         return sorted(set(nearby))
     except Exception as exc:  # noqa: BLE001
-        logger.warning(
-            f"nearby-star Gaia screening failed ({exc}); using detected-source fallback only"
-        )
-        return []
+        logger.warning(f"nearby-star Gaia screening failed ({exc})")
+        return None
 
 
 #: brightest stars whose transferred sky positions are checked against Gaia
@@ -3218,6 +3234,8 @@ def build_reference(
         )
     elif avoid_nearby_star is not None and gaia_df is None:
         gaia_check_skipped = "no Gaia catalog"
+    elif avoid_nearby_star is not None and gaia_df.empty:
+        gaia_check_skipped = "no Gaia source on the frame"
     logger.info(
         f"reference {Path(ref_file).name}: FWHM {float(ref.fwhm):.2f} px, "
         f"target idx {target_index}"
@@ -3261,6 +3279,9 @@ def build_reference(
             target_index,
             source_coords=neighbour_coords,
         )
+        if gaia_nearby is None:
+            gaia_nearby = []
+            gaia_check_skipped = "the Gaia screening failed"
         if gaia_check_skipped is not None:
             reason = gaia_check_skipped
             if not overlay_wcs_ok:
@@ -8389,7 +8410,10 @@ def _reduce(args, records, t0, explicit_bands):
             return abort(str(e))
 
     ref_wcs_ok_by_band: dict[str, bool] = {}
-    if self_reference and args.tID is None and target_coord is not None:
+    # --tID needs no target inference, but the Gaia neighbour check of a band
+    # without a WCS still borrows one from a band reduced before it (#152).
+    wants_solved_bands_first = args.tID is None or args.avoid_nearby_star is not None
+    if self_reference and wants_solved_bands_first and target_coord is not None:
         ref_wcs_ok_by_band = {
             band: _reference_file_has_usable_wcs(selected_ref_files[band], target_coord)
             for band in ordered_bands
@@ -8400,7 +8424,7 @@ def _reduce(args, records, t0, explicit_bands):
         if inferred_order != ordered_bands:
             ordered_bands = inferred_order
             logger.info(
-                "target ID inference: processing WCS-solved bands first "
+                "processing WCS-solved bands first "
                 f"({', '.join(b for b in ordered_bands if ref_wcs_ok_by_band.get(b, False))})"
             )
 
@@ -8637,6 +8661,8 @@ def _reduce(args, records, t0, explicit_bands):
                         f"[{band}] target pixel ({target_pos[0]:.1f}, {target_pos[1]:.1f}) "
                         "added for no-WCS inference"
                     )
+        elif self_reference and args.tID is not None:
+            _add_wcs_donor(target_donors, band, res["ref"], target_coord)
         if not self_reference and band == ref_band:
             ref_source_positions = np.array([s.coords for s in res["ref"].sources])
 

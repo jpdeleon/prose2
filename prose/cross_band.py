@@ -46,11 +46,12 @@ class ConflictingTargetsError(ValueError):
 
 @dataclass(frozen=True)
 class TargetDonor:
-    """A band whose target was located: its target and detected field, in
-    that band's detector pixels (brightest first)."""
+    """A band that helps others: its target and detected field, in that
+    band's detector pixels (brightest first). ``target`` is ``None`` when the
+    band offers only its WCS."""
 
     band: str
-    target: np.ndarray
+    target: np.ndarray | None
     field: np.ndarray
     #: the band's trusted WCS, which can give another band's stars sky
     #: positions through the registration (#152); ``None`` when not offered
@@ -146,6 +147,8 @@ def target_pixel_from_donors(
     their bands; ``None`` when none does."""
     predictions, bands = [], []
     for donor in donors:
+        if donor.target is None:
+            continue
         result = register_target(donor, coords, fwhm)
         if result is not None:
             predictions.append(result[0])
