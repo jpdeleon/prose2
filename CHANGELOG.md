@@ -1,5 +1,20 @@
 # Changelog
 
+## [3.13.0](https://github.com/jpdeleon/prose2/compare/v3.12.0...v3.13.0) (2027-01-02)
+
+
+### Features
+
+* **detection:** make --min_axis_ratio opt-in for run_photometry ([#84](https://github.com/jpdeleon/prose2/issues/84)) ([c2678a3](https://github.com/jpdeleon/prose2/commit/c2678a335785e9ff3de05a93787be50bc5a309a4))
+* **detection:** reject detections too compact for their peak ([#86](https://github.com/jpdeleon/prose2/issues/86)) ([#174](https://github.com/jpdeleon/prose2/issues/174)) ([dd077ad](https://github.com/jpdeleon/prose2/commit/dd077ad697af4a1f4d78c8074dd2412c9ea5525c))
+
+
+### Bug Fixes
+
+* **comparisons:** lend solved bands' WCS in --tID runs ([#152](https://github.com/jpdeleon/prose2/issues/152)) ([#180](https://github.com/jpdeleon/prose2/issues/180)) ([a684d0c](https://github.com/jpdeleon/prose2/commit/a684d0c53d6ec4e936e568f5d1d812cd0b05f7c5))
+* **comparisons:** run the Gaia neighbour check in bands without a WCS ([#152](https://github.com/jpdeleon/prose2/issues/152)) ([#173](https://github.com/jpdeleon/prose2/issues/173)) ([8364c80](https://github.com/jpdeleon/prose2/commit/8364c80baf3269e5122ac086ce8e8754e860718e))
+* **photometry:** drop frames broken by a telescope move mid-exposure ([#156](https://github.com/jpdeleon/prose2/issues/156)) ([#175](https://github.com/jpdeleon/prose2/issues/175)) ([6f5129b](https://github.com/jpdeleon/prose2/commit/6f5129bbc3b5cb5dd8868f2fb4ce1b394d4a2273))
+
 ## [3.12.0](https://github.com/jpdeleon/prose2/compare/v3.11.1...v3.12.0) (2026-12-27)
 
 
