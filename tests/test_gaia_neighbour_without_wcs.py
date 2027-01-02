@@ -7,6 +7,7 @@ through a solved band's WCS, by registering the two fields, and the check
 runs as usual; when that is impossible the log says the check was skipped.
 """
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -240,3 +241,81 @@ def test_build_reference_logs_that_the_gaia_check_was_skipped(
         "Gaia neighbour check for comparison stars skipped (reference has no "
         "usable WCS and no band with a trusted WCS to transfer from)" in caplog.text
     )
+
+
+def test_a_wcs_only_donor_gives_sky_positions_but_never_the_target(night):
+    donors = []
+    target = night.wcs.pixel_to_world(*night.field[0])
+
+    assert rp._add_wcs_donor(donors, "gp", _ref(night.field, night.wcs), target)
+    assert not rp._add_wcs_donor(donors, "ip", _ref(night.unsolved), target)
+
+    assert [d.band for d in donors] == ["gp"]
+    assert cross_band.target_pixel_from_donors(donors, night.unsolved, 5.0) is None
+    assert (
+        len(list(cross_band.sky_coords_from_donors(donors, night.unsolved, 5.0))) == 1
+    )
+
+
+def test_tid_run_reduces_solved_bands_first_and_offers_their_wcs(
+    tmp_path, monkeypatch, night
+):
+    """With --tID no band is identified by a WCS match, yet a solved band must
+    still lend its WCS to an unsolved one listed before it."""
+    from tests.test_audit55_fail_visibly import _run_two_band_main, _Stop
+
+    offered = {}
+
+    def run_band(band, *args, target_donors, outcome, **kwargs):
+        offered[band] = [(d.band, d.target) for d in target_donors]
+        outcome["identification_method"] = "explicit_index"
+        wcs = night.wcs if band == "ip" else None
+        return {"ref": _ref(night.field, wcs), "target_index": 0}
+
+    argv = _run_two_band_main(tmp_path, monkeypatch, run_band)
+    monkeypatch.setattr(
+        rp, "_reference_file_has_usable_wcs", lambda f, c: Path(f).name == "i.fits"
+    )
+    monkeypatch.setattr(rp, "_wcs_can_project", lambda wcs, coord: wcs is not None)
+
+    with pytest.raises(_Stop):
+        rp.main([*argv, "--tID", "0", "--avoid_nearby_star"])
+
+    assert list(offered) == ["ip", "gp"]
+    assert offered == {"ip": [], "gp": [("ip", None)]}
+
+
+@pytest.mark.parametrize("failure", ["exception", "non-finite", "no source"])
+def test_a_failed_gaia_screening_is_not_logged_as_done(
+    tmp_path, monkeypatch, caplog, night, failure
+):
+    from tests.scripts.test_run_photometry import _patch_ref_seq, _write_minimal_fits
+
+    def finite(coords):
+        if failure == "exception":
+            raise ValueError("bad catalog")
+        return failure != "non-finite"
+
+    _patch_ref_seq(monkeypatch)
+    gaia = night.gaia.iloc[:0] if failure == "no source" else night.gaia
+    monkeypatch.setattr(rp, "_wcs_can_project", lambda *a, **k: True)
+    monkeypatch.setattr(rp, "_gaia_catalog_df", lambda *a, **k: gaia)
+    monkeypatch.setattr(rp, "_skycoord_has_finite_data", finite)
+    monkeypatch.setattr(rp, "_nearby_detected_source_indices", lambda *a: [1])
+    build_wcs = property(lambda self: night.wcs, lambda self, value: None)
+    monkeypatch.setattr("prose.core.image.Image.wcs", build_wcs, raising=False)
+
+    with caplog.at_level("INFO", logger="prose_run_photometry"):
+        rp.build_reference(
+            _write_minimal_fits(tmp_path),
+            None,
+            target_index_override=0,
+            aper_radii=np.array([3.0, 4.0, 5.0]),
+            rin=8.0,
+            rout=12.0,
+            avoid_nearby_star=5.0,
+        )
+
+    assert "Gaia neighbour check for comparison stars skipped" in caplog.text
+    assert "px, detected)" in caplog.text
+    assert "Gaia+detected" not in caplog.text

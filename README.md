@@ -646,9 +646,11 @@ only when both the aperture radii and sky annulus radii are automatic.
   and that band's WCS gives its stars their sky positions. The positions are
   used only if at least half of the 30 brightest stars, and at least 6, have a
   Gaia source within 1.5 arcsec. If a donor fails this check, the next donor
-  that registers is tried. The log names the band used for the transfer. When no
-  band can supply them, or Gaia is unavailable, the log says the Gaia check was
-  skipped and why, and only detected neighbours are excluded.
+  that registers is tried. With `--tID`, every band whose WCS covers
+  `--target_coord` can be a donor, and solved bands are reduced first. The log
+  names the band used for the transfer. When no band can supply them, Gaia is
+  unavailable or the screening fails, the log says the Gaia check was skipped
+  and why, and only detected neighbours are excluded.
 - **Exit status.** `0` when every band was reduced, `1` when none was (or the
   input was invalid), and `3` when only some bands were reduced. The final
   `photometry PARTIAL FAILURE` / `photometry FAILED` line names each failed
