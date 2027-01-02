@@ -1889,6 +1889,7 @@ def test_run_band_relaxes_edge_exclusion_when_empty_comparisons(tmp_path, monkey
                                 self._fluxes = np.ones((2, 2, 5))
                                 self._time = np.arange(5)
                                 self.errors = None
+                                self.data = {}
 
                             def copy(self):
                                 return self

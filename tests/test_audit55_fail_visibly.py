@@ -360,6 +360,7 @@ def test_requested_band_outcomes(tmp_path, monkeypatch, n, code):
             peak_search_radius_unit=None,
             frames_total=None,
             frames_discarded=None,
+            frames_rejected=[],
         )
     for band in bands[n:]:
         assert records[band]["outcome"] == "failed"

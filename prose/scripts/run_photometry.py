@@ -89,7 +89,7 @@ from astroquery.mast import Mast
 from astroquery.simbad import Simbad
 from rich.progress import track
 
-from prose import FITSImage, Fluxes, Image, Sequence, blocks, datacube
+from prose import FITSImage, Fluxes, Image, Sequence, blocks, broken_frames, datacube
 from prose import __version__ as _PROSE_VERSION
 from prose.core.block import Block
 from prose.core.image import banzai_wcs_solved
@@ -2144,6 +2144,61 @@ def _auto_geometry_pix(
     return np.array([r_min]), rin, limit
 
 
+def _broken_frames_of(band: str, diff) -> np.ndarray:
+    """Mask of ``diff``'s frames broken by a telescope move or trail (#156):
+    their FWHM is a spike above the frames on both sides and their
+    differential flux a strong local outlier. Logged with the frame names."""
+    fwhm = getattr(diff, "data", {}).get("fwhm")
+    if fwhm is None or diff.time is None or len(diff.time) == 0:
+        return np.zeros(0 if diff.time is None else len(diff.time), dtype=bool)
+    order = np.argsort(diff.time, kind="stable")
+    broken = np.zeros(len(order), dtype=bool)
+    broken[order] = broken_frames.broken_frames(
+        np.asarray(fwhm)[order], np.asarray(diff.flux)[order]
+    )
+    if not broken.any():
+        return broken
+    names = _frame_names(diff, broken)
+    logger.warning(
+        f"[{band}] dropping {int(broken.sum())} frame(s) whose stars are over "
+        f"{broken_frames.FWHM_SPIKE_FACTOR:g}x wider than in the frames on both "
+        f"sides and whose flux is a >{broken_frames.FLUX_OUTLIER_SIGMA:g} sigma "
+        f"local outlier (telescope moved or trailed during the exposure): "
+        f"{', '.join(names)}"
+    )
+    return broken
+
+
+def _frame_names(diff, mask: np.ndarray) -> list[str]:
+    frames = getattr(diff, "data", {}).get("frame")
+    if frames is None:
+        return [f"{t:.6f}" for t in np.asarray(diff.time, dtype=float)[mask]]
+    return [str(f) for f in np.asarray(frames)[mask]]
+
+
+def _frames_kept(fluxes, diff, broken: np.ndarray) -> np.ndarray:
+    """Mask of ``fluxes``' frames other than ``diff``'s ``broken`` ones.
+
+    Match by row number (see :func:`_number_frames`), so duplicate basenames
+    and midpoints are safe.
+    """
+    return ~np.isin(fluxes.data["frame_index"], diff.data["frame_index"][broken])
+
+
+def _number_frames(fluxes: Fluxes) -> Fluxes:
+    """Copy of ``fluxes`` whose ``frame_index`` data is each frame's row.
+
+    Numbered after the photometry: a data block cannot do it, because every
+    image it sees is the only one of its run and has index 0. Fluxes without
+    times are returned as they are.
+    """
+    if fluxes.time is None:
+        return fluxes
+    out = fluxes.copy()
+    out.data = {**out.data, "frame_index": np.arange(len(out.time))}
+    return out
+
+
 def _record_frame_losses(band: str, phot, n_files: int, outcome: dict | None) -> None:
     """Record how many frames the photometry discarded; warn when it is many."""
     discards = getattr(phot, "discards", None) or {}
@@ -4179,20 +4234,44 @@ def run_band(
             band, fluxes, phot, ref.telescope, precision.scintillation
         )
 
-    diff = differential_photometry(
-        fluxes,
-        target_index,
-        cids=cids,
-        avoid_cids=mapped_avoid,
-        nan_imputation_method=nan_imputation_method,
-        keep_datacube=keep_datacube,
-        precision=precision,
-    )
+    def reduce(fluxes):
+        return differential_photometry(
+            fluxes,
+            target_index,
+            cids=cids,
+            avoid_cids=mapped_avoid,
+            nan_imputation_method=nan_imputation_method,
+            keep_datacube=keep_datacube,
+            precision=precision,
+        )
+
+    fluxes = _number_frames(fluxes)
+    diff = reduce(fluxes)
+    if diff is not None:
+        broken = _broken_frames_of(band, diff)
+        if broken.any():
+            if outcome is not None:
+                outcome["frames_rejected"] = [
+                    {"frame": name, "reason": broken_frames.REASON}
+                    for name in _frame_names(diff, broken)
+                ]
+            # Reduce again without them: comparison weights, the aperture
+            # choice and any datacube must not see the broken frames (#156).
+            diff = reduce(fluxes.mask(_frames_kept(fluxes, diff, broken)))
     if diff is None:
         logger.warning(f"[{band}] no valid frames after cleaning; skipping")
         if outcome is not None:
             outcome["failure_reason"] = "no valid frames after cleaning"
         return None
+    # Which measured frames the light curve holds. Kept apart from ``data``,
+    # whose entries become CSV columns.
+    rows, diff_rows = (
+        getattr(series, "data", {}).pop("frame_index", None)
+        for series in (fluxes, diff)
+    )
+    diff_frames = (
+        None if rows is None or diff_rows is None else np.isin(rows, diff_rows)
+    )
     _warn_if_edge_aperture(band, diff)
     if outcome is not None:
         comparisons = diff.comparisons
@@ -4265,6 +4344,7 @@ def run_band(
         files=files,
         fluxes=fluxes,
         diff=diff,
+        diff_frames=diff_frames,
         avoid_cids=mapped_avoid,
         target_index=target_index,
         ref_band_star_ids=ref_band_star_ids,
@@ -5527,9 +5607,11 @@ def plot_raw_flux(
         fluxes = band_results[band]["fluxes"]
         t = np.asarray(diff.time) - t0
 
-        jd_scale = band_results[band]["ref"].telescope.jd_scale
-        fluxes_time = normalize_time_to_jd(fluxes.time, jd_scale)
-        mask = np.isin(fluxes_time, diff.time)
+        mask = band_results[band].get("diff_frames")
+        if mask is None:
+            jd_scale = band_results[band]["ref"].telescope.jd_scale
+            fluxes_time = normalize_time_to_jd(fluxes.time, jd_scale)
+            mask = np.isin(fluxes_time, diff.time)
 
         comps = diff.comparisons
         stars = [diff.target]
@@ -7766,6 +7848,7 @@ def main(argv=None) -> int:
             peak_search_radius_unit=None,
             frames_total=None,
             frames_discarded=None,
+            frames_rejected=[],
             failure_reason=None,
         )
         for band in args.bands
