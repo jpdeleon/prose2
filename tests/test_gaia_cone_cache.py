@@ -1,6 +1,7 @@
 """#105: one raw Gaia cone per target, reused across instruments and epochs,
 propagated and trimmed to each frame at run time."""
 
+import functools
 import logging
 
 import numpy as np
@@ -54,10 +55,12 @@ class FakeGaia:
         self.catalog = _catalog() if catalog is None else catalog
         self.offline = offline
         self.radii_arcmin = []
+        self.timeouts = []
 
     def __call__(self, center, fov, *args, limit=10000, after_source_id=None, **kwargs):
         if self.offline:
             raise TimeoutError("Gaia archive timeout")
+        self.timeouts.append(kwargs["timeout"])
         radius = float(u.Quantity(fov, u.deg).value) / 2
         self.radii_arcmin.append(radius * 60)
         coords = SkyCoord(self.catalog.ra, self.catalog.dec, unit="deg")
@@ -85,6 +88,14 @@ def test_cone_is_queried_once_and_reused_for_a_smaller_request():
     assert len(gaia.radii_arcmin) == 1
     assert gaia.radii_arcmin[0] > 10.0  # queried with a margin
     pd.testing.assert_frame_equal(first, second)
+
+
+def test_cone_preserves_timeout_bound_by_the_caller():
+    gaia = FakeGaia()
+
+    gc.gaia_cone(TARGET, 4.0, functools.partial(gaia, timeout=300))
+
+    assert gaia.timeouts == [300]
 
 
 def test_a_wider_field_queries_again_and_then_serves_both():
@@ -122,6 +133,19 @@ def test_offline_without_any_cone_returns_none(caplog):
     with caplog.at_level(logging.WARNING):
         assert gc.gaia_cone(TARGET, 4.0, FakeGaia(offline=True)) is None
     assert "unavailable" in caplog.text
+    assert "TimeoutError: Gaia archive timeout" in caplog.text
+
+
+def test_empty_timeout_error_is_named_in_the_fallback_warning(caplog):
+    from concurrent.futures import TimeoutError as FutureTimeoutError
+
+    def timed_out(*args, **kwargs):
+        raise FutureTimeoutError()
+
+    with caplog.at_level(logging.WARNING):
+        assert gc.gaia_cone(TARGET, 4.0, timed_out) is None
+
+    assert "Gaia query unavailable (TimeoutError)" in caplog.text
 
 
 def test_failed_query_is_not_repeated_within_a_process():

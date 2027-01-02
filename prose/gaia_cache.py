@@ -22,6 +22,7 @@ hosts share the cache directory.
 
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 import os
@@ -78,6 +79,28 @@ _NAME = re.compile(
 #: per-process results, keyed by request, including failed queries (``None``)
 #: so an outage costs one timeout per process, not one per band
 _memory: dict[tuple, pd.DataFrame | None] = {}
+
+
+def _query_timeout(query):
+    """Return the timeout selected by *query*, or the cone-page default."""
+    keywords = getattr(query, "keywords", None)
+    if keywords is not None and "timeout" in keywords:
+        return keywords["timeout"]
+    try:
+        parameter = inspect.signature(query).parameters.get("timeout")
+    except (TypeError, ValueError):
+        parameter = None
+    if parameter is not None and parameter.default is not inspect.Parameter.empty:
+        return parameter.default
+    return CONE_PAGE_TIMEOUT_S
+
+
+def _exception_reason(exc):
+    """Include an exception type when its string representation is empty."""
+    message = str(exc).strip()
+    if message:
+        return f"{type(exc).__name__}: {message}"
+    return type(exc).__name__
 
 
 @dataclass(frozen=True)
@@ -186,13 +209,14 @@ def _query(
     service = None  # later pages start with the service that answered last
     release = None
     restarted = False
+    timeout = _query_timeout(query)
     while True:
         table = query(
             center,
             diameter,
             *CONE_COLUMNS,
             limit=CONE_PAGE_ROWS,
-            timeout=CONE_PAGE_TIMEOUT_S,
+            timeout=timeout,
             after_source_id=after,
             prefer=service,
         )
@@ -258,12 +282,16 @@ def _best_partial(cones, center, radius_arcmin, exc) -> pd.DataFrame | None:
         df = _read(cone)
         if df is not None:
             logger.warning(
-                f"Gaia query unavailable ({exc}); cached cone {cone.path.name} "
+                f"Gaia query unavailable ({_exception_reason(exc)}); cached cone "
+                f"{cone.path.name} "
                 f"covers only {cone.margin_arcmin(center):.1f} of the "
                 f"{radius_arcmin:.1f} arcmin needed"
             )
             return df
-    logger.warning(f"Gaia query unavailable ({exc}) and no cached cone covers it")
+    logger.warning(
+        f"Gaia query unavailable ({_exception_reason(exc)}) and no cached cone "
+        "covers it"
+    )
     return None
 
 
@@ -292,7 +320,8 @@ def gaia_cone(
             df = cached_legacy_gaia_cone(center, radius_arcmin)
             if df is not None:
                 logger.warning(
-                    f"Gaia query unavailable ({exc}); using a cached Gaia DR2 cone"
+                    f"Gaia query unavailable ({_exception_reason(exc)}); using a "
+                    "cached Gaia DR2 cone"
                 )
             else:
                 df = _best_partial(cones + legacy_cones(), center, radius_arcmin, exc)
