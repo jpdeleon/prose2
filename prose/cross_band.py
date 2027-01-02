@@ -12,10 +12,15 @@ with, :class:`prose.blocks.geometry.ComputeTransformTwirl`), and the donor's
 target is carried through the fitted affine transform. A registration counts
 only when enough field stars agree, so an unrelated or sparse field gives
 ``None`` instead of a guess.
+
+The same registration also gives a band without a trusted WCS the sky
+positions of its stars through a donor's WCS, so the Gaia neighbour check can
+still run there (#152).
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -47,6 +52,9 @@ class TargetDonor:
     band: str
     target: np.ndarray
     field: np.ndarray
+    #: the band's trusted WCS, which can give another band's stars sky
+    #: positions through the registration (#152); ``None`` when not offered
+    wcs: object | None = None
 
 
 def match_tolerance(fwhm: float) -> float:
@@ -55,18 +63,15 @@ def match_tolerance(fwhm: float) -> float:
     return max(MATCH_TOLERANCE_PX, MATCH_TOLERANCE_FWHM * fwhm)
 
 
-def register_target(
-    donor: TargetDonor, coords: np.ndarray, fwhm: float
-) -> tuple[np.ndarray, int] | None:
-    """Donor's target in ``coords``' pixels and the field stars that agree.
-
-    ``coords`` are this band's detections, brightest first. Returns ``None``
-    when the fields do not register with at least
-    :data:`MIN_REGISTERED_STARS` matching stars.
-    """
+def _register(
+    field: np.ndarray, coords: np.ndarray, fwhm: float
+) -> tuple[np.ndarray, np.ndarray, int] | None:
+    """Affine map from ``field`` pixels to ``coords`` pixels: its linear part,
+    its shift and the field stars that land on a detection, or ``None`` when
+    fewer than :data:`MIN_REGISTERED_STARS` agree."""
     from prose.blocks.geometry import ComputeTransformTwirl
 
-    field = np.asarray(donor.field, dtype=float).reshape(-1, 2)
+    field = np.asarray(field, dtype=float).reshape(-1, 2)
     coords = np.asarray(coords, dtype=float).reshape(-1, 2)
     if min(len(field), len(coords)) < MIN_DETECTIONS:
         return None
@@ -84,8 +89,54 @@ def register_target(
     matched = int(np.unique(index[distance <= tolerance]).size)
     if matched < MIN_REGISTERED_STARS:
         return None
+    return linear, shift, matched
+
+
+def register_target(
+    donor: TargetDonor, coords: np.ndarray, fwhm: float
+) -> tuple[np.ndarray, int] | None:
+    """Donor's target in ``coords``' pixels and the field stars that agree.
+
+    ``coords`` are this band's detections, brightest first. Returns ``None``
+    when the fields do not register with at least
+    :data:`MIN_REGISTERED_STARS` matching stars.
+    """
+    registered = _register(donor.field, coords, fwhm)
+    if registered is None:
+        return None
+    linear, shift, matched = registered
     target = linear @ np.asarray(donor.target, dtype=float) + shift
     return target, matched
+
+
+def sky_coords_from_donors(
+    donors: list[TargetDonor], coords: np.ndarray, fwhm: float
+) -> Iterator[tuple[object, str, int]]:
+    """Yield sky positions of this band's detections through each donor WCS.
+
+    Each detection is carried back into the donor's pixels with the inverse
+    of the registration and projected with the donor's WCS. Each result
+    contains the finite positions (a ``SkyCoord``), the donor band and the
+    number of matching field stars.
+    """
+    coords = np.asarray(coords, dtype=float).reshape(-1, 2)
+    for donor in donors:
+        if donor.wcs is None:
+            continue
+        registered = _register(donor.field, coords, fwhm)
+        if registered is None:
+            continue
+        linear, shift, matched = registered
+        try:
+            donor_pixels = (coords - shift) @ np.linalg.inv(linear).T
+            sky = donor.wcs.pixel_to_world(donor_pixels[:, 0], donor_pixels[:, 1])
+            finite = np.all(np.isfinite(sky.ra.deg)) and np.all(
+                np.isfinite(sky.dec.deg)
+            )
+        except (ValueError, np.linalg.LinAlgError, AttributeError):
+            continue
+        if finite:
+            yield sky, donor.band, matched
 
 
 def target_pixel_from_donors(

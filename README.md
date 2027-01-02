@@ -297,7 +297,7 @@ for that run and preserves any existing disk cache for a later offline run.
 | Input / output | `--data_dir`, `--results_dir`, `--glob`, `--overwrite` |
 | Bands & reference | `--bands`, `--ref_band`, `--refid`, `--ref_select`, `--ref_select_top_k` |
 | Apertures | `--annulus_gap`, `--annulus_pix`, `--aper_radii`, `--annulus`, `--aper_unit` (see below) |
-| Detection / PSF / alignment | `--min_star_separation`, `--min_star_area`, `--max_num_stars`, `--n_stars_align`, `--cutout_size`, `--centroid_method`, `--ccd_trim` |
+| Detection / PSF / alignment | `--min_star_separation`, `--min_star_area`, `--min_axis_ratio`, `--max_num_stars`, `--n_stars_align`, `--cutout_size`, `--centroid_method`, `--ccd_trim` |
 | Time & plots | `--use_barycorrpy`, `--bin_size_minutes`, `--plot_gaia_sources`, `--gif`, `--gif_stride` |
 | Light-curve cleaning | `--sig_bkg`, `--sig_fwhm`, `--sig_dx`, `--sig_dy`, `--sig_flux`, `--flux_poly_deg` |
 | Flux errors | `--scintillation [C_Y]` (see [Scintillation](#scintillation)) |
@@ -660,6 +660,16 @@ only when both the aperture radii and sky annulus radii are automatic.
   overlay), it accepts only a row within 2 arcsec of the target, never just
   the nearest one; with no such row, aperture sizing falls back to FWHM-only
   geometry and the nearby-stars table is left empty, each with a warning.
+- **Gaia neighbours in a band without a WCS.** With `--avoid_nearby_star`,
+  comparison stars with a bright Gaia neighbour are rejected. A band whose
+  reference has no usable WCS (e.g. BANZAI `WCSERR=4`) still gets this check.
+  Its detected field is registered onto a band whose WCS located the target,
+  and that band's WCS gives its stars their sky positions. The positions are
+  used only if at least half of the 30 brightest stars, and at least 6, have a
+  Gaia source within 1.5 arcsec. If a donor fails this check, the next donor
+  that registers is tried. The log names the band used for the transfer. When no
+  band can supply them, or Gaia is unavailable, the log says the Gaia check was
+  skipped and why, and only detected neighbours are excluded.
 - **Exit status.** `0` when every band was reduced, `1` when none was (or the
   input was invalid), and `3` when only some bands were reduced. The final
   `photometry PARTIAL FAILURE` / `photometry FAILED` line names each failed
@@ -983,6 +993,18 @@ Calibration preserves finite negative pixel values, including valid bias/dark-su
 
 Sky annuli use only finite on-detector pixels; empty sky regions yield invalid measurements. Background subtraction uses the aperture area actually overlapping the image. Aperture metadata flags truncation: correct sky subtraction does not recover stellar light lost off the detector.
 
+### Rejecting trails and elongated detections
+
+`run_photometry --min_axis_ratio R` (and the `min_axis_ratio` argument of `PointSourceDetection`, `AutoSourceDetection` and `TraceDetection`) rejects detections whose thresholded region has a minor/major axis ratio below `R`. That removes meteor, satellite and airplane streaks and other elongated non-stars, in the reference catalog and in every per-frame detection. The CLI and detection blocks default to 0, which disables this filter. Pass `--min_axis_ratio 0.1` (or `--min-axis-ratio 0.1`) to enable it. Removals from each reference catalog are logged at INFO: the 5 brightest with position, b/a, peak and area (a real streak is usually the brightest), and a count of the rest. On Sinistro frames the rest are typically one-pixel-wide strips along the detector edges (b/a 0), which never reach the catalog anyway. Per-frame removals are logged at DEBUG, and a WARNING is raised when a cut removes at least 3 detections and more than a quarter of a frame's candidates, which usually means real stars are trailed or defocused below the cut. One-pixel-wide edge strips do not count toward that warning.
+
+Example: in the Sinistro run of TOI-942 b on 2026-11-15 (`1m0-10`, `rp`, reference `cpt1m010-fa14-20261115-0100`, FWHM 8.7 px), catalog star 15 was a meteor streak with b/a 0.08, while every real star had 0.83–0.97. With `--min_axis_ratio 0.1` the streak is dropped and stars 0–14, including the target (6), keep their indices. Later stars move up one index, and the next-brightest star fills the freed slot.
+
+When you change the axis-ratio threshold, regenerate the numbered reference chart with that threshold before reusing `--tID`, `--cID`, or `--avoid_cids`.
+
+Poor tracking smears real stars too. In the MuSCAT2 run of K2-136c on 2026-11-15, every star is elongated: per-band reference catalogs have b/a 0.24–0.85 (median 0.43–0.55), and across 122 sampled frames in four bands the lowest real detections had 0.20–0.24. The lowest of all, at 0.20, was two stars blended along the smear. A streak in one gp frame measured 0.09. Cuts of 0.1 and 0.15 removed only that streak, while 0.2 also removed the blended pair. At 0.3 the reference catalogs already lose a blended pair or faint stars, and at 0.5 about half of each catalog is dropped.
+
+A threshold of 0.1 rejected both observed streaks (0.08–0.09) and retained the lowest measured real detection (0.20). Do not raise it for badly tracked data, and keep it low for defocused data: the ratio is measured on the thresholded region rather than the true PSF, and a faint donut can pass the threshold only as a partial arc. Compact cosmic rays are not elongated and are not caught by this cut (#86).
+
 ### Sparse-field comparison selection
 
 Automatic differential photometry supports a single valid comparison, including a constant comparison. The ensemble search excludes the target and retains the best evaluated set even when improvement continues through the last candidate. No valid comparison raises a descriptive error.
@@ -1048,7 +1070,10 @@ with no matching frames counts as failed. A partial reduction exits with code 3 
 ## Testing
 
 `uv run pytest` runs the unit tests and the end-to-end tests on simulated
-nights. Two suites exercise the whole pipeline:
+nights. It never uploads to nova.astrometry.net, even with an API key
+configured: a test that reaches the real client fails at once. The live solve
+test is marked `astrometry_net` and runs only with
+`RUN_ASTROMETRY_NET_TESTS=1` and a key. Two suites exercise the whole pipeline:
 
 - **Simulated nights** (`tests/test_simulated_night.py`, marker
   `simulation`, about a minute, runs in CI). Seeded nights written by

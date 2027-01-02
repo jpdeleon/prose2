@@ -297,6 +297,8 @@ _HEADER_SCORE_WEIGHTS = {
 }
 CCD_TRIM_SIZE_YX = (0, 0)  # trim image edges [pix]
 MIN_STAR_AREA = 20  # min detected-source area [pix]
+MIN_AXIS_RATIO = 0.0  # min minor/major axis ratio of detections (0 = off)
+AXIS_RATIO_LOG_MAX = 5  # brightest axis-ratio rejections listed in the log
 MIN_STAR_SEPARATION = 10  # min separation between sources [pix]
 ALIGN_DISCARD_TOLERANCE = 0.4  # cross-filter alignments can share <50% top sources
 FRAME_LOSS_WARN_FRACTION = 0.1  # warn when more frames than this are discarded
@@ -782,6 +784,17 @@ def parse_aper_grid(s: str) -> np.ndarray:
     return lo + dr * np.arange(n + 1)
 
 
+def parse_unit_interval(s: str) -> float:
+    """Parse a float in ``[0, 1]`` (``--min_axis_ratio``)."""
+    try:
+        value = float(s)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"expected a number, got {s!r}") from exc
+    if not 0.0 <= value <= 1.0:
+        raise argparse.ArgumentTypeError(f"must be in [0, 1], got {s!r}")
+    return value
+
+
 def parse_pair(s: str) -> tuple[float, float]:
     """Parse ``"RIN,ROUT"`` into a validated ``(rin, rout)`` tuple."""
     try:
@@ -1050,6 +1063,29 @@ class SelectSourceIndices(Block):
 # --------------------------- reference building ---------------------------
 
 
+def _log_axis_ratio_rejections(image, min_axis_ratio: float, label: str) -> None:
+    """Log the elongated detections ``--min_axis_ratio`` removed from ``image``.
+
+    Reads the records ``PointSourceDetection`` stores in
+    ``image.computed["axis_ratio_rejected"]``; logs nothing when there are none.
+    """
+    rejected = image.computed.get("axis_ratio_rejected") or []
+    if not rejected:
+        return
+    brightest = sorted(rejected, key=lambda d: d["peak"], reverse=True)
+    details = ", ".join(
+        f"({d['x']:.0f}, {d['y']:.0f}) b/a={d['axis_ratio']:.2f} "
+        f"peak={d['peak']:.0f} area={d['area']:.0f}"
+        for d in brightest[:AXIS_RATIO_LOG_MAX]
+    )
+    if len(brightest) > AXIS_RATIO_LOG_MAX:
+        details += f", and {len(brightest) - AXIS_RATIO_LOG_MAX} more"
+    logger.info(
+        f"[{label}] min_axis_ratio={min_axis_ratio:g} removed {len(rejected)} "
+        f"elongated detection(s) (streaks?): {details}"
+    )
+
+
 def _photometry_centroid_block(
     method: str, ref, sample_files=(), alignment_blocks=None
 ):
@@ -1126,6 +1162,7 @@ def reference_sequence(
     centroid_method: str = CENTROID_METHOD,
     source_indices: list[int] | None = None,
     require_alignment: bool = False,
+    min_axis_ratio: float = MIN_AXIS_RATIO,
 ) -> Sequence:
     """Calibration sequence run on the per-band reference frame.
 
@@ -1144,6 +1181,7 @@ def reference_sequence(
             blocks.PointSourceDetection(
                 n=n_detect,
                 min_area=min_area,
+                min_axis_ratio=min_axis_ratio,
                 min_separation=min_star_separation,
             ),
             SelectSourceIndices(source_indices),
@@ -2604,7 +2642,9 @@ def _add_target_donor(
             f"[{band}] WCS-located target agrees with the {','.join(bands)}-band "
             f"target registered onto this band ({distance:.1f} px)"
         )
-    donors.append(cross_band.TargetDonor(band, target_pos, field))
+    donors.append(
+        cross_band.TargetDonor(band, target_pos, field, getattr(ref, "wcs", None))
+    )
     return True
 
 
@@ -2877,8 +2917,13 @@ def _nearby_gaia_source_indices(
     gaia_df,
     max_sep_arcsec: float,
     target_index: int,
+    source_coords: SkyCoord | None = None,
 ) -> list[int]:
     """Detected-source indices with a close Gaia neighbour.
+
+    The detected sources are placed on the sky with ``ref.wcs``, or with
+    ``source_coords`` when given (positions transferred from another band's
+    WCS, #152).
 
     A matched source is rejected when another Gaia source lies within
     ``max_sep_arcsec`` and is bright enough to contribute at least ~10% of the
@@ -2889,13 +2934,14 @@ def _nearby_gaia_source_indices(
     if (
         gaia_df is None
         or not len(gaia_df)
-        or getattr(ref, "wcs", None) is None
+        or (source_coords is None and getattr(ref, "wcs", None) is None)
         or len(ref.sources) < 2
     ):
         return []
     try:
-        coords = np.array([s.coords for s in ref.sources], dtype=float)
-        source_coords = ref.wcs.pixel_to_world(*coords.T)
+        if source_coords is None:
+            coords = np.array([s.coords for s in ref.sources], dtype=float)
+            source_coords = ref.wcs.pixel_to_world(*coords.T)
         if not _skycoord_has_finite_data(source_coords):
             return []
         gaia_coords = SkyCoord(gaia_df.ra.values, gaia_df.dec.values, unit="deg")
@@ -2933,6 +2979,82 @@ def _nearby_gaia_source_indices(
         return []
 
 
+#: brightest stars whose transferred sky positions are checked against Gaia
+TRANSFERRED_WCS_CHECK_STARS = 30
+#: fraction of those that must have a Gaia source within
+#: AVOID_NEARBY_STAR_MATCH_ARCSEC for the transferred positions to be used
+TRANSFERRED_WCS_MIN_MATCH_FRACTION = 0.5
+
+
+def _transferred_gaia_neighbour_inputs(ref, target_donors, target_coord, pixel_scale):
+    """Gaia rows and source sky positions for the neighbour check of a band
+    without a usable WCS, taken from a band whose WCS is trusted (#152).
+
+    This band's detections are registered onto a donor band's field and
+    projected with its WCS, then checked against Gaia: enough of the
+    brightest stars must have a Gaia source within the neighbour check's own
+    match radius. Returns ``(gaia_df, source_coords, None)``, or
+    ``(None, None, reason)`` when the positions cannot be transferred.
+    """
+    if not target_donors or not any(d.wcs is not None for d in target_donors):
+        return None, None, "no band with a trusted WCS to transfer from"
+    coords = np.array([s.coords for s in ref.sources], dtype=float)
+    transfers = cross_band.sky_coords_from_donors(
+        target_donors, coords, getattr(ref, "fwhm", np.nan)
+    )
+    bands = ",".join(d.band for d in target_donors if d.wcs is not None)
+    skip_reason = f"the {bands}-band field(s) do not register onto this band"
+    best_match = -1
+    gaia_df = gaia_coords = None
+    for source_coords, band, registered in transfers:
+        if target_coord is None or gaia_coords is None:
+            center = target_coord
+            if center is None:
+                center = SkyCoord(
+                    float(np.median(source_coords.ra.deg)),
+                    float(np.median(source_coords.dec.deg)),
+                    unit="deg",
+                )
+            rows = _frame_gaia_rows(ref, center, pixel_scale)
+            gaia_df = (
+                _gaia_df_at_epoch(rows, _observation_time(ref))
+                if rows is not None
+                else None
+            )
+            if gaia_df is None or gaia_df.empty:
+                if target_coord is not None:
+                    return None, None, "no Gaia catalog"
+                if best_match < 0:
+                    skip_reason = "no Gaia catalog"
+                continue
+            gaia_coords = SkyCoord(
+                gaia_df.ra.to_numpy(), gaia_df.dec.to_numpy(), unit="deg"
+            )
+
+        n_check = min(len(source_coords), TRANSFERRED_WCS_CHECK_STARS)
+        _, sep, _ = source_coords[:n_check].match_to_catalog_sky(gaia_coords)
+        matched = int(np.sum(sep.arcsec <= AVOID_NEARBY_STAR_MATCH_ARCSEC))
+        needed = max(
+            cross_band.MIN_REGISTERED_STARS,
+            int(np.ceil(TRANSFERRED_WCS_MIN_MATCH_FRACTION * n_check)),
+        )
+        if matched >= needed:
+            logger.info(
+                f"Gaia neighbour check uses sky positions transferred from the "
+                f"{band}-band WCS ({registered} registered stars; {matched}/{n_check} "
+                f"of the brightest match Gaia within "
+                f"{AVOID_NEARBY_STAR_MATCH_ARCSEC:g} arcsec)"
+            )
+            return gaia_df, source_coords, None
+        if matched > best_match:
+            best_match = matched
+            skip_reason = (
+                f"positions transferred from the {band}-band WCS match Gaia for "
+                f"only {matched}/{n_check} of the brightest stars"
+            )
+    return None, None, skip_reason
+
+
 def build_reference(
     ref_file,
     target_coord,
@@ -2958,6 +3080,7 @@ def build_reference(
     source_indices: list[int] | None = None,
     require_alignment: bool = False,
     target_donors: list[cross_band.TargetDonor] | None = None,
+    min_axis_ratio: float = MIN_AXIS_RATIO,
 ):
     """Build the reference image, target index and aperture geometry.
 
@@ -3032,11 +3155,13 @@ def build_reference(
         min_star_separation=min_star_separation,
         cutout_size=CUTOUT_SIZE if cutout_size is None else cutout_size,
         min_area=min_area,
+        min_axis_ratio=min_axis_ratio,
         bad_pixel_map=bad_pixel_map,
         centroid_method=centroid_method,
         source_indices=source_indices,
         require_alignment=require_alignment,
     ).run(ref, show_progress=False)
+    _log_axis_ratio_rejections(ref, min_axis_ratio, f"{Path(ref_file).name} reference")
     ref, cutout_size = adapt_cutout_size(ref, cutout_size, centroid_method)
 
     rejected_wcs = None
@@ -3168,6 +3293,17 @@ def build_reference(
         not aper_radii_was_custom or plot_gaia_sources or avoid_nearby_star is not None
     ) and overlay_wcs_ok:
         gaia_df = _gaia_catalog_df(ref, target_index, target_coord, pixel_scale)
+    # Without its own WCS a band can still check comparison stars against Gaia
+    # through a solved band's WCS (#152); these inputs serve only that check.
+    neighbour_gaia_df, neighbour_coords, gaia_check_skipped = gaia_df, None, None
+    if avoid_nearby_star is not None and not overlay_wcs_ok:
+        neighbour_gaia_df, neighbour_coords, gaia_check_skipped = (
+            _transferred_gaia_neighbour_inputs(
+                ref, target_donors, target_coord, pixel_scale
+            )
+        )
+    elif avoid_nearby_star is not None and gaia_df is None:
+        gaia_check_skipped = "no Gaia catalog"
     logger.info(
         f"reference {Path(ref_file).name}: FWHM {float(ref.fwhm):.2f} px, "
         f"target idx {target_index}"
@@ -3205,11 +3341,23 @@ def build_reference(
             ref, nearby_sep_pix, target_index
         )
         gaia_nearby = _nearby_gaia_source_indices(
-            ref, gaia_df, nearby_sep_arcsec, target_index
+            ref,
+            neighbour_gaia_df,
+            nearby_sep_arcsec,
+            target_index,
+            source_coords=neighbour_coords,
         )
+        if gaia_check_skipped is not None:
+            reason = gaia_check_skipped
+            if not overlay_wcs_ok:
+                reason = f"reference has no usable WCS and {reason}"
+            logger.warning(
+                f"Gaia neighbour check for comparison stars skipped ({reason}); "
+                "only detected neighbours are excluded"
+            )
         nearby_cids = sorted(set(detected_nearby) | set(gaia_nearby))
         if nearby_cids:
-            mode = "Gaia+detected" if gaia_nearby else "detected"
+            mode = "detected" if gaia_check_skipped is not None else "Gaia+detected"
             logger.info(
                 f"nearby-star exclusion ({nearby_sep_arcsec:.2f} arcsec = "
                 f"{nearby_sep_pix:.1f} px, {mode}): {len(nearby_cids)} "
@@ -3262,6 +3410,7 @@ def photometry_sequence(
     workers: int | None = None,
     chunksize: int = 1,
     centroid_sample_files=(),
+    min_axis_ratio: float = MIN_AXIS_RATIO,
 ) -> SequenceParallel:
     """Parallel per-image photometry sequence (mirrors the notebook).
 
@@ -3288,6 +3437,7 @@ def photometry_sequence(
             blocks.PointSourceDetection(
                 n=max_num_stars,
                 min_area=min_area,
+                min_axis_ratio=min_axis_ratio,
                 min_separation=min_star_separation,
                 min_sources=2,
             ),
@@ -3519,7 +3669,13 @@ def _warp_onto_reference(image, shared_ref):
 
 
 def _frame_alignment_sequence(
-    *, ccd_trim_size_yx, max_num_stars, min_star_separation, min_area, bad_pixel_map
+    *,
+    ccd_trim_size_yx,
+    max_num_stars,
+    min_star_separation,
+    min_area,
+    bad_pixel_map,
+    min_axis_ratio=MIN_AXIS_RATIO,
 ) -> Sequence:
     """Lightweight detection sequence for solving a frame's alignment transform
     (mirrors ``plot_alignment``): trim, mask bad pixels, detect sources. Only
@@ -3531,7 +3687,10 @@ def _frame_alignment_sequence(
             blocks.Trim(ccd_trim_size_yx),
             MaskBadPixels(bad_pixel_map),
             blocks.PointSourceDetection(
-                n=max_num_stars, min_area=min_area, min_separation=min_star_separation
+                n=max_num_stars,
+                min_area=min_area,
+                min_separation=min_star_separation,
+                min_axis_ratio=min_axis_ratio,
             ),
         ]
     )
@@ -3547,6 +3706,7 @@ def _build_display_reference(
     cutout_size,
     min_area,
     bad_pixel_map,
+    min_axis_ratio=MIN_AXIS_RATIO,
     n_stack: int = 1,
 ):
     """Per-band display reference *on the shared reference grid*, built from THIS
@@ -3575,6 +3735,7 @@ def _build_display_reference(
         max_num_stars=max_num_stars,
         min_star_separation=min_star_separation,
         min_area=min_area,
+        min_axis_ratio=min_axis_ratio,
         bad_pixel_map=bad_pixel_map,
     )
     for f in _select_stack_frames(files, n_stack):
@@ -3624,6 +3785,7 @@ def _band_saturation_indices(
     min_star_separation,
     min_area,
     bad_pixel_map,
+    min_axis_ratio=MIN_AXIS_RATIO,
 ):
     """Screen shared IDs on one native band frame, without resampling pixels.
 
@@ -3649,6 +3811,7 @@ def _band_saturation_indices(
         max_num_stars=max_num_stars,
         min_star_separation=min_star_separation,
         min_area=min_area,
+        min_axis_ratio=min_axis_ratio,
         bad_pixel_map=bad_pixel_map,
     ).run(image, show_progress=False)
     blocks.ComputeTransformTwirl(ref, n=max_num_stars).run(image)
@@ -3743,6 +3906,7 @@ def run_band(
     precision: PrecisionOptions | None = None,
     outcome: dict | None = None,
     target_donors: list[cross_band.TargetDonor] | None = None,
+    min_axis_ratio: float = MIN_AXIS_RATIO,
 ):
     """Full reduction for a single band. Returns a result dict or ``None``.
     PIXSCALE and saturation are read from the reference image header
@@ -3778,6 +3942,7 @@ def run_band(
         target_pixel_fallback=target_pixel_fallback,
         target_donors=target_donors,
         min_area=min_area,
+        min_axis_ratio=min_axis_ratio,
         plot_gaia_sources=plot_gaia_sources,
         edge_margin=edge_margin,
         avoid_nearby_star=avoid_nearby_star,
@@ -3971,6 +4136,7 @@ def run_band(
         n_stars_align=n_stars_align,
         target_index=target_index,
         min_area=min_area,
+        min_axis_ratio=min_axis_ratio,
         bad_pixel_map=bad_pixel_map,
         centroid_method=centroid_method,
     )
@@ -3988,6 +4154,7 @@ def run_band(
             max_num_stars=max_num_stars,
             min_star_separation=min_star_separation,
             min_area=min_area,
+            min_axis_ratio=min_axis_ratio,
             bad_pixel_map=bad_pixel_map,
         )
     else:
@@ -4127,6 +4294,7 @@ def run_band(
             min_star_separation=min_star_separation,
             cutout_size=cutout_size,
             min_area=min_area,
+            min_axis_ratio=min_axis_ratio,
             bad_pixel_map=bad_pixel_map,
             n_stack=display_stack_nframes,
         )
@@ -5209,6 +5377,7 @@ def plot_alignment(
     n_stars_align: int | None = None,
     min_area: int = MIN_STAR_AREA,
     cmap: str = "Greys",
+    min_axis_ratio: float = MIN_AXIS_RATIO,
 ) -> None:
     """Overlay the reference image with an aligned later frame (best effort)."""
     if n_stars_align is None:
@@ -5234,6 +5403,7 @@ def plot_alignment(
                 blocks.PointSourceDetection(
                     n=max_num_stars,
                     min_area=min_area,
+                    min_axis_ratio=min_axis_ratio,
                     min_separation=min_star_separation,
                 ),
                 # FilterPointSources(),
@@ -7227,6 +7397,17 @@ def parse_args(argv=None) -> argparse.Namespace:
         help="Minimum area in pixels of detected sources (default: %(default)s).",
     )
     ap.add_argument(
+        "--min_axis_ratio",
+        "--min-axis-ratio",
+        type=parse_unit_interval,
+        default=MIN_AXIS_RATIO,
+        dest="min_axis_ratio",
+        help="Minimum minor/major axis ratio in [0, 1] of detected sources; "
+        "rejects meteor, satellite and cosmic-ray streaks; removals from the "
+        "reference catalog are logged. 0 disables the cut "
+        "(default: %(default)s).",
+    )
+    ap.add_argument(
         "--max_num_stars",
         "--max-num-stars",
         type=int,
@@ -8280,6 +8461,7 @@ def _reduce(args, records, t0, explicit_bands):
                             min_star_separation=args.min_star_separation,
                             cutout_size=args.cutout_size or CUTOUT_SIZE,
                             min_area=args.min_star_area,
+                            min_axis_ratio=args.min_axis_ratio,
                             bad_pixel_map=bad_pixel_map,
                             centroid_method=args.centroid_method,
                         ),
@@ -8467,6 +8649,7 @@ def _reduce(args, records, t0, explicit_bands):
                 avoid_cids=args.avoid_cids,
                 ref_source_positions=ref_source_positions,
                 min_area=args.min_star_area,
+                min_axis_ratio=args.min_axis_ratio,
                 plot_gaia_sources=args.plot_gaia_sources,
                 edge_margin=args.edge_margin,
                 avoid_nearby_star=args.avoid_nearby_star,
@@ -8684,6 +8867,7 @@ def _reduce(args, records, t0, explicit_bands):
                 min_star_separation=args.min_star_separation,
                 n_stars_align=args.n_stars_align,
                 min_area=args.min_star_area,
+                min_axis_ratio=args.min_axis_ratio,
                 cmap=args.cmap,
             )
             plot_cutouts(
