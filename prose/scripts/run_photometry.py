@@ -298,6 +298,7 @@ _HEADER_SCORE_WEIGHTS = {
 CCD_TRIM_SIZE_YX = (0, 0)  # trim image edges [pix]
 MIN_STAR_AREA = 20  # min detected-source area [pix]
 MIN_AXIS_RATIO = 0.0  # min minor/major axis ratio of detections (0 = off)
+MIN_AREA_SIGMA = 0.0  # sigma below the area-peak relation to reject (0 = off)
 AXIS_RATIO_LOG_MAX = 5  # brightest axis-ratio rejections listed in the log
 MIN_STAR_SEPARATION = 10  # min separation between sources [pix]
 ALIGN_DISCARD_TOLERANCE = 0.4  # cross-filter alignments can share <50% top sources
@@ -795,6 +796,17 @@ def parse_unit_interval(s: str) -> float:
     return value
 
 
+def parse_nonnegative(s: str) -> float:
+    """Parse a finite float >= 0 (``--min_area_sigma``)."""
+    try:
+        value = float(s)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"expected a number, got {s!r}") from exc
+    if not (np.isfinite(value) and value >= 0):
+        raise argparse.ArgumentTypeError(f"must be finite and >= 0, got {s!r}")
+    return value
+
+
 def parse_pair(s: str) -> tuple[float, float]:
     """Parse ``"RIN,ROUT"`` into a validated ``(rin, rout)`` tuple."""
     try:
@@ -1086,6 +1098,23 @@ def _log_axis_ratio_rejections(image, min_axis_ratio: float, label: str) -> None
     )
 
 
+def _log_compact_rejections(image, min_area_sigma: float, label: str) -> None:
+    """Log the detections ``--min_area_sigma`` removed from ``image`` as too
+    compact for their peak (cosmic rays?), from
+    ``image.computed["compact_rejected"]``; nothing when there are none."""
+    rejected = image.computed.get("compact_rejected") or []
+    if not rejected:
+        return
+    details = ", ".join(
+        f"({d['x']:.0f}, {d['y']:.0f}) peak={d['peak']:.0f} area={d['area']:.0f}"
+        for d in sorted(rejected, key=lambda d: d["peak"], reverse=True)
+    )
+    logger.info(
+        f"[{label}] min_area_sigma={min_area_sigma:g} removed {len(rejected)} "
+        f"detection(s) too compact for their peak (cosmic rays?): {details}"
+    )
+
+
 def _photometry_centroid_block(
     method: str, ref, sample_files=(), alignment_blocks=None
 ):
@@ -1163,6 +1192,7 @@ def reference_sequence(
     source_indices: list[int] | None = None,
     require_alignment: bool = False,
     min_axis_ratio: float = MIN_AXIS_RATIO,
+    min_area_sigma: float = MIN_AREA_SIGMA,
 ) -> Sequence:
     """Calibration sequence run on the per-band reference frame.
 
@@ -1182,6 +1212,7 @@ def reference_sequence(
                 n=n_detect,
                 min_area=min_area,
                 min_axis_ratio=min_axis_ratio,
+                min_area_sigma=min_area_sigma,
                 min_separation=min_star_separation,
             ),
             SelectSourceIndices(source_indices),
@@ -3107,6 +3138,7 @@ def build_reference(
     require_alignment: bool = False,
     target_donors: list[cross_band.TargetDonor] | None = None,
     min_axis_ratio: float = MIN_AXIS_RATIO,
+    min_area_sigma: float = MIN_AREA_SIGMA,
 ):
     """Build the reference image, target index and aperture geometry.
 
@@ -3182,12 +3214,14 @@ def build_reference(
         cutout_size=CUTOUT_SIZE if cutout_size is None else cutout_size,
         min_area=min_area,
         min_axis_ratio=min_axis_ratio,
+        min_area_sigma=min_area_sigma,
         bad_pixel_map=bad_pixel_map,
         centroid_method=centroid_method,
         source_indices=source_indices,
         require_alignment=require_alignment,
     ).run(ref, show_progress=False)
     _log_axis_ratio_rejections(ref, min_axis_ratio, f"{Path(ref_file).name} reference")
+    _log_compact_rejections(ref, min_area_sigma, f"{Path(ref_file).name} reference")
     ref, cutout_size = adapt_cutout_size(ref, cutout_size, centroid_method)
 
     rejected_wcs = None
@@ -3442,6 +3476,7 @@ def photometry_sequence(
     chunksize: int = 1,
     centroid_sample_files=(),
     min_axis_ratio: float = MIN_AXIS_RATIO,
+    min_area_sigma: float = MIN_AREA_SIGMA,
 ) -> SequenceParallel:
     """Parallel per-image photometry sequence (mirrors the notebook).
 
@@ -3469,6 +3504,7 @@ def photometry_sequence(
                 n=max_num_stars,
                 min_area=min_area,
                 min_axis_ratio=min_axis_ratio,
+                min_area_sigma=min_area_sigma,
                 min_separation=min_star_separation,
                 min_sources=2,
             ),
@@ -3706,6 +3742,7 @@ def _frame_alignment_sequence(
     min_area,
     bad_pixel_map,
     min_axis_ratio=MIN_AXIS_RATIO,
+    min_area_sigma=MIN_AREA_SIGMA,
 ) -> Sequence:
     """Lightweight detection sequence for solving a frame's alignment transform
     (mirrors ``plot_alignment``): trim, mask bad pixels, detect sources. Only
@@ -3721,6 +3758,7 @@ def _frame_alignment_sequence(
                 min_area=min_area,
                 min_separation=min_star_separation,
                 min_axis_ratio=min_axis_ratio,
+                min_area_sigma=min_area_sigma,
             ),
         ]
     )
@@ -3737,6 +3775,7 @@ def _build_display_reference(
     min_area,
     bad_pixel_map,
     min_axis_ratio=MIN_AXIS_RATIO,
+    min_area_sigma=MIN_AREA_SIGMA,
     n_stack: int = 1,
 ):
     """Per-band display reference *on the shared reference grid*, built from THIS
@@ -3766,6 +3805,7 @@ def _build_display_reference(
         min_star_separation=min_star_separation,
         min_area=min_area,
         min_axis_ratio=min_axis_ratio,
+        min_area_sigma=min_area_sigma,
         bad_pixel_map=bad_pixel_map,
     )
     for f in _select_stack_frames(files, n_stack):
@@ -3816,6 +3856,7 @@ def _band_saturation_indices(
     min_area,
     bad_pixel_map,
     min_axis_ratio=MIN_AXIS_RATIO,
+    min_area_sigma=MIN_AREA_SIGMA,
 ):
     """Screen shared IDs on one native band frame, without resampling pixels.
 
@@ -3842,6 +3883,7 @@ def _band_saturation_indices(
         min_star_separation=min_star_separation,
         min_area=min_area,
         min_axis_ratio=min_axis_ratio,
+        min_area_sigma=min_area_sigma,
         bad_pixel_map=bad_pixel_map,
     ).run(image, show_progress=False)
     blocks.ComputeTransformTwirl(ref, n=max_num_stars).run(image)
@@ -3937,6 +3979,7 @@ def run_band(
     outcome: dict | None = None,
     target_donors: list[cross_band.TargetDonor] | None = None,
     min_axis_ratio: float = MIN_AXIS_RATIO,
+    min_area_sigma: float = MIN_AREA_SIGMA,
 ):
     """Full reduction for a single band. Returns a result dict or ``None``.
     PIXSCALE and saturation are read from the reference image header
@@ -3973,6 +4016,7 @@ def run_band(
         target_donors=target_donors,
         min_area=min_area,
         min_axis_ratio=min_axis_ratio,
+        min_area_sigma=min_area_sigma,
         plot_gaia_sources=plot_gaia_sources,
         edge_margin=edge_margin,
         avoid_nearby_star=avoid_nearby_star,
@@ -4167,6 +4211,7 @@ def run_band(
         target_index=target_index,
         min_area=min_area,
         min_axis_ratio=min_axis_ratio,
+        min_area_sigma=min_area_sigma,
         bad_pixel_map=bad_pixel_map,
         centroid_method=centroid_method,
     )
@@ -4185,6 +4230,7 @@ def run_band(
             min_star_separation=min_star_separation,
             min_area=min_area,
             min_axis_ratio=min_axis_ratio,
+            min_area_sigma=min_area_sigma,
             bad_pixel_map=bad_pixel_map,
         )
     else:
@@ -4334,6 +4380,7 @@ def run_band(
             cutout_size=cutout_size,
             min_area=min_area,
             min_axis_ratio=min_axis_ratio,
+            min_area_sigma=min_area_sigma,
             bad_pixel_map=bad_pixel_map,
             n_stack=display_stack_nframes,
         )
@@ -5418,6 +5465,7 @@ def plot_alignment(
     min_area: int = MIN_STAR_AREA,
     cmap: str = "Greys",
     min_axis_ratio: float = MIN_AXIS_RATIO,
+    min_area_sigma: float = MIN_AREA_SIGMA,
 ) -> None:
     """Overlay the reference image with an aligned later frame (best effort)."""
     if n_stars_align is None:
@@ -5444,6 +5492,7 @@ def plot_alignment(
                     n=max_num_stars,
                     min_area=min_area,
                     min_axis_ratio=min_axis_ratio,
+                    min_area_sigma=min_area_sigma,
                     min_separation=min_star_separation,
                 ),
                 # FilterPointSources(),
@@ -7450,6 +7499,19 @@ def parse_args(argv=None) -> argparse.Namespace:
         "(default: %(default)s).",
     )
     ap.add_argument(
+        "--min_area_sigma",
+        "--min-area-sigma",
+        type=parse_nonnegative,
+        default=MIN_AREA_SIGMA,
+        dest="min_area_sigma",
+        help="Reject detected sources whose area is more than this many robust "
+        "sigma below the frame's log(area)-log(peak) relation and smaller than "
+        "the typical fainter source, such as compact cosmic-ray hits that "
+        "--min_axis_ratio lets through; about 10 suits focused frames. Needs at least 10 detections; keep it off for "
+        "defocused data. Removals from the reference catalog are logged. 0 "
+        "disables the cut (default: %(default)s).",
+    )
+    ap.add_argument(
         "--max_num_stars",
         "--max-num-stars",
         type=int,
@@ -8504,6 +8566,7 @@ def _reduce(args, records, t0, explicit_bands):
                             cutout_size=args.cutout_size or CUTOUT_SIZE,
                             min_area=args.min_star_area,
                             min_axis_ratio=args.min_axis_ratio,
+                            min_area_sigma=args.min_area_sigma,
                             bad_pixel_map=bad_pixel_map,
                             centroid_method=args.centroid_method,
                         ),
@@ -8695,6 +8758,7 @@ def _reduce(args, records, t0, explicit_bands):
                 ref_source_positions=ref_source_positions,
                 min_area=args.min_star_area,
                 min_axis_ratio=args.min_axis_ratio,
+                min_area_sigma=args.min_area_sigma,
                 plot_gaia_sources=args.plot_gaia_sources,
                 edge_margin=args.edge_margin,
                 avoid_nearby_star=args.avoid_nearby_star,
@@ -8915,6 +8979,7 @@ def _reduce(args, records, t0, explicit_bands):
                 n_stars_align=args.n_stars_align,
                 min_area=args.min_star_area,
                 min_axis_ratio=args.min_axis_ratio,
+                min_area_sigma=args.min_area_sigma,
                 cmap=args.cmap,
             )
             plot_cutouts(

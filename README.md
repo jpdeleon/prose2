@@ -297,7 +297,7 @@ for that run and preserves any existing disk cache for a later offline run.
 | Input / output | `--data_dir`, `--results_dir`, `--glob`, `--overwrite` |
 | Bands & reference | `--bands`, `--ref_band`, `--refid`, `--ref_select`, `--ref_select_top_k` |
 | Apertures | `--annulus_gap`, `--annulus_pix`, `--aper_radii`, `--annulus`, `--aper_unit` (see below) |
-| Detection / PSF / alignment | `--min_star_separation`, `--min_star_area`, `--min_axis_ratio`, `--max_num_stars`, `--n_stars_align`, `--cutout_size`, `--centroid_method`, `--ccd_trim` |
+| Detection / PSF / alignment | `--min_star_separation`, `--min_star_area`, `--min_axis_ratio`, `--min_area_sigma`, `--max_num_stars`, `--n_stars_align`, `--cutout_size`, `--centroid_method`, `--ccd_trim` |
 | Time & plots | `--use_barycorrpy`, `--bin_size_minutes`, `--plot_gaia_sources`, `--gif`, `--gif_stride` |
 | Light-curve cleaning | `--sig_bkg`, `--sig_fwhm`, `--sig_dx`, `--sig_dy`, `--sig_flux`, `--flux_poly_deg` |
 | Flux errors | `--scintillation [C_Y]` (see [Scintillation](#scintillation)) |
@@ -1007,6 +1007,10 @@ When you change the axis-ratio threshold, regenerate the numbered reference char
 Poor tracking smears real stars too. In the MuSCAT2 run of K2-136c on 2026-11-15, every star is elongated: per-band reference catalogs have b/a 0.24–0.85 (median 0.43–0.55), and across 122 sampled frames in four bands the lowest real detections had 0.20–0.24. The lowest of all, at 0.20, was two stars blended along the smear. A streak in one gp frame measured 0.09. Cuts of 0.1 and 0.15 removed only that streak, while 0.2 also removed the blended pair. At 0.3 the reference catalogs already lose a blended pair or faint stars, and at 0.5 about half of each catalog is dropped.
 
 A threshold of 0.1 rejected both observed streaks (0.08–0.09) and retained the lowest measured real detection (0.20). Do not raise it for badly tracked data, and keep it low for defocused data: the ratio is measured on the thresholded region rather than the true PSF, and a faint donut can pass the threshold only as a partial arc. Compact cosmic rays are not elongated and are not caught by this cut (#86).
+
+Compact cosmic rays are not elongated, so they pass `--min_axis_ratio`. `run_photometry --min_area_sigma S` (and the `min_area_sigma` argument of the same detection blocks) rejects a detection whose thresholded area is more than `S` robust sigma below the frame's log(area)–log(peak) relation. A star's area grows with its peak. A cosmic ray reaches a star-like peak in a few pixels, with no PSF wings. The relation starts with a median-slope fit, then refines the line with sigma clipping. The initial fit limits the influence of hits that are brighter than the field stars. Near the detection threshold a real star's area falls faster than the line, so a detection is rejected only if it is also smaller than the median of the detections fainter than it. A hit with fewer than 3 fainter detections, or one as small as the faint stars around it, is therefore kept. The cut is off by default (0). It is skipped on frames with fewer than 10 detections. Leave it off for defocused data, where a donut's peak no longer follows its area. Removals from each reference catalog are logged at INFO, and per-frame removals at DEBUG. The removed regions are stored in `image.computed["compact_rejected"]`.
+
+Example (#86): on the Sinistro reference `elp1m008-fa16-20241122-0290` of TOI-6109.33 (`zs`, FWHM 5.6 px), catalog star 15 was a cosmic ray with a peak of 39,680 ADU in 23 px. Stars of similar peak cover about 500–590 px. It sits 22.2 sigma below the relation. No real source on that frame, or on frames 0289 and 0291, is more than 4.3 sigma below; on a TOI-942 Sinistro frame (`cpt1m012-fa06-20261102-0116`) the lowest is 6.3 sigma below. With `--min_area_sigma 10` the hit is dropped and the next-brightest star fills its catalog slot.
 
 ### Sparse-field comparison selection
 
