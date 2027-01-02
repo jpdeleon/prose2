@@ -23,6 +23,7 @@ __all__ = [
 
 AXIS_RATIO_WARN_MIN = 3  # warn only when the cut removes at least this many
 AXIS_RATIO_WARN_FRACTION = 0.25  # ...and more than this share of candidates
+AXIS_RATIO_STRIP = 1e-3  # below this a region is a one-pixel-wide strip, not a star
 
 
 def _axis_ratio(region) -> float:
@@ -281,6 +282,7 @@ class _SourceDetection(Block):
         Logs the list at DEBUG, and WARNs when the cut removes at least
         ``AXIS_RATIO_WARN_MIN`` regions and more than ``AXIS_RATIO_WARN_FRACTION``
         of the candidates, which suggests real (e.g. trailed) stars are lost.
+        One-pixel-wide strips, such as detector edges, count as neither.
         """
         records = [
             {
@@ -305,13 +307,16 @@ class _SourceDetection(Block):
                 for d in records
             )
         )
+        n_strips = sum(d["axis_ratio"] < AXIS_RATIO_STRIP for d in records)
+        n_removed = len(records) - n_strips
+        n_possible_stars = n_candidates - n_strips
         if (
-            len(records) >= AXIS_RATIO_WARN_MIN
-            and len(records) > AXIS_RATIO_WARN_FRACTION * n_candidates
+            n_removed >= AXIS_RATIO_WARN_MIN
+            and n_removed > AXIS_RATIO_WARN_FRACTION * n_possible_stars
         ):
             logger.warning(
-                f"min_axis_ratio={self.min_axis_ratio:g} rejected {len(records)} "
-                f"of {n_candidates} detections; if stars are trailed or "
+                f"min_axis_ratio={self.min_axis_ratio:g} rejected {n_removed} "
+                f"of {n_possible_stars} detections; if stars are trailed or "
                 "defocused, lower or disable the cut"
             )
 

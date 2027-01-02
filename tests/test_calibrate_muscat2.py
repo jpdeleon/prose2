@@ -232,8 +232,14 @@ class TestCalibrateBand:
         hdr = fits.getheader(sorted(tmp_path.glob("*_calibrated.fits"))[0])
         assert hdr["CALSTAGE"] == "calibrated"
 
-    def test_solve_wcs_graceful_failure(self, fake_data_dir, tmp_path):
-        """solve_wcs=True on fake data (no real stars) must not crash."""
+    def test_solve_wcs_graceful_failure(self, fake_data_dir, tmp_path, monkeypatch):
+        """A failed astrometry.net solve must not crash calibration. The solve
+        is faked to fail, so the test needs no key or network (#176)."""
+        attempts = []
+        monkeypatch.setattr(swa, "_api_key", lambda: "key")
+        monkeypatch.setattr(
+            swa, "upload_and_solve", lambda path, key, **_: attempts.append(path)
+        )
         darks, flats = cm.find_files(fake_data_dir)
         sciences = cm.find_science_files(fake_data_dir, "TOI00663.02")
         cm.calibrate_band(
@@ -241,6 +247,8 @@ class TestCalibrateBand:
         )
         out_files = sorted(tmp_path.glob("*_calibrated.fits"))
         assert len(out_files) == len(sciences["gp"])
+        assert attempts, "the failing solve was never tried"
+        assert all("CTYPE1" not in fits.getheader(fp) for fp in out_files)
 
     @pytest.mark.parametrize("module,instrument", [(cm1, "muscat"), (cm, "muscat2")])
     def test_astrometry_net_only_updates_current_band(

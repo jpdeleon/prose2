@@ -2628,7 +2628,9 @@ def _add_target_donor(
             f"[{band}] WCS-located target agrees with the {','.join(bands)}-band "
             f"target registered onto this band ({distance:.1f} px)"
         )
-    donors.append(cross_band.TargetDonor(band, target_pos, field))
+    donors.append(
+        cross_band.TargetDonor(band, target_pos, field, getattr(ref, "wcs", None))
+    )
     return True
 
 
@@ -2901,8 +2903,13 @@ def _nearby_gaia_source_indices(
     gaia_df,
     max_sep_arcsec: float,
     target_index: int,
+    source_coords: SkyCoord | None = None,
 ) -> list[int]:
     """Detected-source indices with a close Gaia neighbour.
+
+    The detected sources are placed on the sky with ``ref.wcs``, or with
+    ``source_coords`` when given (positions transferred from another band's
+    WCS, #152).
 
     A matched source is rejected when another Gaia source lies within
     ``max_sep_arcsec`` and is bright enough to contribute at least ~10% of the
@@ -2913,13 +2920,14 @@ def _nearby_gaia_source_indices(
     if (
         gaia_df is None
         or not len(gaia_df)
-        or getattr(ref, "wcs", None) is None
+        or (source_coords is None and getattr(ref, "wcs", None) is None)
         or len(ref.sources) < 2
     ):
         return []
     try:
-        coords = np.array([s.coords for s in ref.sources], dtype=float)
-        source_coords = ref.wcs.pixel_to_world(*coords.T)
+        if source_coords is None:
+            coords = np.array([s.coords for s in ref.sources], dtype=float)
+            source_coords = ref.wcs.pixel_to_world(*coords.T)
         if not _skycoord_has_finite_data(source_coords):
             return []
         gaia_coords = SkyCoord(gaia_df.ra.values, gaia_df.dec.values, unit="deg")
@@ -2957,6 +2965,82 @@ def _nearby_gaia_source_indices(
         return []
 
 
+#: brightest stars whose transferred sky positions are checked against Gaia
+TRANSFERRED_WCS_CHECK_STARS = 30
+#: fraction of those that must have a Gaia source within
+#: AVOID_NEARBY_STAR_MATCH_ARCSEC for the transferred positions to be used
+TRANSFERRED_WCS_MIN_MATCH_FRACTION = 0.5
+
+
+def _transferred_gaia_neighbour_inputs(ref, target_donors, target_coord, pixel_scale):
+    """Gaia rows and source sky positions for the neighbour check of a band
+    without a usable WCS, taken from a band whose WCS is trusted (#152).
+
+    This band's detections are registered onto a donor band's field and
+    projected with its WCS, then checked against Gaia: enough of the
+    brightest stars must have a Gaia source within the neighbour check's own
+    match radius. Returns ``(gaia_df, source_coords, None)``, or
+    ``(None, None, reason)`` when the positions cannot be transferred.
+    """
+    if not target_donors or not any(d.wcs is not None for d in target_donors):
+        return None, None, "no band with a trusted WCS to transfer from"
+    coords = np.array([s.coords for s in ref.sources], dtype=float)
+    transfers = cross_band.sky_coords_from_donors(
+        target_donors, coords, getattr(ref, "fwhm", np.nan)
+    )
+    bands = ",".join(d.band for d in target_donors if d.wcs is not None)
+    skip_reason = f"the {bands}-band field(s) do not register onto this band"
+    best_match = -1
+    gaia_df = gaia_coords = None
+    for source_coords, band, registered in transfers:
+        if target_coord is None or gaia_coords is None:
+            center = target_coord
+            if center is None:
+                center = SkyCoord(
+                    float(np.median(source_coords.ra.deg)),
+                    float(np.median(source_coords.dec.deg)),
+                    unit="deg",
+                )
+            rows = _frame_gaia_rows(ref, center, pixel_scale)
+            gaia_df = (
+                _gaia_df_at_epoch(rows, _observation_time(ref))
+                if rows is not None
+                else None
+            )
+            if gaia_df is None or gaia_df.empty:
+                if target_coord is not None:
+                    return None, None, "no Gaia catalog"
+                if best_match < 0:
+                    skip_reason = "no Gaia catalog"
+                continue
+            gaia_coords = SkyCoord(
+                gaia_df.ra.to_numpy(), gaia_df.dec.to_numpy(), unit="deg"
+            )
+
+        n_check = min(len(source_coords), TRANSFERRED_WCS_CHECK_STARS)
+        _, sep, _ = source_coords[:n_check].match_to_catalog_sky(gaia_coords)
+        matched = int(np.sum(sep.arcsec <= AVOID_NEARBY_STAR_MATCH_ARCSEC))
+        needed = max(
+            cross_band.MIN_REGISTERED_STARS,
+            int(np.ceil(TRANSFERRED_WCS_MIN_MATCH_FRACTION * n_check)),
+        )
+        if matched >= needed:
+            logger.info(
+                f"Gaia neighbour check uses sky positions transferred from the "
+                f"{band}-band WCS ({registered} registered stars; {matched}/{n_check} "
+                f"of the brightest match Gaia within "
+                f"{AVOID_NEARBY_STAR_MATCH_ARCSEC:g} arcsec)"
+            )
+            return gaia_df, source_coords, None
+        if matched > best_match:
+            best_match = matched
+            skip_reason = (
+                f"positions transferred from the {band}-band WCS match Gaia for "
+                f"only {matched}/{n_check} of the brightest stars"
+            )
+    return None, None, skip_reason
+
+
 def build_reference(
     ref_file,
     target_coord,
@@ -2981,9 +3065,9 @@ def build_reference(
     centroid_method: str = CENTROID_METHOD,
     source_indices: list[int] | None = None,
     require_alignment: bool = False,
+    target_donors: list[cross_band.TargetDonor] | None = None,
     min_axis_ratio: float = MIN_AXIS_RATIO,
     min_area_sigma: float = MIN_AREA_SIGMA,
-    target_donors: list[cross_band.TargetDonor] | None = None,
 ):
     """Build the reference image, target index and aperture geometry.
 
@@ -3198,6 +3282,17 @@ def build_reference(
         not aper_radii_was_custom or plot_gaia_sources or avoid_nearby_star is not None
     ) and overlay_wcs_ok:
         gaia_df = _gaia_catalog_df(ref, target_index, target_coord, pixel_scale)
+    # Without its own WCS a band can still check comparison stars against Gaia
+    # through a solved band's WCS (#152); these inputs serve only that check.
+    neighbour_gaia_df, neighbour_coords, gaia_check_skipped = gaia_df, None, None
+    if avoid_nearby_star is not None and not overlay_wcs_ok:
+        neighbour_gaia_df, neighbour_coords, gaia_check_skipped = (
+            _transferred_gaia_neighbour_inputs(
+                ref, target_donors, target_coord, pixel_scale
+            )
+        )
+    elif avoid_nearby_star is not None and gaia_df is None:
+        gaia_check_skipped = "no Gaia catalog"
     logger.info(
         f"reference {Path(ref_file).name}: FWHM {float(ref.fwhm):.2f} px, "
         f"target idx {target_index}"
@@ -3235,11 +3330,23 @@ def build_reference(
             ref, nearby_sep_pix, target_index
         )
         gaia_nearby = _nearby_gaia_source_indices(
-            ref, gaia_df, nearby_sep_arcsec, target_index
+            ref,
+            neighbour_gaia_df,
+            nearby_sep_arcsec,
+            target_index,
+            source_coords=neighbour_coords,
         )
+        if gaia_check_skipped is not None:
+            reason = gaia_check_skipped
+            if not overlay_wcs_ok:
+                reason = f"reference has no usable WCS and {reason}"
+            logger.warning(
+                f"Gaia neighbour check for comparison stars skipped ({reason}); "
+                "only detected neighbours are excluded"
+            )
         nearby_cids = sorted(set(detected_nearby) | set(gaia_nearby))
         if nearby_cids:
-            mode = "Gaia+detected" if gaia_nearby else "detected"
+            mode = "detected" if gaia_check_skipped is not None else "Gaia+detected"
             logger.info(
                 f"nearby-star exclusion ({nearby_sep_arcsec:.2f} arcsec = "
                 f"{nearby_sep_pix:.1f} px, {mode}): {len(nearby_cids)} "
@@ -3794,9 +3901,9 @@ def run_band(
     keep_datacube: bool = False,
     precision: PrecisionOptions | None = None,
     outcome: dict | None = None,
+    target_donors: list[cross_band.TargetDonor] | None = None,
     min_axis_ratio: float = MIN_AXIS_RATIO,
     min_area_sigma: float = MIN_AREA_SIGMA,
-    target_donors: list[cross_band.TargetDonor] | None = None,
 ):
     """Full reduction for a single band. Returns a result dict or ``None``.
     PIXSCALE and saturation are read from the reference image header
