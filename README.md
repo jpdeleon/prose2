@@ -374,11 +374,12 @@ exposure midpoint:
   the 5 frames after it. A real focus change is a step or a drift, so it
   never qualifies.
 - Its differential flux is more than 5 robust sigma from the median of the 10
-  frames on each side.
+  frames on each side. With fewer than 10 such frames in all the scatter is
+  not reliable and the frame is kept.
 
 A failed per-frame FWHM fit with a normal flux is kept; on V1298 Tau 2023-10-21
 that is 22 frames, none beyond 3.3 sigma. The band is then reduced again
-without the dropped exposures, identified by their input sequence indices.
+without the dropped exposures, identified by their position in the sequence.
 Two exposures may share a FITS basename or midpoint, and each is removed
 only if it is flagged. The log names the dropped frames, and
 `band_outcomes.json` lists them under `frames_rejected` with the reason

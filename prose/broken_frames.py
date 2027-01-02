@@ -31,6 +31,10 @@ FLUX_WINDOW = 10
 FLUX_OUTLIER_SIGMA = 5.0
 #: fewest finite frames on each side for a frame to be judged
 MIN_SIDE_FRAMES = 2
+#: fewest finite frames around a frame, both sides together, for its flux to be
+#: judged: the scatter of 4 frames calls 8% of pure noise a 5 sigma outlier,
+#: that of 10 frames 1%
+MIN_FLUX_NEIGHBOURS = 10
 REASON = "fwhm_spike_and_flux_outlier"
 
 
@@ -71,6 +75,8 @@ def flux_outliers(
         if len(before) < MIN_SIDE_FRAMES or len(after) < MIN_SIDE_FRAMES:
             continue
         around = np.r_[before, after]
+        if len(around) < MIN_FLUX_NEIGHBOURS:
+            continue
         median = np.median(around)
         scatter = 1.4826 * np.median(np.abs(around - median))
         outliers[i] = scatter > 0 and abs(value - median) > sigma * scatter

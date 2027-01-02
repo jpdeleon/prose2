@@ -5,13 +5,17 @@ sides *and* its differential flux is a strong local outlier, so a real focus
 change, a single failed FWHM fit, or one flux outlier never drop a frame.
 """
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from astropy.io import fits
 
 from prose import broken_frames as bf
 from prose.scripts import run_photometry as rp
+from tests.simulated_night import NightSpec, simulate_night
+from tests.simulated_pipeline import offline_pipeline, reduce_night
 
 N = 120
 DOUBLED = 60
@@ -140,3 +144,79 @@ def test_a_good_exposure_with_the_same_basename_is_kept():
     kept = rp._frames_kept(raw, diff, rp._broken_frames_of("g", diff))
 
     assert np.flatnonzero(~kept).tolist() == [DOUBLED]
+
+
+def test_a_short_series_is_not_judged_on_flux():
+    """Five frames give no usable scatter: noise alone looks like an outlier."""
+    flux = np.array([1.0, 1.001, 1.2, 0.999, 1.0005])
+
+    assert not bf.flux_outliers(flux).any()
+
+
+# ------------------------------------------------ through the real pipeline
+
+OPAQUE_FRAME, BROKEN_FRAME, TWIN_FRAME = 4, 20, 21
+
+
+@pytest.fixture(scope="module")
+def broken_night(tmp_path_factory):
+    """``run_band`` on a night with one exposure broken by a telescope move.
+
+    An earlier frame is discarded by alignment, so frame numbers and rows
+    differ, and the next good exposure shares the broken one's timestamp.
+    """
+    with offline_pipeline():
+        night = simulate_night(
+            NightSpec(
+                seed=156,
+                bad_frames=((OPAQUE_FRAME, "opaque"), (BROKEN_FRAME, "defocus")),
+            ),
+            tmp_path_factory.mktemp("broken"),
+        )
+        dx, dy = night.offsets[BROKEN_FRAME]
+        x, y = (int(round(v)) for v in np.add(night.target_xy, (dx, dy)))
+        with fits.open(night.science[BROKEN_FRAME], mode="update") as hdus:
+            box = np.s_[y - 15 : y + 16, x - 15 : x + 16]
+            data = hdus[0].data.astype(float)
+            sky = np.median(data)
+            data[box] = sky + 1.3 * (data[box] - sky)
+            hdus[0].data = data.astype("float32")
+            times = {k: hdus[0].header[k] for k in TIME_KEYS if k in hdus[0].header}
+        assert times
+        with fits.open(night.science[TWIN_FRAME], mode="update") as hdus:
+            hdus[0].header.update(times)
+        outcome = {}
+        result = reduce_night(night, outcome=outcome, workers=2)
+    return night, result, outcome
+
+
+TIME_KEYS = ("JD", "MJD-OBS", "DATE-OBS", "MJD-STRT")
+
+
+def test_run_band_drops_only_the_broken_exposure(broken_night):
+    night, result, outcome = broken_night
+    n_measured = len(night.science) - 1  # the opaque frame never aligns
+
+    assert len(result["fluxes"].time) == n_measured
+    assert outcome["frames_rejected"] == [
+        {"frame": Path(night.science[BROKEN_FRAME]).name, "reason": bf.REASON}
+    ]
+    names = [Path(f).name for f in night.science]
+    expected = [n for i, n in enumerate(names) if i not in (OPAQUE_FRAME, BROKEN_FRAME)]
+    assert list(result["diff"].data["frame"]) == expected
+    assert "frame_index" not in result["diff"].df
+
+
+def test_raw_flux_plot_uses_the_frames_of_the_light_curve(
+    broken_night, tmp_path, monkeypatch
+):
+    """The dropped frame shares its timestamp with a kept one."""
+    night, result, _ = broken_night
+    figures = []
+    monkeypatch.setattr(rp, "_savefig", lambda fig, path: figures.append(fig))
+
+    rp.plot_raw_flux({"sim": result}, tmp_path / "raw.png", "T", "sim", "d", 0)
+
+    points = [ln for ln in figures[0].axes[0].lines if ln.get_marker() == "."]
+    assert points
+    assert all(len(ln.get_xdata()) == len(night.science) - 2 for ln in points)

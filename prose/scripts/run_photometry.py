@@ -2179,14 +2179,24 @@ def _frame_names(diff, mask: np.ndarray) -> list[str]:
 def _frames_kept(fluxes, diff, broken: np.ndarray) -> np.ndarray:
     """Mask of ``fluxes``' frames other than ``diff``'s ``broken`` ones.
 
-    Match by sequence index so duplicate basenames and midpoints are safe.
-    Data without sequence indices fall back to matching by time.
+    Match by row number (see :func:`_number_frames`), so duplicate basenames
+    and midpoints are safe.
     """
-    original_indices = getattr(fluxes, "data", {}).get("frame_index")
-    retained_indices = getattr(diff, "data", {}).get("frame_index")
-    if original_indices is not None and retained_indices is not None:
-        return ~np.isin(original_indices, np.asarray(retained_indices)[broken])
-    return ~np.isin(fluxes.time, np.asarray(diff.time)[broken])
+    return ~np.isin(fluxes.data["frame_index"], diff.data["frame_index"][broken])
+
+
+def _number_frames(fluxes: Fluxes) -> Fluxes:
+    """Copy of ``fluxes`` whose ``frame_index`` data is each frame's row.
+
+    Numbered after the photometry: a data block cannot do it, because every
+    image it sees is the only one of its run and has index 0. Fluxes without
+    times are returned as they are.
+    """
+    if fluxes.time is None:
+        return fluxes
+    out = fluxes.copy()
+    out.data = {**out.data, "frame_index": np.arange(len(out.time))}
+    return out
 
 
 def _record_frame_losses(band: str, phot, n_files: int, outcome: dict | None) -> None:
@@ -3483,7 +3493,6 @@ def photometry_sequence(
                 "fwhm",
                 time="midpoint_jd",
                 frame=lambda im: Path(im.metadata["path"]).name,
-                frame_index=lambda im: im.i,
                 airmass=lambda im: _header_airmass(im.header, airmass_keyword),
                 dx=lambda im: (
                     im.transform.translation[0]
@@ -4215,6 +4224,7 @@ def run_band(
             precision=precision,
         )
 
+    fluxes = _number_frames(fluxes)
     diff = reduce(fluxes)
     if diff is not None:
         broken = _broken_frames_of(band, diff)
@@ -4232,7 +4242,15 @@ def run_band(
         if outcome is not None:
             outcome["failure_reason"] = "no valid frames after cleaning"
         return None
-    getattr(diff, "data", {}).pop("frame_index", None)
+    # Which measured frames the light curve holds. Kept apart from ``data``,
+    # whose entries become CSV columns.
+    rows, diff_rows = (
+        getattr(series, "data", {}).pop("frame_index", None)
+        for series in (fluxes, diff)
+    )
+    diff_frames = (
+        None if rows is None or diff_rows is None else np.isin(rows, diff_rows)
+    )
     _warn_if_edge_aperture(band, diff)
     if outcome is not None:
         comparisons = diff.comparisons
@@ -4305,6 +4323,7 @@ def run_band(
         files=files,
         fluxes=fluxes,
         diff=diff,
+        diff_frames=diff_frames,
         avoid_cids=mapped_avoid,
         target_index=target_index,
         ref_band_star_ids=ref_band_star_ids,
@@ -5567,9 +5586,11 @@ def plot_raw_flux(
         fluxes = band_results[band]["fluxes"]
         t = np.asarray(diff.time) - t0
 
-        jd_scale = band_results[band]["ref"].telescope.jd_scale
-        fluxes_time = normalize_time_to_jd(fluxes.time, jd_scale)
-        mask = np.isin(fluxes_time, diff.time)
+        mask = band_results[band].get("diff_frames")
+        if mask is None:
+            jd_scale = band_results[band]["ref"].telescope.jd_scale
+            fluxes_time = normalize_time_to_jd(fluxes.time, jd_scale)
+            mask = np.isin(fluxes_time, diff.time)
 
         comps = diff.comparisons
         stars = [diff.target]
