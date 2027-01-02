@@ -7402,9 +7402,9 @@ def parse_args(argv=None) -> argparse.Namespace:
         default=MIN_AREA_SIGMA,
         dest="min_area_sigma",
         help="Reject detected sources whose area is more than this many robust "
-        "sigma below the frame's log(area)-log(peak) relation, such as compact "
-        "cosmic-ray hits that --min_axis_ratio lets through; about 10 is safe "
-        "on focused frames. Needs at least 10 detections; keep it off for "
+        "sigma below the frame's log(area)-log(peak) relation and smaller than "
+        "the typical fainter source, such as compact cosmic-ray hits that "
+        "--min_axis_ratio lets through; about 10 suits focused frames. Needs at least 10 detections; keep it off for "
         "defocused data. Removals from the reference catalog are logged. 0 "
         "disables the cut (default: %(default)s).",
     )

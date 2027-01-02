@@ -4,14 +4,20 @@ A star's thresholded area grows with its peak, roughly as a power law, so
 log(area) against log(peak) is close to a line over a frame's detections. A
 cosmic ray reaches a star-like peak in a few pixels, without PSF wings, and
 falls far below that line. On the Sinistro reference in #86 the hit sits
-19.6 robust sigma below the relation. No real source on that frame or its
-two neighbours is lower than 3.1 sigma, nor on a TOI-942 Sinistro frame
-(4.8 sigma).
+22.2 robust sigma below the relation. No real source on that frame or its
+two neighbours is more than 4.3 sigma below, and on a TOI-942 Sinistro frame
+the lowest is 6.3 sigma below.
 
 The relation starts with a median-slope fit per frame, followed by sigma
 clipping and refitting. The initial fit limits the influence of unusually
 bright hits and saturated stars. It assumes a compact PSF: in defocused data
 a donut's peak no longer tracks its area, so leave the cut off there.
+
+Near the detection threshold a real star's area falls faster than the line, so
+a faint star can sit far below it. A star still covers more pixels than
+fainter stars do, and a hit covers fewer, so a region is rejected only if it
+is also smaller than the typical fainter region. A hit with fewer than
+``MIN_FAINTER_REGIONS`` fainter regions is therefore kept.
 """
 
 import numpy as np
@@ -21,6 +27,7 @@ MIN_FIT_REGIONS = 10  # below this many usable regions the fit is skipped
 MAX_SEED_REGIONS = 256  # bound the number of pairwise slopes in the initial fit
 CLIP_SIGMA = 3.0  # residuals beyond this many sigma are left out of the next fit
 CLIP_ITERATIONS = 3
+MIN_FAINTER_REGIONS = 3  # fainter regions needed to judge a region's area
 
 
 def validate_min_area_sigma(value: float) -> float:
@@ -80,12 +87,23 @@ def area_deficit_sigma(areas, peaks) -> np.ndarray | None:
 
 
 def too_compact(areas, peaks, min_area_sigma: float) -> np.ndarray:
-    """Mask of regions more than ``min_area_sigma`` sigma below the
-    area-peak line. All False when the cut is off (0) or cannot be fitted."""
+    """Mask of regions more than ``min_area_sigma`` sigma below the area-peak
+    line and smaller than the median region fainter than them.
+
+    All False when the cut is off (0) or the line cannot be fitted.
+    """
     flagged = np.zeros(np.shape(areas), dtype=bool)
     if min_area_sigma == 0:
         return flagged
     deficit = area_deficit_sigma(areas, peaks)
     if deficit is None:
         return flagged
-    return np.nan_to_num(deficit, nan=0.0) < -min_area_sigma
+    areas = np.asarray(areas, dtype=float)
+    peaks = np.asarray(peaks, dtype=float)
+    usable = np.isfinite(deficit)
+    for i in np.flatnonzero(usable & (deficit < -min_area_sigma)):
+        fainter = areas[usable & (peaks < peaks[i])]
+        flagged[i] = fainter.size >= MIN_FAINTER_REGIONS and areas[i] < np.median(
+            fainter
+        )
+    return flagged

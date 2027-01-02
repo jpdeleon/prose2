@@ -159,3 +159,30 @@ def test_rejections_are_logged_at_debug(caplog):
     caplog.set_level("DEBUG", logger="prose")
     _detected(PointSourceDetection(min_area_sigma=10))
     assert "min_area_sigma=10 rejected 1 compact detection" in caplog.text
+
+
+# --- faint real stars ---------------------------------------------------------
+
+
+def _threshold_areas(peaks, threshold=25.0, sigma=2.5):
+    """Pixels of a Gaussian star above the threshold: the area falls to zero
+    near it, far faster than the line through brighter stars."""
+    return 2 * np.pi * sigma**2 * np.log(np.asarray(peaks) / threshold)
+
+
+def test_faint_stars_near_the_detection_threshold_are_kept():
+    rng = np.random.default_rng(0)
+    peaks = np.r_[60.0, 90.0, 150.0, np.geomspace(3000, 40000, 30)]
+    areas = _threshold_areas(peaks) * 10 ** rng.normal(0, 0.005, peaks.size)
+
+    assert area_deficit_sigma(areas, peaks)[0] < -10  # below the line, yet real
+    assert not too_compact(areas, peaks, 10).any()
+
+
+def test_a_hit_among_faint_and_bright_stars_is_still_rejected():
+    rng = np.random.default_rng(0)
+    peaks = np.r_[60.0, 90.0, 150.0, np.geomspace(3000, 40000, 30), 20000.0]
+    areas = _threshold_areas(peaks) * 10 ** rng.normal(0, 0.005, peaks.size)
+    areas[-1] = 23.0
+
+    assert np.flatnonzero(too_compact(areas, peaks, 10)).tolist() == [33]
